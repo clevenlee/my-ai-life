@@ -184,6 +184,8 @@ export const PROMPT_HARNESS_TAGS = [
   'Antigravity',
   'Orca',
   'Claude Code',
+  'Cursor',
+  'Trae',
   'WorkBuddy',
   'DeepSeek Harness',
   '豆包工作',

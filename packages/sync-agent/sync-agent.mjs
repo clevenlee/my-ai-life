@@ -12,16 +12,18 @@
  *   4. WorkBuddy (~/.workbuddy/projects)
  *   5. DeepSeek Harness & DeepSeek Harness Desktop (~/.dsh/sessions)
  *   6. DoubaoWork / 豆包工作 (~/DoubaoWork, ~/.doubaowork, AppData/DoubaoWork, $DOUBAOWORK_DIR)
- *   7. Orca Cross-Harness (AppData/orca/orchestration.db)
+ *   7. Cursor (Cursor/User/globalStorage & workspaceStorage state.vscdb)
+ *   8. Trae / Trae CN (Trae/User/globalStorage & workspaceStorage state.vscdb)
+ *   9. Orca Cross-Harness & Orca Bot Orchestration (AppData/orca/orchestration.db)
  *
  * Requirements: Node.js >= 22.5 (recommended Node 24+, uses built-in `node:sqlite` & `node:zlib` zstd)
  *
  * Usage:
  *   node my-ai-life-sync-agent.mjs --url "http://your-server-host:4190/api/ingest/push?token=mal_xxx"
- *   node my-ai-life-sync-agent.mjs                  # Uses saved URL in ~/.my-ai-life-agent.json
- *   node my-ai-life-sync-agent.mjs --rebuild        # Force re-upload including sealed weeks
- *   node my-ai-life-sync-agent.mjs --since 2026-10-01
- *   node my-ai-life-sync-agent.mjs --dry-run        # Scan locally without uploading
+ *   node my-ai-life-sync-agent.mjs                              # Uses saved URL in ~/.my-ai-life-agent.json
+ *   node my-ai-life-sync-agent.mjs --since 2026-12-01 --until 2026-12-24
+ *   node my-ai-life-sync-agent.mjs --rebuild                    # Force re-upload including sealed weeks
+ *   node my-ai-life-sync-agent.mjs --dry-run                    # Scan locally without uploading
  */
 
 import { execFileSync, execSync } from 'node:child_process';
@@ -152,6 +154,18 @@ function resolvePlatformDirs() {
       path.join(appData, 'Doubao'),
       path.join(localAppData, 'Doubao'),
     ]),
+    cursorUserDirs: dedupeExisting([
+      process.env.CURSOR_USER_DIR || '',
+      path.join(appData, 'Cursor', 'User'),
+      path.join(localAppData, 'Cursor', 'User'),
+    ]),
+    traeUserDirs: dedupeExisting([
+      process.env.TRAE_USER_DIR || '',
+      path.join(appData, 'Trae', 'User'),
+      path.join(appData, 'Trae CN', 'User'),
+      path.join(localAppData, 'Trae', 'User'),
+      path.join(localAppData, 'Trae CN', 'User'),
+    ]),
     orcaDbCandidates: dedupeExisting([
       process.env.ORCA_DB_PATH || '',
       path.join(appData, 'orca', 'orchestration.db'),
@@ -166,11 +180,12 @@ function resolvePlatformDirs() {
 // ---------------------------------------------------------------------------
 
 function parseArgs(argv) {
-  const opts = { url: '', since: '2026-10-01', rebuild: false, dryRun: false };
+  const opts = { url: '', since: '2026-10-01', until: '', rebuild: false, dryRun: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--url' && argv[i + 1]) opts.url = argv[++i];
     else if (a === '--since' && argv[i + 1]) opts.since = argv[++i];
+    else if (a === '--until' && argv[i + 1]) opts.until = argv[++i];
     else if (a === '--rebuild') opts.rebuild = true;
     else if (a === '--dry-run') opts.dryRun = true;
   }
@@ -428,9 +443,13 @@ function agentPrefix(agent) {
     'deepseek-harness': 'dsh',
     'deepseek-harness-desktop': 'dsh',
     doubaowork: 'dbw',
+    cursor: 'cur',
+    trae: 'tra',
   };
   return map[agent] || agent.slice(0, 3);
 }
+
+let activeEndCn = '';
 
 function buildTurnRecords(rawTurns, meta, startCn, sealedWeeks, weeksMap, seenTurnIds) {
   const out = [];
@@ -440,6 +459,7 @@ function buildTurnRecords(rawTurns, meta, startCn, sealedWeeks, weeksMap, seenTu
 
   rawTurns.forEach((t, idx) => {
     if (!t.time || t.time < startCn) return;
+    if (activeEndCn && t.time > activeEndCn) return;
     const wkInfo = isoWeekInfo(t.time);
     if (sealedWeeks.has(wkInfo.isoWeek)) return;
 
@@ -1522,15 +1542,297 @@ function collectDoubaoWork(dirs, ctx) {
 }
 
 // ---------------------------------------------------------------------------
-// Adapter 8: Orca Cross-Harness (orchestration.db)
+// Adapter 8: Cursor & Trae (VS Code state.vscdb SQLite reader)
+// ---------------------------------------------------------------------------
+
+function readWorkspaceRepoName(wsDir) {
+  try {
+    const wsJson = path.join(wsDir, 'workspace.json');
+    if (fs.existsSync(wsJson)) {
+      const obj = JSON.parse(fs.readFileSync(wsJson, 'utf8'));
+      const uri = obj.folder || obj.workspace || '';
+      if (uri) return { repo: normalizeRepoName(uri), localPath: String(uri) };
+    }
+  } catch {
+    // ignore
+  }
+  return { repo: '', localPath: '' };
+}
+
+function extractTurnsFromIdeMessages(messages, fallbackMs) {
+  const turns = [];
+  let cur = null;
+  let msgCount = 0;
+  let firstMs = 0;
+  let lastMs = 0;
+  for (const m of messages || []) {
+    if (!m || typeof m !== 'object') continue;
+    const ms = toMs(m.timestamp || m.createdAt || m.created_at || m.time || m.timingInfo?.clientStartTime) || fallbackMs;
+    if (ms) {
+      if (!firstMs || ms < firstMs) firstMs = ms;
+      if (ms > lastMs) lastMs = ms;
+    }
+    const rawRole = String(m.role || m.sender || m.type || '').toLowerCase();
+    const isUser = rawRole === 'user' || rawRole === 'human' || m.type === 1;
+    const isAi = rawRole === 'assistant' || rawRole === 'ai' || rawRole === 'bot' || rawRole === 'model' || m.type === 2;
+    const text = extractTextFromBlocks(m.text ?? m.content ?? m.rawText ?? m.richText ?? m.message);
+    if (!text) continue;
+
+    if (isUser) {
+      msgCount += 1;
+      const cleaned = cleanUserPrompt(text);
+      if (cleaned) {
+        if (cur) turns.push(cur);
+        const cn = toCnStr(ms);
+        cur = { time: cn, endTime: cn, prompt: cleaned.slice(0, 6000), outputs: [], toolCalls: 0 };
+      }
+    } else if (isAi && cur) {
+      msgCount += 1;
+      cur.outputs.push(text.slice(0, 14000));
+      if (ms) cur.endTime = toCnStr(ms);
+    }
+  }
+  if (cur) turns.push(cur);
+  return { turns, msgCount, firstMs, lastMs };
+}
+
+function collectVscdbIde(userDirs, agentName, ctx) {
+  const dbTargets = [];
+  for (const uDir of userDirs) {
+    const globalDb = path.join(uDir, 'globalStorage', 'state.vscdb');
+    if (fs.existsSync(globalDb)) dbTargets.push({ dbPath: globalDb, repo: agentName, localPath: '' });
+    const wsRoot = path.join(uDir, 'workspaceStorage');
+    if (fs.existsSync(wsRoot)) {
+      let entries = [];
+      try {
+        entries = fs.readdirSync(wsRoot, { withFileTypes: true });
+      } catch {
+        entries = [];
+      }
+      for (const e of entries) {
+        if (!e.isDirectory()) continue;
+        const wsDir = path.join(wsRoot, e.name);
+        const wsDb = path.join(wsDir, 'state.vscdb');
+        if (fs.existsSync(wsDb)) {
+          const info = readWorkspaceRepoName(wsDir);
+          dbTargets.push({ dbPath: wsDb, repo: info.repo || agentName, localPath: info.localPath });
+        }
+      }
+    }
+  }
+
+  for (const target of dbTargets) {
+    let stat;
+    try {
+      stat = fs.statSync(target.dbPath);
+    } catch {
+      continue;
+    }
+    const mtime = Math.floor(stat.mtimeMs / 1000);
+    let db;
+    try {
+      db = new DatabaseSync(target.dbPath, { readOnly: true });
+    } catch {
+      continue;
+    }
+
+    try {
+      const tables = new Set(
+        db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => String(r.name)),
+      );
+
+      // 1. Cursor modern `cursorDiskKV` (`composerData:*` + `bubbleId:*`)
+      if (tables.has('cursorDiskKV')) {
+        const compRows = db
+          .prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'")
+          .all();
+        for (const row of compRows) {
+          let comp;
+          try {
+            comp = JSON.parse(String(row.value || ''));
+          } catch {
+            continue;
+          }
+          const cid = String(comp.composerId || row.key.replace(/^composerData:/, '') || shortHash(row.key));
+          const sessionId = `${agentName}:${cid}`;
+          if (!ctx.claimSession(sessionId, cid)) continue;
+
+          let bubbles = Array.isArray(comp.conversation) ? comp.conversation : [];
+          if (!bubbles.length && Array.isArray(comp.fullConversationHeadersOnly)) {
+            bubbles = comp.fullConversationHeadersOnly
+              .map((h) => {
+                try {
+                  const br = db
+                    .prepare('SELECT value FROM cursorDiskKV WHERE key = ?')
+                    .get(`bubbleId:${cid}:${h.bubbleId}`);
+                  return br?.value ? JSON.parse(String(br.value)) : null;
+                } catch {
+                  return null;
+                }
+              })
+              .filter(Boolean);
+          }
+
+          const parsed = extractTurnsFromIdeMessages(bubbles, toMs(comp.createdAt || comp.lastUpdatedAt) || stat.mtimeMs);
+          if (!parsed.turns.length) continue;
+          const startedCn = toCnStr(parsed.firstMs || stat.mtimeMs);
+          const endedCn = toCnStr(parsed.lastMs || parsed.firstMs || stat.mtimeMs);
+          if (endedCn && endedCn < ctx.startCn && startedCn < ctx.startCn) continue;
+          if (ctx.endCn && startedCn > ctx.endCn) continue;
+
+          const repo = normalizeRepoName(comp.workspaceUri || comp.cwd || target.repo || agentName);
+          ctx.registerProject(repo, target.localPath);
+          if (ctx.isUnchanged(sessionId, parsed.msgCount, mtime)) {
+            ctx.skippedUnchanged += 1;
+            continue;
+          }
+
+          const built = buildTurnRecords(
+            parsed.turns,
+            { sessionId, shortId: shortHash(cid), repo, agent: agentName, mode: 'single' },
+            ctx.startCn,
+            ctx.sealedWeeks,
+            ctx.weeksMap,
+            ctx.seenTurnIds,
+          );
+          ctx.turnsToPush.push(...built);
+          ctx.recordWatermark(sessionId, {
+            repo,
+            agent: agentName,
+            mode: 'single',
+            child_count: 0,
+            started_cn: startedCn,
+            ended_cn: endedCn,
+            message_count: parsed.msgCount,
+            extracted_turns: parsed.turns.length,
+            native_mtime: mtime,
+          });
+        }
+      }
+
+      // 2. VS Code `ItemTable` (Cursor legacy aichat + Trae / Trae CN icube-ai-agent-storage)
+      if (tables.has('ItemTable')) {
+        const keyRows = db
+          .prepare(
+            `SELECT key, value FROM ItemTable
+             WHERE key IN (
+               'workbench.panel.aichat.view.aichat.chatdata',
+               'aiService.prompts',
+               'composer.composerData'
+             )
+             OR key LIKE 'icube-ai-agent-storage%'
+             OR key LIKE '%trae%chat%'
+             OR key LIKE '%aichat%chatdata%'`,
+          )
+          .all();
+
+        for (const row of keyRows) {
+          let data;
+          try {
+            data = JSON.parse(String(row.value || ''));
+          } catch {
+            continue;
+          }
+
+          const buckets = [];
+          if (Array.isArray(data?.tabs)) {
+            for (const tab of data.tabs) {
+              buckets.push({
+                id: String(tab.tabId || tab.id || shortHash(JSON.stringify(tab).slice(0, 120))),
+                msgs: tab.bubbles || tab.messages || [],
+                ts: tab.lastSendTime || tab.createdAt,
+              });
+            }
+          } else if (Array.isArray(data?.allComposers)) {
+            for (const c of data.allComposers) {
+              if (Array.isArray(c.conversation) && c.conversation.length) {
+                buckets.push({
+                  id: String(c.composerId || shortHash(JSON.stringify(c).slice(0, 120))),
+                  msgs: c.conversation,
+                  ts: c.lastUpdatedAt || c.createdAt,
+                });
+              }
+            }
+          } else if (Array.isArray(data?.list) || Array.isArray(data?.sessions) || Array.isArray(data?.conversations)) {
+            const arr = data.list || data.sessions || data.conversations;
+            for (const s of arr) {
+              if (!s || typeof s !== 'object') continue;
+              const msgs = s.messages || s.turns || s.history || s.bubbles || [];
+              if (Array.isArray(msgs) && msgs.length) {
+                buckets.push({
+                  id: String(s.sessionId || s.id || shortHash(JSON.stringify(s).slice(0, 120))),
+                  msgs,
+                  ts: s.updatedAt || s.createdAt || s.timestamp,
+                });
+              }
+            }
+          } else if (Array.isArray(data) && data.length && typeof data[0] === 'object') {
+            buckets.push({ id: shortHash(`${target.dbPath}:${row.key}`), msgs: data, ts: stat.mtimeMs });
+          }
+
+          for (const b of buckets) {
+            const sessionId = `${agentName}:${b.id}`;
+            if (!ctx.claimSession(sessionId, b.id)) continue;
+            const parsed = extractTurnsFromIdeMessages(b.msgs, toMs(b.ts) || stat.mtimeMs);
+            if (!parsed.turns.length) continue;
+            const startedCn = toCnStr(parsed.firstMs || stat.mtimeMs);
+            const endedCn = toCnStr(parsed.lastMs || parsed.firstMs || stat.mtimeMs);
+            if (endedCn && endedCn < ctx.startCn && startedCn < ctx.startCn) continue;
+            if (ctx.endCn && startedCn > ctx.endCn) continue;
+
+            const repo = target.repo || agentName;
+            ctx.registerProject(repo, target.localPath);
+            if (ctx.isUnchanged(sessionId, parsed.msgCount, mtime)) {
+              ctx.skippedUnchanged += 1;
+              continue;
+            }
+
+            const built = buildTurnRecords(
+              parsed.turns,
+              { sessionId, shortId: shortHash(b.id), repo, agent: agentName, mode: 'single' },
+              ctx.startCn,
+              ctx.sealedWeeks,
+              ctx.weeksMap,
+              ctx.seenTurnIds,
+            );
+            ctx.turnsToPush.push(...built);
+            ctx.recordWatermark(sessionId, {
+              repo,
+              agent: agentName,
+              mode: 'single',
+              child_count: 0,
+              started_cn: startedCn,
+              ended_cn: endedCn,
+              message_count: parsed.msgCount,
+              extracted_turns: parsed.turns.length,
+              native_mtime: mtime,
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable tables
+    } finally {
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Adapter 9: Orca Cross-Harness & Orca Bot Orchestration (orchestration.db)
 // ---------------------------------------------------------------------------
 
 function collectOrca(candidates, ctx) {
   const orcaPath = candidates[0];
-  if (!orcaPath) return { runs: [], dispatches: [] };
+  if (!orcaPath) return { runs: [], dispatches: [], botRequests: [] };
 
   const runs = [];
   const dispatches = [];
+  const botRequests = [];
   try {
     const db = new DatabaseSync(orcaPath, { readOnly: true });
     const runRepoMap = new Map();
@@ -1564,6 +1866,7 @@ function collectOrca(candidates, ctx) {
       const cnStart = toCnStr(startMs);
       const cnEnd = toCnStr(endMs);
       if (!cnStart || cnStart < ctx.startCn) continue;
+      if (ctx.endCn && cnStart > ctx.endCn) continue;
       const wkInfo = isoWeekInfo(cnStart);
       if (ctx.sealedWeeks.has(wkInfo.isoWeek)) continue;
 
@@ -1610,12 +1913,61 @@ function collectOrca(candidates, ctx) {
         reason,
       });
     }
+
+    // Collect Orca Bot-to-Bot / Lark Bot prompts & orchestration efficiency
+    try {
+      const botTable = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='bot_requests'")
+        .get();
+      if (botTable) {
+        const bRows = db
+          .prepare(
+            `SELECT br.message_id, br.from_bot_id, br.to_bot_id, br.purpose, br.depth,
+                    br.record, br.created_at, bo.outcome, bo.recorded_at, bo.ended_at
+             FROM bot_requests br
+             LEFT JOIN bot_request_outcomes bo ON bo.message_id = br.message_id
+             ORDER BY br.created_at ASC`,
+          )
+          .all();
+        for (const b of bRows) {
+          const startMs = toMs(b.created_at);
+          const endMs = toMs(b.ended_at || b.recorded_at) || startMs;
+          const cnStart = toCnStr(startMs);
+          if (!cnStart || cnStart < ctx.startCn) continue;
+          if (ctx.endCn && cnStart > ctx.endCn) continue;
+          let rec = {};
+          try {
+            rec = JSON.parse(String(b.record || '{}'));
+          } catch {
+            rec = {};
+          }
+          const durSec = Math.max(0, Math.floor((endMs - startMs) / 1000));
+          const reqText = String(rec.request || '').trim();
+          botRequests.push({
+            id: String(b.message_id),
+            time: cnStart,
+            from_bot: String(rec.fromBotName || b.from_bot_id || 'bot'),
+            to_bot: String(rec.toBotName || b.to_bot_id || 'bot'),
+            purpose: String(b.purpose || rec.purpose || 'question'),
+            depth: Number(b.depth || rec.depth || 1),
+            source: String(rec.conversation?.source || 'orca'),
+            outcome: String(b.outcome || 'pending'),
+            duration_sec: durSec,
+            prompt_chars: reqText.length,
+            request_preview: reqText.slice(0, 220),
+          });
+        }
+      }
+    } catch {
+      // ignore if bot_requests table schema differs
+    }
+
     db.close();
   } catch {
     // ignore if unreadable
   }
 
-  return { runs, dispatches };
+  return { runs, dispatches, botRequests };
 }
 
 // ---------------------------------------------------------------------------
@@ -1790,9 +2142,12 @@ async function main() {
 
   const dirs = resolvePlatformDirs();
   const seenSessionKeys = new Set();
+  activeEndCn = opts.until ? `${opts.until} 23:59:59` : '';
   const ctx = {
     since: opts.since,
+    until: opts.until,
     startCn: `${opts.since} 00:00:00`,
+    endCn: activeEndCn,
     sealedWeeks,
     remoteWm,
     projectsMap: new Map(),
@@ -1826,13 +2181,17 @@ async function main() {
     },
   };
 
-  console.log('🔍 正在直接扫描本机原生 AI 工具日志（已完全脱离 AgentsView，杜绝重复会话）...');
+  console.log(
+    `🔍 正在扫描本机原生 AI 工具日志（时间范围：${opts.since} ~ ${opts.until || '至今'}）...`,
+  );
   const { codexDirect, codexSub } = collectCodex(dirs.codexSessionsDirs, ctx);
   const { swarmSessions, singleSessions } = collectAntigravity(dirs.antigravityRoots, ctx);
   collectClaudeCode(dirs.claudeProjectsDirs, ctx);
   collectWorkBuddy(dirs.workbuddyProjectsDirs, ctx);
   collectDeepSeekHarness(dirs.dshSessionsDirs, ctx);
   collectDoubaoWork(dirs.doubaoDirs, ctx);
+  collectVscdbIde(dirs.cursorUserDirs, 'cursor', ctx);
+  collectVscdbIde(dirs.traeUserDirs, 'trae', ctx);
   const orca = collectOrca(dirs.orcaDbCandidates, ctx);
 
   // Link Orca dispatches to nearest preceding Codex turn
@@ -1977,6 +2336,24 @@ async function main() {
           prompt_chars: d.prompt_chars, output_chars: d.output_chars,
           verdict: d.verdict, verdict_label: d.verdict_label, reason: d.reason,
         })),
+      },
+      orca_bot_orchestration: {
+        total_requests: orca.botRequests.length,
+        answered_count: orca.botRequests.filter((x) => x.outcome === 'answered').length,
+        avg_duration_sec: Math.round(
+          orca.botRequests.reduce((a, x) => a + x.duration_sec, 0) / Math.max(1, orca.botRequests.length),
+        ),
+        max_depth: orca.botRequests.reduce((m, x) => Math.max(m, x.depth), 0),
+        by_pair: [...new Set(orca.botRequests.map((x) => `${x.from_bot} ➔ ${x.to_bot}`))].map((pair) => {
+          const grp = orca.botRequests.filter((x) => `${x.from_bot} ➔ ${x.to_bot}` === pair);
+          return {
+            pair,
+            count: grp.length,
+            answered: grp.filter((x) => x.outcome === 'answered').length,
+            avg_duration_sec: Math.round(grp.reduce((a, x) => a + x.duration_sec, 0) / Math.max(1, grp.length)),
+          };
+        }),
+        requests: orca.botRequests.slice(-50),
       },
     },
   };

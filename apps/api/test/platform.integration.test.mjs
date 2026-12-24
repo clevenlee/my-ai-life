@@ -34,6 +34,7 @@ const { getAttachmentFile, saveUploadedAttachment } = await import('../src/servi
 const { getIngestWatermark, MachineMismatchError, pushIncrementalIngest } = await import('../src/services/ingest.service.ts');
 const { createUserDevice, unbindDeviceFingerprint } = await import('../src/services/device.service.ts');
 const { getOverview } = await import('../src/services/overview.service.ts');
+const { getEfficiencyData } = await import('../src/services/efficiency.service.ts');
 
 const fakeReq = {
   headers: { host: '127.0.0.1:4190', 'user-agent': 'node-test' },
@@ -83,10 +84,12 @@ test('Full multi-user auth, admin approval, sharing isolation, personal favorite
   assert.equal(listFavorites(aliceLogin.user.id).length, 1);
   assert.equal(listFavorites(aliceLogin.user.id)[0].title, 'Alice Own Prompt');
 
-  // 5b. Managed prompt tags (create, rename propagation, disable; harness tags pre-seeded)
+  // 5b. Managed prompt tags (create, rename propagation, disable; harness tags including Cursor & Trae pre-seeded)
   const initialTags = listPromptTags(true);
   assert.ok(initialTags.some((t) => t.name === 'Codex' && t.groupType === 'harness'));
   assert.ok(initialTags.some((t) => t.name === 'Orca' && t.groupType === 'harness'));
+  assert.ok(initialTags.some((t) => t.name === 'Cursor' && t.groupType === 'harness'));
+  assert.ok(initialTags.some((t) => t.name === 'Trae' && t.groupType === 'harness'));
   const customTag = createPromptTag({ name: '需求评审', groupType: 'scenario' });
   assert.equal(customTag.enabled, true);
 
@@ -274,6 +277,53 @@ test('Full multi-user auth, admin approval, sharing isolation, personal favorite
   });
   assert.equal(wmRebound.device.boundHostname, 'Alice-New-MBP');
 
+  // 6c. Multi-device efficiency merge (Machine A + Machine B merge cleanly without overwriting!) + Orca Bot + Multi-Harness
+  pushIncrementalIngest(
+    devOffice.ingestToken,
+    {
+      sourceHost: 'Alice-New-MBP',
+      machineFingerprint: 'FP_NEW_MAC_333',
+      mode: 'incremental',
+      efficiency: {
+        codex_direct_vs_subagent: {
+          direct: { session_count: 2, user_turns: 10, total_msgs: 40, parent_msgs: 40, child_msgs: 0, parent_active_min: 20, child_active_min: 0, total_active_min: 20, total_tokens_m: 1.5, parent_tokens_m: 1.5, child_tokens_m: 0 },
+          subagent: { session_count: 1, user_turns: 5, total_children: 3, parent_msgs: 20, child_msgs: 60, total_msgs: 80, parent_active_min: 10, child_active_min: 30, total_active_min: 40, total_tokens_m: 2.0, parent_tokens_m: 1.2, child_tokens_m: 0.8 },
+          by_repo: [{ repo: 'demo-app', direct_sessions: 2, subagent_sessions: 1, subagent_children: 3, direct_turns: 10, subagent_turns: 5, direct_tokens_m: 1.5, subagent_tokens_m: 2.0 }],
+        },
+        orca_bot_orchestration: {
+          requests: [{ id: 'bot-1', time: '2026-12-21 16:00:00', from_bot: 'BotA', to_bot: 'BotB', purpose: 'question', depth: 1, source: 'lark', outcome: 'answered', duration_sec: 30, request_preview: '审阅方案' }],
+        },
+      },
+    },
+    'office-mac',
+  );
+  pushIncrementalIngest(
+    devHome.ingestToken,
+    {
+      sourceHost: 'Alice-Home-iMac',
+      machineFingerprint: 'FP_HOME_999',
+      mode: 'incremental',
+      efficiency: {
+        codex_direct_vs_subagent: {
+          direct: { session_count: 3, user_turns: 15, total_msgs: 60, parent_msgs: 60, child_msgs: 0, parent_active_min: 30, child_active_min: 0, total_active_min: 30, total_tokens_m: 2.5, parent_tokens_m: 2.5, child_tokens_m: 0 },
+          subagent: { session_count: 0, user_turns: 0, total_children: 0, parent_msgs: 0, child_msgs: 0, total_msgs: 0, parent_active_min: 0, child_active_min: 0, total_active_min: 0, total_tokens_m: 0, parent_tokens_m: 0, child_tokens_m: 0 },
+          by_repo: [{ repo: 'demo-app', direct_sessions: 3, subagent_sessions: 0, subagent_children: 0, direct_turns: 15, subagent_turns: 0, direct_tokens_m: 2.5, subagent_tokens_m: 0 }],
+        },
+        orca_bot_orchestration: {
+          requests: [{ id: 'bot-2', time: '2026-12-22 10:00:00', from_bot: 'BotA', to_bot: 'BotB', purpose: 'question', depth: 2, source: 'lark', outcome: 'answered', duration_sec: 50, request_preview: '复核架构' }],
+        },
+      },
+    },
+    'home-imac',
+  );
+  const mergedEff = getEfficiencyData(aliceLogin.user.id);
+  assert.equal(mergedEff.codex_direct_vs_subagent.direct.session_count, 5);
+  assert.equal(mergedEff.codex_direct_vs_subagent.direct.user_turns, 25);
+  assert.equal(mergedEff.orca_bot_orchestration.total_requests, 2);
+  assert.equal(mergedEff.orca_bot_orchestration.avg_duration_sec, 40);
+  assert.equal(mergedEff.multi_harness_summary.merged_devices, 2);
+  assert.ok(mergedEff.multi_harness_summary.total_turns >= 1);
+
   // 7. Admin dashboard reflects logins, uploads, and usage counts
   recordUsage(aliceLogin.user.id, 'timeline', '/api/timeline');
   const aliceOv = getOverview(aliceLogin.user.id, aliceLogin.user.id);
@@ -283,7 +333,7 @@ test('Full multi-user auth, admin approval, sharing isolation, personal favorite
   assert.equal(dash.summary.totalUsers, 2);
   assert.equal(dash.summary.activeUsers, 2);
   assert.ok(dash.summary.totalLogins >= 2);
-  assert.equal(dash.summary.totalUploads, 2);
+  assert.equal(dash.summary.totalUploads, 4);
   assert.ok(dash.summary.totalUsageCalls >= 1);
 
   resetDbForTests();

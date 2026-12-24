@@ -2,11 +2,13 @@
   <div class="page-container">
     <div class="eff-anchor-bar">
       <span style="font-size:12px;font-weight:700;color:var(--muted);">快速定位分析段：</span>
-      <a class="eff-anchor-pill" href="#eff-sec-codex">① Codex 直出 vs 子智能体（独立对比）</a>
-      <a class="eff-anchor-pill" href="#eff-sec-swarm">② Antigravity Swarm（干活 vs 编排）</a>
-      <a class="eff-anchor-pill" href="#eff-sec-orca">③ Orca 跨 Harness（Codex ➔ Agy ROI）</a>
+      <a class="eff-anchor-pill" href="#eff-sec-codex">① Codex 直出 vs 子智能体</a>
+      <a class="eff-anchor-pill" href="#eff-sec-swarm">② Antigravity Swarm</a>
+      <a class="eff-anchor-pill" href="#eff-sec-orca">③ Orca 跨 Harness</a>
+      <a class="eff-anchor-pill" href="#eff-sec-orca-bot">④ Orca Bot 编排</a>
+      <a class="eff-anchor-pill" href="#eff-sec-multi">⑤ 全平台多 Harness 总览</a>
       <span v-if="eff?.updatedAt" style="margin-left:auto;font-size:11.5px;color:var(--subtle);">
-        数据快照：{{ eff.updatedAt }}
+        数据快照：{{ eff.updatedAt }}<template v-if="mh.merged_devices > 1"> · 已自动聚合 {{ mh.merged_devices }} 台设备</template>
       </span>
     </div>
 
@@ -397,6 +399,113 @@
           </table>
         </div>
       </section>
+
+      <!-- =================================================================== -->
+      <!-- SECTION 4: Orca Bot Prompts & Orchestration Efficiency              -->
+      <!-- =================================================================== -->
+      <section id="eff-sec-orca-bot" class="panel" style="border-top:4px solid #f59e0b;scroll-margin-top:118px;">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--border);">
+          <div>
+            <h2 style="margin:0;font-size:18px;font-weight:800;">④ Orca Bot 提示词与多 Bot 编排效率</h2>
+            <p style="margin:4px 0 0;font-size:13px;color:var(--muted);">
+              单独统计 <code>orchestration.db</code> 中 <code>bot_requests</code> / <code>bot_request_outcomes</code> 的 Bot 间调用链路、响应时延、委派深度与应答率。
+            </p>
+          </div>
+          <span class="badge b-gold">Bot 请求 {{ ob.total_requests || 0 }} 次</span>
+        </div>
+
+        <div v-if="!ob.total_requests" class="empty-state" style="padding:26px;">
+          暂无 Orca Bot 编排记录（重新运行新版同步客户端上传后自动采集 <code>bot_requests</code>）。
+        </div>
+        <template v-else>
+          <div class="kpi-strip">
+            <div class="kpi-box"><div class="kpi-box-v">{{ ob.total_requests }} 次</div><div class="kpi-box-l">Bot 编排请求总数</div></div>
+            <div class="kpi-box"><div class="kpi-box-v" style="color:#059669;">{{ ob.answered_count }} 次 ({{ Math.round((ob.answered_count / Math.max(1, ob.total_requests)) * 100) }}%)</div><div class="kpi-box-l">成功应答数与应答率</div></div>
+            <div class="kpi-box"><div class="kpi-box-v">{{ ob.avg_duration_sec }} 秒</div><div class="kpi-box-l">平均 Bot 响应时延</div></div>
+            <div class="kpi-box"><div class="kpi-box-v">Depth {{ ob.max_depth }}</div><div class="kpi-box-l">最大 Bot 级联深度</div></div>
+          </div>
+
+          <div v-if="ob.by_pair?.length" class="tbl-wrap" style="margin-bottom:14px;">
+            <table class="data-tbl">
+              <thead>
+                <tr><th>Bot 协同链路（发起 ➔ 接收）</th><th class="num">调用次数</th><th class="num">成功应答</th><th class="num">平均耗时</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="p in ob.by_pair" :key="p.pair">
+                  <td><strong>{{ p.pair }}</strong></td>
+                  <td class="num">{{ p.count }}</td>
+                  <td class="num">{{ p.answered }}</td>
+                  <td class="num">{{ p.avg_duration_sec }} 秒</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div v-if="ob.requests?.length" class="tbl-wrap">
+            <table class="data-tbl">
+              <thead>
+                <tr><th>时间</th><th>链路</th><th>来源 / 类型</th><th class="num">深度</th><th class="num">耗时</th><th>结果</th><th>提示词摘要</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="r in ob.requests" :key="r.id">
+                  <td style="white-space:nowrap;">{{ (r.time || '').slice(5, 16) }}</td>
+                  <td style="white-space:nowrap;"><strong>{{ r.from_bot }}</strong> ➔ {{ r.to_bot }}</td>
+                  <td><span class="badge b-muted">{{ r.source }} · {{ r.purpose }}</span></td>
+                  <td class="num">D{{ r.depth }}</td>
+                  <td class="num">{{ r.duration_sec }}s</td>
+                  <td><span class="badge" :class="r.outcome === 'answered' ? 'b-good' : 'b-warn'">{{ r.outcome }}</span></td>
+                  <td style="font-size:12px;color:var(--muted);max-width:340px;">{{ r.request_preview }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- SECTION 5: All-Platform Multi-Harness Live Efficiency Summary       -->
+      <!-- =================================================================== -->
+      <section id="eff-sec-multi" class="panel" style="border-top:4px solid #059669;scroll-margin-top:118px;">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--border);">
+          <div>
+            <h2 style="margin:0;font-size:18px;font-weight:800;">⑤ 全平台多 Harness 综合效率总览（含 Cursor / Trae / Claude / WorkBuddy 等）</h2>
+            <p style="margin:4px 0 0;font-size:13px;color:var(--muted);">
+              基于该成员已上传的全部多设备 <code>timeline_turns</code> 实时汇总，覆盖所有支持的 AI 开发平台，多台电脑自动聚合不互相覆盖。
+            </p>
+          </div>
+          <span class="badge b-good">{{ mh.total_agents || 0 }} 个平台 · 共 {{ mh.total_turns || 0 }} 轮</span>
+        </div>
+
+        <div v-if="!mh.by_agent?.length" class="empty-state" style="padding:26px;">暂无已上传的对话记录。</div>
+        <div v-else class="tbl-wrap">
+          <table class="data-tbl">
+            <thead>
+              <tr>
+                <th>平台 / Harness</th>
+                <th class="num">会话数</th>
+                <th class="num">人工轮次</th>
+                <th class="num">核心大任务占比</th>
+                <th class="num">累计工时</th>
+                <th class="num">均轮耗时</th>
+                <th class="num">工具调用总数</th>
+                <th class="num">提示词 / 输出总字数</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="a in mh.by_agent" :key="a.agent">
+                <td><span class="badge b-codex">{{ a.agent }}</span></td>
+                <td class="num">{{ a.sessions }}</td>
+                <td class="num"><strong>{{ a.turns }}</strong></td>
+                <td class="num">{{ a.major_turns }} ({{ a.major_pct }}%)</td>
+                <td class="num">{{ a.active_hours }}h</td>
+                <td class="num">{{ a.avg_turn_min }} 分</td>
+                <td class="num">{{ a.tool_calls.toLocaleString() }} ({{ a.avg_tools_per_turn }}/轮)</td>
+                <td class="num">{{ fmtChars(a.prompt_chars) }} / {{ fmtChars(a.output_chars) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
     </template>
   </div>
 </template>
@@ -404,7 +513,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { api } from '../api/client';
-import { fmtTokM } from '../utils/format';
+import { fmtChars, fmtTokM } from '../utils/format';
 
 const props = defineProps<{ ownerId: string; refreshTick: number }>();
 
@@ -417,6 +526,8 @@ const orcaVerdictF = ref('all');
 const cd = computed(() => eff.value?.codex_direct_vs_subagent || { direct: {}, subagent: {}, by_repo: [], top_direct_sessions: [], top_subagent_sessions: [] });
 const sw = computed(() => eff.value?.antigravity_swarm || { sessions: [], single_baseline: {} });
 const oc = computed(() => eff.value?.orca_cross_harness || { by_repo: [], dispatches: [], runs: [] });
+const ob = computed(() => eff.value?.orca_bot_orchestration || { total_requests: 0, answered_count: 0, avg_duration_sec: 0, max_depth: 0, by_pair: [], requests: [] });
+const mh = computed(() => eff.value?.multi_harness_summary || { total_agents: 0, merged_devices: 0, total_turns: 0, total_hours: 0, by_agent: [] });
 
 const throughputX = computed(() => (Number(cd.value.subagent?.msgs_per_turn || 0) / Math.max(0.1, Number(cd.value.direct?.msgs_per_turn || 1))).toFixed(1));
 const subParentMsgPct = computed(() => Math.round((Number(cd.value.subagent?.parent_msgs || 0) / Math.max(1, Number(cd.value.subagent?.total_msgs || 1))) * 1000) / 10);

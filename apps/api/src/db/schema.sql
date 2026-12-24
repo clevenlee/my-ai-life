@@ -306,13 +306,23 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_fav_user_source_unique
   WHERE source_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_fav_user ON prompt_favorites(user_id, updated_at DESC);
 
--- 16. Efficiency snapshots (per user, 3 strictly separated sections)
+-- 16. Efficiency snapshots (merged per user across all devices)
 CREATE TABLE IF NOT EXISTS efficiency_snapshots (
   owner_user_id TEXT NOT NULL DEFAULT 'usr_admin',
   section_key TEXT NOT NULL,
   payload_json TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (owner_user_id, section_key)
+);
+
+-- 16b. Per-device efficiency snapshots so multi-machine uploads merge cleanly without overwriting
+CREATE TABLE IF NOT EXISTS device_efficiency_snapshots (
+  owner_user_id TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  section_key TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (owner_user_id, device_id, section_key)
 );
 
 -- 17. Admin local sync audit history

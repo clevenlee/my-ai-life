@@ -32,7 +32,7 @@
           📋 开发记录 <span class="tab-pill">{{ overview?.stats.humanTurns ?? '-' }}</span>
         </button>
         <button class="main-tab" :class="{ active: activeTab === 'efficiency' }" @click="activeTab = 'efficiency'">
-          ⚡ 执行效率 <span class="tab-pill">3段</span>
+          ⚡ 执行效率 <span class="tab-pill">5段</span>
         </button>
         <button class="main-tab" :class="{ active: activeTab === 'prompts' }" @click="activeTab = 'prompts'">
           ✨ 优秀提示词 <span class="tab-pill">{{ overview?.stats.promptCases ?? '-' }}</span>

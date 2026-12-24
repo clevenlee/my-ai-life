@@ -16,6 +16,8 @@ export function detectHarnessTags(node: Pick<TimelineNode, 'agent' | 'mode' | 'o
   if (ag === 'codex') tags.push('Codex');
   else if (ag === 'antigravity' || ag === 'antigravity-cli') tags.push('Antigravity');
   else if (ag === 'claude' || ag === 'claude-code') tags.push('Claude Code');
+  else if (ag === 'cursor') tags.push('Cursor');
+  else if (ag === 'trae') tags.push('Trae');
   else if (ag === 'workbuddy') tags.push('WorkBuddy');
   else if (ag.includes('deepseek')) tags.push('DeepSeek Harness');
   else if (ag.includes('doubao')) tags.push('豆包工作');

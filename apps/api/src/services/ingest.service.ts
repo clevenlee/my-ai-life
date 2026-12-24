@@ -1,4 +1,5 @@
 import { getDb, nowCnStr } from '../db/sqlite.ts';
+import { mergeDeviceEfficiencySnapshots } from './efficiency.service.ts';
 
 export class MachineMismatchError extends Error {
   public readonly code = 'MACHINE_MISMATCH';
@@ -515,17 +516,27 @@ export function pushIncrementalIngest(
       );
     }
 
-    const upsertEff = db.prepare(
-      `INSERT INTO efficiency_snapshots(owner_user_id, section_key, payload_json, updated_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(owner_user_id, section_key) DO UPDATE SET
+    const upsertDevEff = db.prepare(
+      `INSERT INTO device_efficiency_snapshots(owner_user_id, device_id, section_key, payload_json, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(owner_user_id, device_id, section_key) DO UPDATE SET
          payload_json = excluded.payload_json,
          updated_at = excluded.updated_at`,
     );
-    for (const key of ['codex_direct_vs_subagent', 'antigravity_swarm', 'orca_cross_harness']) {
+    let hasEffUpdate = false;
+    for (const key of [
+      'codex_direct_vs_subagent',
+      'antigravity_swarm',
+      'orca_cross_harness',
+      'orca_bot_orchestration',
+    ]) {
       if (payload.efficiency && payload.efficiency[key]) {
-        upsertEff.run(auth.userId, key, JSON.stringify(payload.efficiency[key]), ts);
+        upsertDevEff.run(auth.userId, auth.deviceId, key, JSON.stringify(payload.efficiency[key]), ts);
+        hasEffUpdate = true;
       }
+    }
+    if (hasEffUpdate) {
+      mergeDeviceEfficiencySnapshots(auth.userId);
     }
 
     db.prepare(

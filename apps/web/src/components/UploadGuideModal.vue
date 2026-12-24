@@ -16,11 +16,31 @@
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px;background:#f8fafc;border:1px solid var(--border);border-radius:10px;">
         <div>
           <div style="font-weight:700;font-size:13.5px;">第一步：下载零依赖跨平台 Node.js 原生增量客户端（支持 macOS / Windows / Linux，需 Node ≥ 22.5）</div>
-          <div style="font-size:12px;color:var(--subtle);">无需安装 AgentsView，直接只读采集 Codex / Antigravity / Claude Code / WorkBuddy / DeepSeek Harness (含 Desktop) / 豆包工作 / Orca；首次带 <code>--url</code> 运行会自动记住本机地址，以后只需执行 <code>node my-ai-life-sync-agent.mjs</code> 即可秒级增量同步。</div>
+          <div style="font-size:12px;color:var(--subtle);">无需安装 AgentsView，直接只读采集 Codex / Antigravity / Claude Code / <strong>Cursor</strong> / <strong>Trae (含 Trae CN)</strong> / WorkBuddy / DeepSeek Harness / 豆包工作 / Orca（含 Bot 编排）；支持多机效率自动聚合不覆盖。</div>
         </div>
         <a href="/api/agent/download" download="my-ai-life-sync-agent.mjs" class="btn btn-sync" style="text-decoration:none;">
           ⬇️ 下载 my-ai-life-sync-agent.mjs
         </a>
+      </div>
+
+      <!-- Optional Upload Date Range Picker -->
+      <div style="display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap;padding:10px 14px;background:#f0fdfa;border:1px solid #99f6e4;border-radius:10px;">
+        <div class="field" style="min-width:155px;">
+          <label>📅 上传起始日期（可选 --since）</label>
+          <input v-model="sinceDate" type="date" class="ctrl" />
+        </div>
+        <div class="field" style="min-width:155px;">
+          <label>📅 上传结束日期（可选 --until）</label>
+          <input v-model="untilDate" type="date" class="ctrl" />
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;padding-bottom:2px;">
+          <button type="button" class="btn btn-sm" @click="applyPresetDays(7)">最近 7 天</button>
+          <button type="button" class="btn btn-sm" @click="applyPresetMonth">本月</button>
+          <button type="button" class="btn btn-sm" @click="sinceDate = ''; untilDate = ''">不限（默认增量）</button>
+        </div>
+        <span style="font-size:11.5px;color:#115e59;margin-left:auto;">
+          下方「⌨️ 复制命令」会自动带上所选时间段参数
+        </span>
       </div>
 
       <!-- Add New Machine Form -->
@@ -74,7 +94,7 @@
               <button
                 type="button"
                 class="btn btn-sm"
-                @click="doCopy(`node my-ai-life-sync-agent.mjs --url &quot;${d.ingestUrl}&quot;`, `已复制 ${d.machineCode} 运行命令`)"
+                @click="doCopy(buildSyncCommand(d), `已复制 ${d.machineCode} 运行命令`)"
               >
                 ⌨️ 复制命令
               </button>
@@ -120,6 +140,32 @@ const creating = ref(false);
 const devices = ref<UserIngestDevice[]>([]);
 const newMachineCode = ref('');
 const newLabel = ref('');
+const sinceDate = ref('');
+const untilDate = ref('');
+
+function todayCnDate(): string {
+  return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function applyPresetDays(days: number) {
+  const end = new Date(Date.now() + 8 * 3600 * 1000);
+  const start = new Date(end.getTime() - (days - 1) * 86400 * 1000);
+  sinceDate.value = start.toISOString().slice(0, 10);
+  untilDate.value = end.toISOString().slice(0, 10);
+}
+
+function applyPresetMonth() {
+  const today = todayCnDate();
+  sinceDate.value = `${today.slice(0, 8)}01`;
+  untilDate.value = today;
+}
+
+function buildSyncCommand(d: UserIngestDevice): string {
+  const parts = [`node my-ai-life-sync-agent.mjs --url "${d.ingestUrl}"`];
+  if (sinceDate.value) parts.push(`--since ${sinceDate.value}`);
+  if (untilDate.value) parts.push(`--until ${untilDate.value}`);
+  return parts.join(' ');
+}
 
 let cleanupFallback = () => {};
 onMounted(() => {
