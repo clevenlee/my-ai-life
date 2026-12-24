@@ -384,32 +384,85 @@ export function purgeUserData(
         throw new Error('请指定有效的上传批次 ID');
       }
       const logRow = db
-        .prepare('SELECT id, device_id, message FROM upload_logs WHERE id = ? AND user_id = ?')
-        .get(logId, userId) as { id: number; device_id?: string; message?: string } | undefined;
+        .prepare('SELECT id, device_id, machine_code, added_turns, message FROM upload_logs WHERE id = ? AND user_id = ?')
+        .get(logId, userId) as
+        | { id: number; device_id?: string; machine_code?: string; added_turns?: number; message?: string }
+        | undefined;
       if (!logRow) throw new Error('找不到该用户的指定上传记录');
 
+      const taggedTurnCount = Number(
+        (
+          db
+            .prepare('SELECT COUNT(*) as c FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id = ?')
+            .get(userId, logId) as { c?: number }
+        ).c || 0,
+      );
+      const taggedOrcaCount = Number(
+        (
+          db
+            .prepare('SELECT COUNT(*) as c FROM orca_dispatches WHERE owner_user_id = ? AND upload_log_id = ?')
+            .get(userId, logId) as { c?: number }
+        ).c || 0,
+      );
+
+      // Legacy fallback: uploads created before `upload_log_id` tracking have `upload_log_id IS NULL`.
+      // Match them by `<userId>:<machineCode>:%` when no tagged rows exist for this upload batch.
+      const useLegacyFallback = taggedTurnCount === 0 && taggedOrcaCount === 0 && Number(logRow.added_turns || 0) > 0;
+      const legacyPrefix = `${userId}:${logRow.machine_code || 'default-machine'}:%`;
+
       const affectedWeeks = (
-        db
-          .prepare(
-            `SELECT DISTINCT iso_week FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id = ?
-             UNION
-             SELECT DISTINCT iso_week FROM orca_dispatches WHERE owner_user_id = ? AND upload_log_id = ?`,
-          )
-          .all(userId, logId, userId, logId) as { iso_week: string }[]
-      ).map((r) => r.iso_week);
+        useLegacyFallback
+          ? db
+              .prepare(
+                `SELECT DISTINCT iso_week FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id IS NULL AND id LIKE ?
+                 UNION
+                 SELECT DISTINCT iso_week FROM orca_dispatches WHERE owner_user_id = ? AND upload_log_id IS NULL AND id LIKE ?`,
+              )
+              .all(userId, legacyPrefix, userId, legacyPrefix)
+          : db
+              .prepare(
+                `SELECT DISTINCT iso_week FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id = ?
+                 UNION
+                 SELECT DISTINCT iso_week FROM orca_dispatches WHERE owner_user_id = ? AND upload_log_id = ?`,
+              )
+              .all(userId, logId, userId, logId)
+      ).map((r) => String((r as { iso_week: string }).iso_week));
 
       const affectedSessions = (
-        db
-          .prepare('SELECT DISTINCT session_id FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id = ?')
-          .all(userId, logId) as { session_id: string }[]
-      ).map((r) => r.session_id);
+        useLegacyFallback
+          ? db
+              .prepare(
+                'SELECT DISTINCT session_id FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id IS NULL AND id LIKE ?',
+              )
+              .all(userId, legacyPrefix)
+          : db
+              .prepare('SELECT DISTINCT session_id FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id = ?')
+              .all(userId, logId)
+      ).map((r) => String((r as { session_id: string }).session_id));
 
-      deletedTurns = Number(
-        db.prepare('DELETE FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id = ?').run(userId, logId).changes,
-      );
-      deletedOrca = Number(
-        db.prepare('DELETE FROM orca_dispatches WHERE owner_user_id = ? AND upload_log_id = ?').run(userId, logId).changes,
-      );
+      if (useLegacyFallback) {
+        deletedTurns = Number(
+          db
+            .prepare('DELETE FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id IS NULL AND id LIKE ?')
+            .run(userId, legacyPrefix).changes,
+        );
+        deletedOrca = Number(
+          db
+            .prepare('DELETE FROM orca_dispatches WHERE owner_user_id = ? AND upload_log_id IS NULL AND id LIKE ?')
+            .run(userId, legacyPrefix).changes,
+        );
+        db.prepare('DELETE FROM efficiency_snapshots WHERE owner_user_id = ?').run(userId);
+        db.prepare('DELETE FROM device_efficiency_snapshots WHERE owner_user_id = ?').run(userId);
+      } else {
+        deletedTurns = Number(
+          db.prepare('DELETE FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id = ?').run(userId, logId)
+            .changes,
+        );
+        deletedOrca = Number(
+          db.prepare('DELETE FROM orca_dispatches WHERE owner_user_id = ? AND upload_log_id = ?').run(userId, logId)
+            .changes,
+        );
+      }
 
       for (const sid of affectedSessions) {
         // session_id in timeline_turns may have `<machineCode>:` prefix; clear matching watermarks
