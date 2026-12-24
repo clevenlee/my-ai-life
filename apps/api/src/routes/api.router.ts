@@ -1,0 +1,508 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { URL } from 'node:url';
+import type { UserStatus } from '@my-ai-life/shared';
+import { ROOT_DIR } from '../db/sqlite.ts';
+import { getAdminDashboard, resetUserPassword, setUserStatus } from '../services/admin.service.ts';
+import {
+  authenticateRequest,
+  changeOwnPassword,
+  getBaseUrl,
+  loginUser,
+  logoutSession,
+  recordUsage,
+  registerUser,
+  resolveAuthorizedOwnerId,
+  rotateIngestToken,
+} from '../services/auth.service.ts';
+import {
+  createUserDevice,
+  deleteUserDevice,
+  listUserDevices,
+  rotateDeviceToken,
+  unbindDeviceFingerprint,
+} from '../services/device.service.ts';
+import { getEfficiencyData } from '../services/efficiency.service.ts';
+import {
+  getIngestWatermark,
+  MachineMismatchError,
+  pushIncrementalIngest,
+  type IngestPushPayload,
+} from '../services/ingest.service.ts';
+import { getOverview } from '../services/overview.service.ts';
+import {
+  createOrUpdateFavorite,
+  deleteFavorite,
+  listFavorites,
+  listPromptCases,
+} from '../services/prompts.service.ts';
+import { getWorkReview } from '../services/review.service.ts';
+import { listSharePeers, updateMyShares } from '../services/share.service.ts';
+import { getSyncStatus, triggerSync } from '../services/sync.service.ts';
+import { createWechatMilestone, getTimelineByWeek } from '../services/timeline.service.ts';
+
+function sendJson(res: ServerResponse, status: number, data: unknown): void {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+async function readJsonBody<T = Record<string, unknown>>(req: IncomingMessage): Promise<T> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const maxBytes = 64 * 1024 * 1024; // 64MB for batch incremental ingest
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new Error('请求体超过 64MB 上限');
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {} as T;
+  return JSON.parse(raw) as T;
+}
+
+export async function handleApiRequest(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+  const pathname = url.pathname;
+  if (!pathname.startsWith('/api/')) return false;
+  const method = (req.method || 'GET').toUpperCase();
+
+  try {
+    // =========================================================================
+    // 1. Public Endpoints (Health, Auth, Agent Download, Token-Based Ingest)
+    // =========================================================================
+    if (method === 'GET' && pathname === '/api/health') {
+      sendJson(res, 200, { ok: true, time: new Date().toISOString() });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/register') {
+      const body = await readJsonBody<{ username?: string; displayName?: string; password?: string }>(req);
+      if (!body.username || !body.password) {
+        sendJson(res, 400, { error: '请填写用户名和密码' });
+        return true;
+      }
+      const created = registerUser({
+        username: body.username,
+        displayName: body.displayName,
+        password: body.password,
+      });
+      sendJson(res, 201, {
+        ...created,
+        message: '注册申请已提交，请联系管理员审批通过后再登录',
+      });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/login') {
+      const body = await readJsonBody<{ username?: string; password?: string }>(req);
+      if (!body.username || !body.password) {
+        sendJson(res, 400, { error: '请输入用户名和密码' });
+        return true;
+      }
+      try {
+        const result = loginUser({ username: body.username, password: body.password }, req);
+        sendJson(res, 200, result);
+      } catch (e) {
+        sendJson(res, 401, { error: e instanceof Error ? e.message : '登录失败' });
+      }
+      return true;
+    }
+
+    // Downloadable zero-dependency Node.js incremental sync client
+    if (method === 'GET' && pathname === '/api/agent/download') {
+      const agentPath = path.join(ROOT_DIR, 'packages', 'sync-agent', 'sync-agent.mjs');
+      if (!fs.existsSync(agentPath)) {
+        sendJson(res, 404, { error: '未找到同步客户端脚本' });
+        return true;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="my-ai-life-sync-agent.mjs"',
+        'Cache-Control': 'no-store',
+      });
+      fs.createReadStream(agentPath).pipe(res);
+      return true;
+    }
+
+    // Per-user Token-Authenticated Remote Incremental Ingest API (with machine fingerprint guard!)
+    if (method === 'GET' && pathname === '/api/ingest/watermark') {
+      const token =
+        url.searchParams.get('token') ||
+        (req.headers['x-ingest-token'] ? String(req.headers['x-ingest-token']) : '');
+      try {
+        const resData = getIngestWatermark(token, {
+          machineParam: url.searchParams.get('machine') || undefined,
+          machineFingerprint:
+            url.searchParams.get('fingerprint') ||
+            (req.headers['x-machine-fingerprint'] ? String(req.headers['x-machine-fingerprint']) : undefined),
+          sourceHost:
+            url.searchParams.get('host') ||
+            (req.headers['x-machine-host'] ? String(req.headers['x-machine-host']) : undefined),
+          platform:
+            url.searchParams.get('platform') ||
+            (req.headers['x-machine-platform'] ? String(req.headers['x-machine-platform']) : undefined),
+          osUser: url.searchParams.get('osUser') || undefined,
+        });
+        sendJson(res, 200, resData);
+      } catch (e) {
+        if (e instanceof MachineMismatchError) {
+          sendJson(res, 409, { error: e.message, code: e.code, details: e.details });
+        } else {
+          sendJson(res, 401, { error: e instanceof Error ? e.message : '授权失败' });
+        }
+      }
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/ingest/push') {
+      const token =
+        url.searchParams.get('token') ||
+        (req.headers['x-ingest-token'] ? String(req.headers['x-ingest-token']) : '');
+      const machineParam = url.searchParams.get('machine') || undefined;
+      const body = await readJsonBody<IngestPushPayload>(req);
+      try {
+        const result = pushIncrementalIngest(token, body, machineParam);
+        sendJson(res, 200, result);
+      } catch (e) {
+        if (e instanceof MachineMismatchError) {
+          sendJson(res, 409, { error: e.message, code: e.code, details: e.details });
+        } else {
+          const msg = e instanceof Error ? e.message : String(e);
+          sendJson(res, msg.includes('Token') ? 401 : 400, { error: msg });
+        }
+      }
+      return true;
+    }
+
+    // =========================================================================
+    // 2. Authenticated Workspace Endpoints (Require Valid Session Bearer Token)
+    // =========================================================================
+    const auth = authenticateRequest(req);
+    if (!auth) {
+      sendJson(res, 401, { error: '请先登录系统' });
+      return true;
+    }
+    const { user, token: sessionToken } = auth;
+
+    if (method === 'GET' && pathname === '/api/auth/me') {
+      sendJson(res, 200, { user });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/logout') {
+      logoutSession(sessionToken);
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/rotate-token') {
+      const updated = rotateIngestToken(user.id, req);
+      sendJson(res, 200, { user: updated });
+      return true;
+    }
+
+    // Multi-machine Upload Credentials (Devices) CRUD
+    if (method === 'GET' && pathname === '/api/devices') {
+      sendJson(res, 200, { devices: listUserDevices(user.id, getBaseUrl(req)) });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/devices') {
+      const body = await readJsonBody<{ machineCode?: string; label?: string }>(req);
+      if (!body.machineCode?.trim()) {
+        sendJson(res, 400, { error: '请填写机器识别码（如 office-mac）' });
+        return true;
+      }
+      const created = createUserDevice(user.id, { machineCode: body.machineCode, label: body.label }, getBaseUrl(req));
+      sendJson(res, 201, { device: created });
+      return true;
+    }
+
+    const devRotateMatch = pathname.match(/^\/api\/devices\/([^/]+)\/rotate$/);
+    if (method === 'POST' && devRotateMatch) {
+      const device = rotateDeviceToken(user.id, decodeURIComponent(devRotateMatch[1]), getBaseUrl(req));
+      sendJson(res, 200, { device });
+      return true;
+    }
+
+    const devUnbindMatch = pathname.match(/^\/api\/devices\/([^/]+)\/unbind$/);
+    if (method === 'POST' && devUnbindMatch) {
+      const device = unbindDeviceFingerprint(user.id, decodeURIComponent(devUnbindMatch[1]), getBaseUrl(req));
+      sendJson(res, 200, { device });
+      return true;
+    }
+
+    const devDelMatch = pathname.match(/^\/api\/devices\/([^/]+)$/);
+    if (method === 'DELETE' && devDelMatch) {
+      const ok = deleteUserDevice(user.id, decodeURIComponent(devDelMatch[1]));
+      sendJson(res, ok ? 200 : 404, { deleted: ok });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/password') {
+      const body = await readJsonBody<{ oldPassword?: string; newPassword?: string }>(req);
+      if (!body.oldPassword || !body.newPassword) {
+        sendJson(res, 400, { error: '请填写原密码和新密码' });
+        return true;
+      }
+      changeOwnPassword(user.id, body.oldPassword, body.newPassword);
+      sendJson(res, 200, { ok: true, message: '密码已更新' });
+      return true;
+    }
+
+    // Sharing settings (explicit per-user sharing matrix)
+    if (method === 'GET' && pathname === '/api/shares') {
+      sendJson(res, 200, { peers: listSharePeers(user.id) });
+      return true;
+    }
+
+    if (method === 'PUT' && pathname === '/api/shares') {
+      const body = await readJsonBody<{ viewerIds?: string[] }>(req);
+      const peers = updateMyShares(user.id, Array.isArray(body.viewerIds) ? body.viewerIds : []);
+      recordUsage(user.id, 'shares', pathname);
+      sendJson(res, 200, { peers });
+      return true;
+    }
+
+    // Helper: resolve ownerUserId with strict explicit sharing check
+    const resolveOwner = (): string => {
+      const reqOwner = url.searchParams.get('ownerId');
+      return resolveAuthorizedOwnerId(user.id, reqOwner);
+    };
+
+    if (method === 'GET' && pathname === '/api/overview') {
+      const ownerId = resolveOwner();
+      recordUsage(user.id, 'overview', pathname);
+      sendJson(res, 200, getOverview(user.id, ownerId));
+      return true;
+    }
+
+    if (method === 'GET' && pathname === '/api/reviews') {
+      const ownerId = resolveOwner();
+      recordUsage(user.id, 'reviews', pathname);
+      sendJson(
+        res,
+        200,
+        getWorkReview({
+          viewerUserId: user.id,
+          ownerUserId: ownerId,
+          granularity: url.searchParams.get('granularity') || 'week',
+          period: url.searchParams.get('period') || undefined,
+          start: url.searchParams.get('start') || undefined,
+          end: url.searchParams.get('end') || undefined,
+        }),
+      );
+      return true;
+    }
+
+    if (method === 'GET' && pathname === '/api/timeline') {
+      const ownerId = resolveOwner();
+      recordUsage(user.id, 'timeline', pathname);
+      sendJson(
+        res,
+        200,
+        getTimelineByWeek({
+          viewerUserId: user.id,
+          ownerUserId: ownerId,
+          week: url.searchParams.get('week') || undefined,
+          repo: url.searchParams.get('repo') || 'all',
+          role: url.searchParams.get('role') || 'all',
+          q: url.searchParams.get('q') || '',
+          onlyFavorites: url.searchParams.get('onlyFavorites') === '1',
+        }),
+      );
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/wechat') {
+      const body = await readJsonBody<{
+        repo?: string;
+        time?: string;
+        title?: string;
+        navSummary?: string;
+        prompt?: string;
+        output?: string;
+        attachments?: string[];
+      }>(req);
+      if (!body.title?.trim() || !body.prompt?.trim() || !body.time?.trim()) {
+        sendJson(res, 400, { error: '请填写时间、标题与内容' });
+        return true;
+      }
+      const created = createWechatMilestone(user.id, {
+        repo: body.repo || 'general',
+        time: body.time,
+        title: body.title,
+        navSummary: body.navSummary,
+        prompt: body.prompt,
+        output: body.output,
+        attachments: body.attachments,
+      });
+      recordUsage(user.id, 'wechat', pathname);
+      sendJson(res, 201, created);
+      return true;
+    }
+
+    if (method === 'GET' && pathname === '/api/efficiency') {
+      const ownerId = resolveOwner();
+      recordUsage(user.id, 'efficiency', pathname);
+      sendJson(res, 200, getEfficiencyData(ownerId));
+      return true;
+    }
+
+    if (method === 'GET' && pathname === '/api/prompts') {
+      const ownerId = resolveOwner();
+      recordUsage(user.id, 'prompts', pathname);
+      sendJson(res, 200, { items: listPromptCases(user.id, ownerId) });
+      return true;
+    }
+
+    // Personal-level Prompt Favorites CRUD (strictly private to user.id!)
+    if (method === 'GET' && pathname === '/api/favorites') {
+      recordUsage(user.id, 'favorites', pathname);
+      const items = listFavorites(user.id, {
+        repo: url.searchParams.get('repo') || 'all',
+        category: url.searchParams.get('category') || 'all',
+        q: url.searchParams.get('q') || '',
+      });
+      sendJson(res, 200, { items });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/favorites') {
+      const body = await readJsonBody<{
+        id?: string;
+        sourceOwnerId?: string | null;
+        sourceType?: 'timeline' | 'prompt_case' | 'custom';
+        sourceId?: string | null;
+        repo?: string;
+        isoWeek?: string | null;
+        category?: string;
+        tags?: string[];
+        title?: string;
+        promptText?: string;
+        improvedText?: string;
+        note?: string;
+      }>(req);
+      if (!body.title?.trim() || !body.promptText?.trim()) {
+        sendJson(res, 400, { error: '标题和提示词正文不能为空' });
+        return true;
+      }
+      const saved = createOrUpdateFavorite(user.id, {
+        id: body.id,
+        sourceOwnerId: body.sourceOwnerId,
+        sourceType: body.sourceType,
+        sourceId: body.sourceId,
+        repo: body.repo,
+        isoWeek: body.isoWeek,
+        category: body.category,
+        tags: body.tags,
+        title: body.title,
+        promptText: body.promptText,
+        improvedText: body.improvedText,
+        note: body.note,
+      });
+      recordUsage(user.id, 'favorites', pathname);
+      sendJson(res, 200, saved);
+      return true;
+    }
+
+    if (method === 'PUT' && pathname.startsWith('/api/favorites/')) {
+      const id = decodeURIComponent(pathname.slice('/api/favorites/'.length));
+      const body = await readJsonBody<{
+        repo?: string;
+        category?: string;
+        tags?: string[];
+        title?: string;
+        promptText?: string;
+        improvedText?: string;
+        note?: string;
+      }>(req);
+      if (!body.title?.trim() || !body.promptText?.trim()) {
+        sendJson(res, 400, { error: '标题和提示词正文不能为空' });
+        return true;
+      }
+      const saved = createOrUpdateFavorite(user.id, {
+        id,
+        repo: body.repo,
+        category: body.category,
+        tags: body.tags,
+        title: body.title,
+        promptText: body.promptText,
+        improvedText: body.improvedText,
+        note: body.note,
+      });
+      sendJson(res, 200, saved);
+      return true;
+    }
+
+    if (method === 'DELETE' && pathname.startsWith('/api/favorites/')) {
+      const id = decodeURIComponent(pathname.slice('/api/favorites/'.length));
+      const ok = deleteFavorite(user.id, id);
+      sendJson(res, ok ? 200 : 404, { deleted: ok, id });
+      return true;
+    }
+
+    // =========================================================================
+    // 3. Admin-Only Management Endpoints (Approval, Stats, Local Sync Refresh)
+    // =========================================================================
+    if (pathname.startsWith('/api/admin/')) {
+      if (user.role !== 'admin') {
+        sendJson(res, 403, { error: '仅管理员可执行此操作' });
+        return true;
+      }
+
+      if (method === 'GET' && pathname === '/api/admin/dashboard') {
+        sendJson(res, 200, getAdminDashboard());
+        return true;
+      }
+
+      if (method === 'POST' && pathname === '/api/admin/sync') {
+        const body = await readJsonBody<{ rebuild?: boolean }>(req);
+        const result = await triggerSync({ rebuild: Boolean(body.rebuild) });
+        sendJson(res, result.status === 'failed' ? 500 : 200, result);
+        return true;
+      }
+
+      if (method === 'GET' && pathname === '/api/admin/sync/status') {
+        sendJson(res, 200, getSyncStatus());
+        return true;
+      }
+
+      const statusMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)\/status$/);
+      if (method === 'POST' && statusMatch) {
+        const targetId = decodeURIComponent(statusMatch[1]);
+        const body = await readJsonBody<{ status?: UserStatus }>(req);
+        if (!body.status || !['active', 'pending', 'disabled'].includes(body.status)) {
+          sendJson(res, 400, { error: '无效的用户状态' });
+          return true;
+        }
+        setUserStatus(targetId, body.status);
+        sendJson(res, 200, { ok: true, id: targetId, status: body.status });
+        return true;
+      }
+
+      const resetPwMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)\/reset-password$/);
+      if (method === 'POST' && resetPwMatch) {
+        const targetId = decodeURIComponent(resetPwMatch[1]);
+        const newPassword = resetUserPassword(targetId);
+        sendJson(res, 200, { ok: true, id: targetId, newPassword });
+        return true;
+      }
+    }
+
+    sendJson(res, 404, { error: `Unknown API route: ${method} ${pathname}` });
+    return true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const status = msg.includes('无权') ? 403 : 400;
+    sendJson(res, status, { error: msg });
+    return true;
+  }
+}

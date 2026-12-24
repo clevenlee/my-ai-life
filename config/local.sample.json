@@ -1,0 +1,19 @@
+{
+  "ownerId": "usr_admin",
+  "since": "2026-10-01",
+  "projects": [
+    {
+      "id": "example-app",
+      "label": "example-app（示例项目）",
+      "localPath": "/path/to/your/example-app",
+      "keywords": ["example-app", "example_app"],
+      "sortOrder": 1
+    }
+  ],
+  "orcaRunRepoMap": {},
+  "sessionRepoOverrides": {},
+  "extraSwarmWorkers": {},
+  "excludeSessionIds": [],
+  "seedPromptsPath": "",
+  "seedWechatPath": ""
+}

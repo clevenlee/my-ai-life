@@ -1,0 +1,213 @@
+<template>
+  <dialog ref="dlgRef" class="native-dialog reader-wide" closedby="any" aria-labelledby="upload-dlg-title" @close="onClose">
+    <div class="dlg-head">
+      <h1 id="upload-dlg-title">📤 多机器上传码管理 & Node.js 增量同步客户端</h1>
+      <button type="button" class="btn btn-sm" @click="close">✕ 关闭</button>
+    </div>
+
+    <div class="dlg-body" style="display:flex;flex-direction:column;gap:14px;">
+      <div class="callout callout-blue" style="margin:0;">
+        <strong>🛡️ 多机隔离 & 防串台保护机制：</strong>
+        你可以为每台电脑分别创建独立的<strong>机器识别码</strong>与<strong>专属上报 URL</strong>（每台机器独立维护增量水位线，互不干扰）。
+        首次在某台机器运行后，系统自动绑定该机器的<strong>硬件指纹</strong>（macOS <code>IOPlatformUUID</code> / Linux <code>machine-id</code> / Windows <code>MachineGuid</code>）；若不小心把 A 机器的 URL 拿到 B 机器运行，服务端会立即返回 <code>409</code> 拦截并明确报出冲突机器名，防止数据与水位线串台。
+      </div>
+
+      <!-- Download Node.js Client -->
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px;background:#f8fafc;border:1px solid var(--border);border-radius:10px;">
+        <div>
+          <div style="font-weight:700;font-size:13.5px;">第一步：下载零依赖跨平台 Node.js 原生增量客户端（支持 macOS / Windows / Linux，需 Node ≥ 22.5）</div>
+          <div style="font-size:12px;color:var(--subtle);">无需安装 AgentsView，直接只读采集 Codex / Antigravity / Claude Code / WorkBuddy / DeepSeek Harness (含 Desktop) / 豆包工作 / Orca；首次带 <code>--url</code> 运行会自动记住本机地址，以后只需执行 <code>node my-ai-life-sync-agent.mjs</code> 即可秒级增量同步。</div>
+        </div>
+        <a href="/api/agent/download" download="my-ai-life-sync-agent.mjs" class="btn btn-sync" style="text-decoration:none;">
+          ⬇️ 下载 my-ai-life-sync-agent.mjs
+        </a>
+      </div>
+
+      <!-- Add New Machine Form -->
+      <form
+        style="display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap;padding:12px 14px;background:#fffbeb;border:1px solid #fde68a;border-radius:10px;"
+        @submit.prevent="addDevice"
+      >
+        <div class="field" style="flex:1;min-width:190px;">
+          <label>新增机器识别码 *（小写字母/数字/短横线）</label>
+          <input v-model="newMachineCode" class="ctrl" required placeholder="如：office-mac / home-imac / linux-dev" />
+        </div>
+        <div class="field" style="flex:1;min-width:190px;">
+          <label>设备备注（可选）</label>
+          <input v-model="newLabel" class="ctrl" placeholder="如：公司 MacBook Pro M4" />
+        </div>
+        <button type="submit" class="btn btn-primary" :disabled="creating">
+          {{ creating ? '创建中...' : '+ 生成专属上传码与 URL' }}
+        </button>
+      </form>
+
+      <!-- Devices List -->
+      <div>
+        <div style="font-size:13px;font-weight:800;margin-bottom:8px;">
+          💻 我的已配置机器列表（共 {{ devices.length }} 台）
+        </div>
+        <div v-if="loading" class="empty-state">⏳ 正在加载设备列表...</div>
+        <div v-else style="display:flex;flex-direction:column;gap:10px;">
+          <div
+            v-for="d in devices"
+            :key="d.id"
+            style="border:1px solid var(--border);border-radius:10px;padding:12px 14px;background:#fff;display:flex;flex-direction:column;gap:8px;"
+          >
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+              <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                <span class="badge b-codex" style="font-size:12px;">💻 {{ d.machineCode }}</span>
+                <strong style="font-size:13.5px;">{{ d.label || d.machineCode }}</strong>
+                <span v-if="d.boundFingerprint" class="badge b-good" :title="`硬件指纹: ${d.boundFingerprint}`">
+                  🔒 已绑定：{{ d.boundHostname || '未知主机' }} ({{ d.boundPlatform || '-' }})
+                </span>
+                <span v-else class="badge b-warn">⏳ 待首次上传自动绑定本机指纹</span>
+              </div>
+              <div style="font-size:11.5px;color:var(--subtle);">
+                已上传 {{ d.uploadCount }} 次
+                <template v-if="d.lastUploadAt"> · 最近 {{ d.lastUploadAt }}</template>
+              </div>
+            </div>
+
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              <input :value="d.ingestUrl" class="ctrl" readonly style="flex:1;min-width:260px;font-family:monospace;font-size:11.5px;background:#f8fafc;" />
+              <button type="button" class="btn btn-sm btn-primary" @click="doCopy(d.ingestUrl, `已复制 ${d.machineCode} 上报 URL`)">📋 复制 URL</button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                @click="doCopy(`node my-ai-life-sync-agent.mjs --url &quot;${d.ingestUrl}&quot;`, `已复制 ${d.machineCode} 运行命令`)"
+              >
+                ⌨️ 复制命令
+              </button>
+              <button type="button" class="btn btn-sm" @click="rotateDev(d)">🔄 重置 Token</button>
+              <button
+                v-if="d.boundFingerprint"
+                type="button"
+                class="btn btn-sm"
+                title="更换新电脑时可先解绑原硬件指纹，下次运行自动绑定新电脑"
+                @click="unbindDev(d)"
+              >
+                🔓 解绑指纹
+              </button>
+              <button v-if="devices.length > 1" type="button" class="btn btn-sm btn-danger" @click="removeDev(d)">🗑️ 删除</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="dlg-foot">
+      <button type="button" class="btn btn-primary" @click="close">完成</button>
+    </div>
+  </dialog>
+</template>
+
+<script setup lang="ts">
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import type { AuthUser, UserIngestDevice } from '@my-ai-life/shared';
+import { api } from '../api/client';
+import { attachDialogLightDismissFallback, copyToClipboard } from '../utils/format';
+
+const props = defineProps<{ open: boolean; user: AuthUser }>();
+const emit = defineEmits<{
+  (e: 'close'): void;
+  (e: 'user-updated', user: AuthUser): void;
+  (e: 'toast', msg: string): void;
+}>();
+
+const dlgRef = ref<HTMLDialogElement | null>(null);
+const loading = ref(false);
+const creating = ref(false);
+const devices = ref<UserIngestDevice[]>([]);
+const newMachineCode = ref('');
+const newLabel = ref('');
+
+let cleanupFallback = () => {};
+onMounted(() => {
+  if (dlgRef.value) cleanupFallback = attachDialogLightDismissFallback(dlgRef.value);
+});
+onBeforeUnmount(() => cleanupFallback());
+
+async function loadDevices() {
+  loading.value = true;
+  try {
+    const res = await api.getDevices();
+    devices.value = res.devices;
+  } catch (err) {
+    emit('toast', `加载设备失败：${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    loading.value = false;
+  }
+}
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    const el = dlgRef.value;
+    if (isOpen) {
+      if (el && !el.open) el.showModal();
+      loadDevices();
+    } else if (el && el.open) {
+      el.close();
+    }
+  },
+);
+
+async function addDevice() {
+  if (!newMachineCode.value.trim()) return;
+  creating.value = true;
+  try {
+    await api.createDevice({ machineCode: newMachineCode.value, label: newLabel.value });
+    newMachineCode.value = '';
+    newLabel.value = '';
+    emit('toast', '✅ 已生成新的专属机器上传码与上报 URL');
+    await loadDevices();
+  } catch (err) {
+    emit('toast', `创建失败：${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    creating.value = false;
+  }
+}
+
+async function rotateDev(d: UserIngestDevice) {
+  try {
+    await api.rotateDeviceToken(d.id);
+    emit('toast', `🔄 已重置「${d.machineCode}」的上传 Token`);
+    await loadDevices();
+  } catch (err) {
+    emit('toast', `重置失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function unbindDev(d: UserIngestDevice) {
+  try {
+    await api.unbindDevice(d.id);
+    emit('toast', `🔓 已解绑「${d.machineCode}」的硬件指纹，下次运行将自动绑定新机器`);
+    await loadDevices();
+  } catch (err) {
+    emit('toast', `解绑失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function removeDev(d: UserIngestDevice) {
+  try {
+    await api.deleteDevice(d.id);
+    emit('toast', `🗑️ 已删除机器「${d.machineCode}」上传码`);
+    await loadDevices();
+  } catch (err) {
+    emit('toast', `删除失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function close() {
+  dlgRef.value?.close();
+}
+function onClose() {
+  if (dlgRef.value) dlgRef.value.returnValue = '';
+  emit('close');
+}
+
+async function doCopy(text: string, msg: string) {
+  const ok = await copyToClipboard(text);
+  emit('toast', ok ? msg : '复制失败');
+}
+</script>

@@ -1,0 +1,23 @@
+{
+  "name": "my-ai-life",
+  "version": "1.0.0",
+  "private": true,
+  "description": "本地多智能体研发复盘、效率分析、提示词收藏与团队培训系统（TypeScript + Vue 3 + SQLite）",
+  "packageManager": "pnpm@11.28.5",
+  "engines": {
+    "node": ">=24.0.0",
+    "pnpm": ">=11.0.0"
+  },
+  "scripts": {
+    "dev:api": "pnpm --filter @my-ai-life/api dev",
+    "dev:web": "pnpm --filter @my-ai-life/web dev",
+    "build:web": "pnpm --filter @my-ai-life/web build",
+    "build": "pnpm --filter @my-ai-life/web build",
+    "start": "node apps/api/src/main.ts",
+    "typecheck": "pnpm --filter \"@my-ai-life/*\" run typecheck",
+    "sync": "python3 scripts/sync-to-sqlite.py --db data/my-ai-life.sqlite"
+  },
+  "devDependencies": {
+    "typescript": "6.0.3"
+  }
+}

@@ -1,0 +1,400 @@
+<template>
+  <!-- 1. Auth Gate (Login / Register awaiting Admin Approval) -->
+  <AuthGate v-if="!authChecked" style="display:none;" @authenticated="onAuthenticated" />
+  <div v-if="!authChecked" class="empty-state" style="margin:60px auto;max-width:420px;">⏳ 正在校验登录状态...</div>
+  <AuthGate v-else-if="!currentUser" @authenticated="onAuthenticated" />
+
+  <!-- 2. Main Multi-User Learning & Sharing Platform -->
+  <div v-else>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>My AI Life</span>
+        <select
+          v-if="overview?.viewableUsers?.length"
+          v-model="selectedOwnerId"
+          class="ctrl"
+          style="font-weight:700;max-width:220px;"
+          title="切换查看自己或已向你分享的同事记录"
+          @change="onOwnerChanged"
+        >
+          <option v-for="u in overview.viewableUsers" :key="u.id" :value="u.id">
+            {{ u.isSelf ? `👤 我的记录 (${u.turnCount})` : `🤝 ${u.displayName} 分享 (${u.turnCount})` }}
+          </option>
+        </select>
+      </div>
+
+      <nav class="main-tabs">
+        <button class="main-tab" :class="{ active: activeTab === 'review' }" @click="activeTab = 'review'">
+          📊 工作复盘
+        </button>
+        <button class="main-tab" :class="{ active: activeTab === 'timeline' }" @click="activeTab = 'timeline'">
+          📋 开发记录 <span class="tab-pill">{{ overview?.stats.humanTurns ?? '-' }}</span>
+        </button>
+        <button class="main-tab" :class="{ active: activeTab === 'efficiency' }" @click="activeTab = 'efficiency'">
+          ⚡ 执行效率 <span class="tab-pill">3段</span>
+        </button>
+        <button class="main-tab" :class="{ active: activeTab === 'prompts' }" @click="activeTab = 'prompts'">
+          ✨ 优秀提示词 <span class="tab-pill">{{ overview?.stats.promptCases ?? '-' }}</span>
+        </button>
+        <button class="main-tab" :class="{ active: activeTab === 'favorites' }" @click="activeTab = 'favorites'">
+          ⭐ 我的收藏 <span class="tab-pill gold">{{ overview?.stats.favoriteCount ?? 0 }}</span>
+        </button>
+        <button
+          v-if="currentUser.role === 'admin' && !trainingMode"
+          class="main-tab"
+          :class="{ active: activeTab === 'admin' }"
+          @click="activeTab = 'admin'"
+        >
+          🛠️ 管理后台
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button v-if="!trainingMode" class="btn" @click="shareModalOpen = true">🤝 分享</button>
+        <button v-if="!trainingMode" class="btn btn-sync" @click="uploadModalOpen = true">📤 上传数据</button>
+        <button class="btn" :class="{ 'btn-primary': trainingMode }" @click="toggleTrainingMode">
+          🎓 {{ trainingMode ? '退出培训' : '培训模式' }}
+        </button>
+        <button class="btn" @click="heroCollapsed = !heroCollapsed">
+          {{ heroCollapsed ? '🔽 概览' : '🔼 概览' }}
+        </button>
+        <span class="badge b-muted">{{ currentUser.displayName }}</span>
+        <button v-if="!trainingMode" class="btn btn-sm" @click="logout">退出</button>
+      </div>
+    </header>
+
+    <!-- Shared Viewing Banner -->
+    <div
+      v-if="overview && !overview.ownerUser.isSelf && activeTab !== 'favorites' && activeTab !== 'admin'"
+      style="background:#eff6ff;border-bottom:1px solid #bfdbfe;color:#1e40af;padding:8px 20px;font-size:12.5px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;"
+    >
+      <span>
+        🤝 当前正在浏览 <strong>{{ overview.ownerUser.displayName }} (@{{ overview.ownerUser.username }})</strong> 分享给你的 AI 使用记录（只读）；遇到好提示词仍可点击 <strong>☆ 收藏</strong> 存入你自己的个人收藏夹。
+      </span>
+      <button class="btn btn-sm" @click="switchToSelf">返回我的记录</button>
+    </div>
+
+    <!-- Collapsible Hero -->
+    <section v-if="!heroCollapsed && overview && activeTab !== 'admin'" class="hero-wrap">
+      <div class="hero-inner">
+        <div class="hero-top">
+          <div>
+            <h1 class="hero-title">
+              {{ overview.ownerUser.isSelf ? '我的' : `${overview.ownerUser.displayName} 的` }} AI 研发复盘与学习空间 · {{ overview.window }}
+            </h1>
+            <p class="hero-desc">
+              本地 SQLite 多用户隔离存储；每个成员均可下载零依赖 Node.js 客户端增量上传本机 AI 对话，自主勾选同事分享，并在个人收藏夹沉淀黄金提示词。
+            </p>
+          </div>
+          <div style="text-align:right;font-size:12px;color:#94a3b8;">
+            <div>最近同步：{{ overview.lastSyncAt || '尚未上传' }}</div>
+            <div style="margin-top:3px;color:#6ee7b7;">
+              🔒 {{ overview.stats.sealedWeeks }} 个历史周已封存 · 活跃周 {{ overview.activeWeek || '-' }}
+            </div>
+          </div>
+        </div>
+
+        <div class="hero-kpis">
+          <div class="hero-kpi"><div class="hero-kpi-val">{{ overview.stats.repos }}</div><div class="hero-kpi-lbl">并行研发项目</div></div>
+          <div class="hero-kpi"><div class="hero-kpi-val">{{ overview.stats.weeks }} 周</div><div class="hero-kpi-lbl">活跃自然周（周一~周日）</div></div>
+          <div class="hero-kpi"><div class="hero-kpi-val">{{ overview.stats.humanTurns.toLocaleString() }}</div><div class="hero-kpi-lbl">人工指令节点</div></div>
+          <div class="hero-kpi"><div class="hero-kpi-val">{{ overview.stats.orcaDispatches }}</div><div class="hero-kpi-lbl">Orca 跨 Harness 派单</div></div>
+          <div class="hero-kpi"><div class="hero-kpi-val">{{ overview.stats.wechatMilestones }}</div><div class="hero-kpi-lbl">微信/人工大节点</div></div>
+          <div class="hero-kpi"><div class="hero-kpi-val">{{ overview.stats.promptCases }}</div><div class="hero-kpi-lbl">优秀提示词案例</div></div>
+          <div class="hero-kpi" style="border-color:rgba(251,191,36,0.45);"><div class="hero-kpi-val" style="color:#fde68a;">⭐ {{ overview.stats.favoriteCount }}</div><div class="hero-kpi-lbl">我的个人收藏</div></div>
+        </div>
+
+        <div v-if="overview.repos.length" class="hero-repos">
+          <span
+            v-for="r in overview.repos"
+            :key="r.id"
+            class="hero-repo-chip"
+            @click="jumpToTimeline({ repo: r.id })"
+          >
+            📦 {{ r.id }} · {{ r.humanTurns }}轮<template v-if="r.orcaDispatches"> · {{ r.orcaDispatches }} Orca</template>
+          </span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Views -->
+    <main v-if="overview">
+      <WorkReviewView
+        v-show="activeTab === 'review'"
+        :owner-id="selectedOwnerId"
+        :refresh-tick="refreshTick"
+        @jump-repo="jumpToTimeline"
+      />
+
+      <DevTimelineView
+        v-show="activeTab === 'timeline'"
+        :owner-id="selectedOwnerId"
+        :is-self="overview.ownerUser.isSelf"
+        :weeks="overview.weeks"
+        :repos="overview.repos"
+        :default-week="overview.defaultWeek"
+        :training-mode="trainingMode"
+        :refresh-tick="refreshTick"
+        :jump-request="jumpRequest"
+        @open-reader="openReader"
+        @open-favorite-modal="openFavModal"
+        @remove-favorite="removeFavorite"
+        @open-wechat-modal="wechatModalOpen = true"
+        @toast="showToast"
+      />
+
+      <EfficiencyView
+        v-if="effLoaded || activeTab === 'efficiency'"
+        v-show="activeTab === 'efficiency'"
+        :owner-id="selectedOwnerId"
+        :refresh-tick="refreshTick"
+      />
+
+      <PromptClinicView
+        v-if="promptsLoaded || activeTab === 'prompts'"
+        v-show="activeTab === 'prompts'"
+        :owner-id="selectedOwnerId"
+        :repos="overview.repos"
+        :refresh-tick="refreshTick"
+        @open-reader="openReader"
+        @open-favorite-modal="openFavModal"
+        @remove-favorite="removeFavorite"
+        @jump-anchor="jumpToTimeline"
+        @toast="showToast"
+      />
+
+      <FavoritesView
+        v-if="favoritesLoaded || activeTab === 'favorites'"
+        v-show="activeTab === 'favorites'"
+        :repos="overview.repos"
+        :training-mode="trainingMode"
+        :refresh-tick="refreshTick"
+        @open-reader="openReader"
+        @open-favorite-modal="openFavModal"
+        @remove-favorite="removeFavorite"
+        @jump-anchor="jumpToTimeline"
+        @toast="showToast"
+      />
+
+      <AdminDashboardView
+        v-if="currentUser.role === 'admin' && activeTab === 'admin'"
+        @synced="onAdminSynced"
+        @toast="showToast"
+      />
+    </main>
+
+    <!-- Native Dialogs -->
+    <ReaderDialog
+      :open="reader.open"
+      :title="reader.title"
+      :content="reader.content"
+      @close="reader.open = false"
+      @toast="showToast"
+    />
+
+    <FavoriteModal
+      :open="favModal.open"
+      :draft="favModal.draft"
+      :repos="overview?.repos || []"
+      @close="favModal.open = false"
+      @saved="onFavoriteMutated"
+      @toast="showToast"
+    />
+
+    <WechatModal
+      :open="wechatModalOpen"
+      :repos="overview?.repos || []"
+      @close="wechatModalOpen = false"
+      @created="onWechatCreated"
+      @toast="showToast"
+    />
+
+    <ShareModal
+      :open="shareModalOpen"
+      @close="shareModalOpen = false"
+      @updated="loadOverview"
+      @toast="showToast"
+    />
+
+    <UploadGuideModal
+      :open="uploadModalOpen"
+      :user="currentUser"
+      @close="uploadModalOpen = false"
+      @user-updated="currentUser = $event"
+      @toast="showToast"
+    />
+
+    <div v-if="toastMsg" class="toast">{{ toastMsg }}</div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { onMounted, reactive, ref, watch } from 'vue';
+import type { AuthUser, OverviewResponse } from '@my-ai-life/shared';
+import { api, getStoredToken, setStoredToken } from './api/client';
+import AdminDashboardView from './components/AdminDashboardView.vue';
+import AuthGate from './components/AuthGate.vue';
+import DevTimelineView from './components/DevTimelineView.vue';
+import EfficiencyView from './components/EfficiencyView.vue';
+import FavoriteModal, { type FavoriteDraft } from './components/FavoriteModal.vue';
+import FavoritesView from './components/FavoritesView.vue';
+import PromptClinicView from './components/PromptClinicView.vue';
+import ReaderDialog from './components/ReaderDialog.vue';
+import ShareModal from './components/ShareModal.vue';
+import UploadGuideModal from './components/UploadGuideModal.vue';
+import WechatModal from './components/WechatModal.vue';
+import WorkReviewView from './components/WorkReviewView.vue';
+
+const authChecked = ref(false);
+const currentUser = ref<AuthUser | null>(null);
+const selectedOwnerId = ref('');
+
+const activeTab = ref<'review' | 'timeline' | 'efficiency' | 'prompts' | 'favorites' | 'admin'>('review');
+const effLoaded = ref(false);
+const promptsLoaded = ref(false);
+const favoritesLoaded = ref(false);
+const heroCollapsed = ref(false);
+const trainingMode = ref(false);
+const refreshTick = ref(0);
+const overview = ref<OverviewResponse | null>(null);
+const toastMsg = ref('');
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+const reader = reactive({ open: false, title: '', content: '' });
+const favModal = reactive<{ open: boolean; draft: FavoriteDraft | null }>({ open: false, draft: null });
+const wechatModalOpen = ref(false);
+const shareModalOpen = ref(false);
+const uploadModalOpen = ref(false);
+const jumpRequest = ref<{ week?: string; repo?: string; anchorId?: string; seq: number } | null>(null);
+let jumpSeq = 0;
+
+watch(activeTab, (t) => {
+  if (t === 'efficiency') effLoaded.value = true;
+  if (t === 'prompts') promptsLoaded.value = true;
+  if (t === 'favorites') favoritesLoaded.value = true;
+});
+
+function showToast(msg: string) {
+  toastMsg.value = msg;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastMsg.value = '';
+  }, 3600);
+}
+
+async function initAuth() {
+  const tok = getStoredToken();
+  if (!tok) {
+    authChecked.value = true;
+    return;
+  }
+  try {
+    const res = await api.me();
+    currentUser.value = res.user;
+    selectedOwnerId.value = res.user.id;
+    await loadOverview();
+  } catch {
+    setStoredToken('');
+    currentUser.value = null;
+  } finally {
+    authChecked.value = true;
+  }
+}
+
+async function onAuthenticated(user: AuthUser) {
+  currentUser.value = user;
+  selectedOwnerId.value = user.id;
+  activeTab.value = 'review';
+  await loadOverview();
+  showToast(`欢迎回来，${user.displayName}`);
+}
+
+async function logout() {
+  try {
+    await api.logout();
+  } catch {
+    // ignore
+  }
+  setStoredToken('');
+  currentUser.value = null;
+  overview.value = null;
+}
+
+async function loadOverview() {
+  if (!currentUser.value) return;
+  try {
+    overview.value = await api.getOverview(selectedOwnerId.value || currentUser.value.id);
+  } catch (err) {
+    showToast(`加载数据失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function onOwnerChanged() {
+  await loadOverview();
+  refreshTick.value += 1;
+}
+
+async function switchToSelf() {
+  if (!currentUser.value) return;
+  selectedOwnerId.value = currentUser.value.id;
+  await onOwnerChanged();
+}
+
+async function onAdminSynced() {
+  await loadOverview();
+  refreshTick.value += 1;
+}
+
+function toggleTrainingMode() {
+  trainingMode.value = !trainingMode.value;
+  document.body.classList.toggle('training-mode', trainingMode.value);
+  if (trainingMode.value) {
+    heroCollapsed.value = true;
+    if (activeTab.value === 'admin') activeTab.value = 'review';
+    showToast('🎓 已进入培训演示模式');
+  } else {
+    showToast('已退出培训模式');
+  }
+}
+
+function openReader(payload: { title: string; content: string }) {
+  reader.title = payload.title;
+  reader.content = payload.content;
+  reader.open = true;
+}
+
+function openFavModal(draft: FavoriteDraft) {
+  favModal.draft = draft;
+  favModal.open = true;
+}
+
+async function onFavoriteMutated() {
+  await loadOverview();
+  refreshTick.value += 1;
+}
+
+async function removeFavorite(favId: string) {
+  try {
+    await api.deleteFavorite(favId);
+    await loadOverview();
+    refreshTick.value += 1;
+    showToast('已取消收藏');
+  } catch (err) {
+    showToast(`取消收藏失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function onWechatCreated(payload: { id: string; isoWeek: string }) {
+  await loadOverview();
+  jumpToTimeline({ week: payload.isoWeek, anchorId: payload.id });
+  refreshTick.value += 1;
+}
+
+function jumpToTimeline(payload: { week?: string; repo?: string; anchorId?: string }) {
+  activeTab.value = 'timeline';
+  jumpRequest.value = { ...payload, seq: ++jumpSeq };
+}
+
+onMounted(initAuth);
+</script>

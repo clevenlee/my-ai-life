@@ -1,0 +1,418 @@
+<template>
+  <div>
+    <!-- Subbar: Week Pills + Filters -->
+    <div class="subbar">
+      <div class="subbar-row">
+        <span style="font-size:12px;font-weight:700;color:var(--muted);">📅 按周切换（周一~周日）：</span>
+        <div class="week-pills">
+          <button
+            v-for="w in weeks"
+            :key="w.isoWeek"
+            class="week-pill"
+            :class="{ active: currentWeek === w.isoWeek }"
+            :title="`${w.monday} ~ ${w.sunday}`"
+            @click="selectWeek(w.isoWeek)"
+          >
+            {{ w.sealed ? '🔒' : '🟢' }} {{ w.isoWeek }}
+            <span style="opacity:.78;font-weight:500;">{{ w.monday.slice(5) }}~{{ w.sunday.slice(5) }}</span>
+            <span class="w-badge">{{ w.humanTurns + w.wechatMilestones }}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="subbar-row">
+        <button class="btn" @click="navCollapsed = !navCollapsed">
+          {{ navCollapsed ? '▶ 展开导航' : '◀ 收起导航' }}
+        </button>
+        <select v-model="repoFilter" class="ctrl" @change="loadTimeline">
+          <option value="all">全部 {{ repos.length }} 个项目</option>
+          <option v-for="r in repos" :key="r.id" :value="r.id">{{ r.label }} ({{ r.humanTurns }})</option>
+        </select>
+        <select v-model="roleFilter" class="ctrl" @change="loadTimeline">
+          <option value="all">全部角色/模式</option>
+          <option value="codex_subagent">Codex 子智能体 / Orca 协调</option>
+          <option value="codex_direct">Codex 直出</option>
+          <option value="antigravity">Antigravity / Swarm</option>
+          <option value="wechat">仅看微信大节点</option>
+          <option value="has_orca">仅看含 Orca 协同链</option>
+        </select>
+        <input
+          v-model="searchText"
+          class="ctrl ctrl-search"
+          type="text"
+          placeholder="搜索当前周指令 / 摘要 / 输出..."
+          @input="debouncedLoad"
+        />
+        <label class="toggle-lbl">
+          <input v-model="showMinor" type="checkbox" />
+          显示常规小操作（缩进弱化）
+        </label>
+        <label class="toggle-lbl" style="background:#fffbeb;border-color:#fde68a;color:#92400e;">
+          <input v-model="onlyFavorites" type="checkbox" @change="loadTimeline" />
+          ⭐ 仅看已收藏
+        </label>
+        <button class="btn" @click="setAllOrca(true)">展开 Orca</button>
+        <button class="btn" @click="setAllOrca(false)">折叠 Orca</button>
+        <button v-if="!trainingMode && isSelf" class="btn btn-primary" @click="$emit('open-wechat-modal')">+ 补录微信/人工节点</button>
+        <span style="margin-left:auto;font-size:12px;color:var(--subtle);">
+          {{ currentWeek }} · 右侧 {{ nodes.length }} 节点
+        </span>
+      </div>
+    </div>
+
+    <!-- Split Layout: 400px Collapsible Left Nav + Right Feed -->
+    <div class="split-shell">
+      <aside class="left-nav" :class="{ collapsed: navCollapsed }">
+        <div class="left-nav-head">
+          <span>人工决策与大节点导航</span>
+          <span>{{ navNodes.length }} 条<template v-if="minorHiddenCount > 0">（隐藏 {{ minorHiddenCount }} 条常规）</template></span>
+        </div>
+        <div v-if="!navNodes.length" style="padding:18px;font-size:12px;color:var(--subtle);text-align:center;">
+          当前筛选条件下无节点
+        </div>
+        <button
+          v-for="n in navNodes"
+          :key="n.id"
+          class="nav-item"
+          :class="{
+            active: activeNodeId === n.id,
+            minor: n.importance === 'minor',
+            wechat: n.kind === 'human_external',
+          }"
+          @click="scrollToNode(n.id)"
+        >
+          <div class="nav-meta">
+            <span>{{ n.time.slice(5, 16) }}</span>
+            <span class="repo-badge" :class="`repo-${n.repo}`">{{ n.repo }}</span>
+            <span v-if="n.kind === 'human_external'" class="badge b-wechat">💬 微信</span>
+            <span v-else-if="n.agent === 'codex'" class="badge b-codex">
+              {{ n.mode === 'orca_coordinator' ? 'Codex协调' : n.mode === 'subagent' ? 'Codex小队' : 'Codex直出' }}
+            </span>
+            <span v-else class="badge b-agy">{{ n.mode === 'swarm' ? 'Agy Swarm' : 'Agy' }}</span>
+            <span v-if="n.orcaChildren.length" class="badge b-orca">🔗{{ n.orcaChildren.length }}</span>
+            <span v-if="n.favoriteId" class="badge b-gold">⭐</span>
+            <span v-if="n.duration">⏱{{ n.duration }}</span>
+          </div>
+          <div class="nav-text">{{ n.outlineText || n.title }}</div>
+        </button>
+      </aside>
+
+      <section class="right-pane">
+        <div v-if="loading" class="empty-state">⏳ 正在从 SQLite 加载 {{ currentWeek }} 开发记录...</div>
+        <div v-else-if="!nodes.length" class="empty-state">当前周 / 筛选条件下暂无匹配记录。</div>
+
+        <template v-else>
+          <template v-for="(n, idx) in nodes" :key="n.id">
+            <div v-if="idx === 0 || n.time.slice(0, 10) !== nodes[idx - 1].time.slice(0, 10)" class="day-divider">
+              📅 {{ n.time.slice(0, 10) }}
+            </div>
+
+            <article
+              :id="`card-${n.id}`"
+              class="card"
+              :class="{ 'minor-card': n.importance === 'minor', flash: flashedId === n.id }"
+            >
+              <div
+                class="card-head"
+                :class="n.kind === 'human_external' ? 'wechat' : n.agent === 'codex' ? 'codex' : 'agy'"
+              >
+                <div class="card-title-row">
+                  <span v-if="n.kind === 'human_external'" class="badge b-wechat">💬 微信/人工里程碑</span>
+                  <span v-else-if="n.agent === 'codex'" class="badge b-codex">
+                    {{ n.mode === 'orca_coordinator' ? '🧠 Codex 协调决策' : n.mode === 'subagent' ? '👥 Codex 子智能体' : '⚡ Codex 直出' }}
+                  </span>
+                  <span v-else class="badge b-agy">{{ n.mode === 'swarm' ? '🐝 Antigravity Swarm' : '✦ Antigravity' }}</span>
+                  <span class="repo-badge" :class="`repo-${n.repo}`">{{ n.repo }}</span>
+                  <span v-if="n.importance === 'minor'" class="badge b-muted">常规</span>
+                  <span class="card-title">{{ n.title }}</span>
+                </div>
+                <div class="card-meta-right">
+                  <span>🕒 {{ n.time.slice(5, 16) }}</span>
+                  <span v-if="n.duration">⏱ {{ n.duration }}</span>
+                </div>
+              </div>
+
+              <div class="card-body">
+                <!-- User Prompt Box (Distinct warm background + Copy + ⭐ Favorite!) -->
+                <div class="msg-box prompt-box">
+                  <div class="msg-head">
+                    <span>{{ n.kind === 'human_external' ? '📌 人工协同事实与背景' : '👤 人类提示词 (User Prompt)' }}</span>
+                    <div class="msg-actions">
+                      <span>{{ fmtChars(n.promptChars || n.prompt.length) }}</span>
+                      <button
+                        v-if="n.kind === 'human_ai'"
+                        class="btn btn-sm btn-fav"
+                        :class="{ active: Boolean(n.favoriteId) }"
+                        @click="onFavoriteClick(n)"
+                      >
+                        {{ n.favoriteId ? '★ 已收藏' : '☆ 收藏提示词' }}
+                      </button>
+                      <button class="btn btn-sm" @click="doCopy(n.prompt)">📋 复制</button>
+                      <button class="btn btn-sm" @click="$emit('open-reader', { title: n.title, content: n.prompt })">⛶ 全屏</button>
+                    </div>
+                  </div>
+                  <div class="msg-content">{{ n.prompt }}</div>
+                  <div v-if="n.attachments?.length" class="msg-foot">
+                    <span>📎 附件：{{ n.attachments.join(' · ') }}</span>
+                  </div>
+                </div>
+
+                <!-- AI Output Box (Scroll cap + Top & Bottom synchronized Expand/Collapse + Fullscreen) -->
+                <div v-if="n.output?.trim()" class="msg-box output-box">
+                  <div class="msg-head">
+                    <span>{{ n.kind === 'human_external' ? '🔗 工程闭环影响' : '🤖 AI 输出与执行结果' }}</span>
+                    <div class="msg-actions">
+                      <span>{{ fmtChars(n.outputChars || n.output.length) }}</span>
+                      <button v-if="n.output.length > 520" class="btn btn-sm" @click="toggleExpand(n.id)">
+                        {{ expandedOutputs[n.id] ? '▲ 收起' : '▼ 展开全部' }}
+                      </button>
+                      <button class="btn btn-sm" @click="$emit('open-reader', { title: `AI输出：${n.title}`, content: n.output })">⛶ 全屏</button>
+                    </div>
+                  </div>
+                  <div class="msg-content" :class="n.output.length > 520 ? (expandedOutputs[n.id] ? 'expanded' : 'clamped') : ''">
+                    {{ n.output }}
+                  </div>
+                  <div class="msg-foot">
+                    <span>{{ n.toolCalls ? `🔧 工具调用 ${n.toolCalls} 次 · ` : '' }}{{ fmtChars(n.outputChars || n.output.length) }}</span>
+                    <div class="msg-actions">
+                      <button v-if="n.output.length > 520" class="btn btn-sm" @click="toggleExpand(n.id)">
+                        {{ expandedOutputs[n.id] ? '▲ 收起' : '▼ 展开全部' }}
+                      </button>
+                      <button class="btn btn-sm" @click="doCopy(n.output)">📋 复制</button>
+                      <button class="btn btn-sm" @click="$emit('open-reader', { title: `AI输出：${n.title}`, content: n.output })">⛶ 全屏</button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Nested Collapsible Indented Orca Sub-Tree -->
+                <div v-if="n.orcaChildren.length" class="orca-subtree">
+                  <div class="orca-toggle-bar" @click="toggleOrca(n.id)">
+                    <span>
+                      {{ openOrca[n.id] ? '▼' : '▶' }} 🔗 Orca 跨 Harness 协同链：Codex 协调 ➔ Antigravity 施工（{{ n.orcaChildren.length }} 次派单 · 累计 {{ totalOrcaMin(n) }} 分钟）
+                    </span>
+                    <span style="font-size:11px;font-weight:600;">点击展开 / 折叠</span>
+                  </div>
+                  <div v-if="openOrca[n.id]">
+                    <div v-for="c in n.orcaChildren" :key="c.id" class="orca-card">
+                      <div class="orca-card-head">
+                        <span>↳ {{ c.title }}</span>
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                          <span class="badge" :class="c.verdict === 'agy_fit' ? 'b-good' : c.verdict === 'codex_direct' ? 'b-danger' : 'b-warn'">
+                            {{ c.verdictLabel || c.verdict }}
+                          </span>
+                          <span class="badge b-muted">🕒 {{ c.time.slice(5, 16) }} · ⏱ {{ c.duration }}</span>
+                        </div>
+                      </div>
+                      <div class="orca-card-body">
+                        <div v-if="c.prompt" class="msg-box spec-box">
+                          <div class="msg-head">
+                            <span>📋 Codex 下发任务书 (Dispatch Spec)</span>
+                            <div class="msg-actions">
+                              <span>{{ fmtChars(c.promptChars) }}</span>
+                              <button class="btn btn-sm" @click="doCopy(c.prompt)">📋 复制</button>
+                              <button class="btn btn-sm" @click="$emit('open-reader', { title: `任务书：${c.title}`, content: c.prompt })">⛶ 全屏</button>
+                            </div>
+                          </div>
+                          <div class="msg-content clamped">{{ c.prompt }}</div>
+                        </div>
+                        <div v-if="c.output" class="msg-box output-box">
+                          <div class="msg-head">
+                            <span>✅ Worker 交付回执 (Result)</span>
+                            <div class="msg-actions">
+                              <span>{{ fmtChars(c.outputChars) }}</span>
+                              <button v-if="c.output.length > 420" class="btn btn-sm" @click="toggleExpand(c.id)">
+                                {{ expandedOutputs[c.id] ? '▲ 收起' : '▼ 展开全部' }}
+                              </button>
+                              <button class="btn btn-sm" @click="$emit('open-reader', { title: `回执：${c.title}`, content: c.output })">⛶ 全屏</button>
+                            </div>
+                          </div>
+                          <div class="msg-content" :class="c.output.length > 420 ? (expandedOutputs[c.id] ? 'expanded' : 'clamped') : ''">
+                            {{ c.output }}
+                          </div>
+                          <div class="msg-foot">
+                            <span>{{ fmtChars(c.outputChars) }}</span>
+                            <div class="msg-actions">
+                              <button v-if="c.output.length > 420" class="btn btn-sm" @click="toggleExpand(c.id)">
+                                {{ expandedOutputs[c.id] ? '▲ 收起' : '▼ 展开全部' }}
+                              </button>
+                              <button class="btn btn-sm" @click="$emit('open-reader', { title: `回执：${c.title}`, content: c.output })">⛶ 全屏</button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </article>
+          </template>
+        </template>
+      </section>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
+import type { ProjectMeta, TimelineNode, WeekMeta } from '@my-ai-life/shared';
+import { api } from '../api/client';
+import { copyToClipboard, fmtChars } from '../utils/format';
+import type { FavoriteDraft } from './FavoriteModal.vue';
+
+const props = defineProps<{
+  ownerId: string;
+  isSelf: boolean;
+  weeks: WeekMeta[];
+  repos: ProjectMeta[];
+  defaultWeek: string;
+  trainingMode: boolean;
+  refreshTick: number;
+  jumpRequest: { week?: string; repo?: string; anchorId?: string; seq: number } | null;
+}>();
+
+const emit = defineEmits<{
+  (e: 'open-reader', payload: { title: string; content: string }): void;
+  (e: 'open-favorite-modal', draft: FavoriteDraft): void;
+  (e: 'remove-favorite', favId: string): void;
+  (e: 'open-wechat-modal'): void;
+  (e: 'toast', msg: string): void;
+}>();
+
+const currentWeek = ref(props.defaultWeek || props.weeks[0]?.isoWeek || '');
+const repoFilter = ref('all');
+const roleFilter = ref('all');
+const searchText = ref('');
+const showMinor = ref(false);
+const onlyFavorites = ref(false);
+const navCollapsed = ref(false);
+const loading = ref(false);
+const nodes = ref<TimelineNode[]>([]);
+const activeNodeId = ref('');
+const flashedId = ref('');
+
+const expandedOutputs = reactive<Record<string, boolean>>({});
+const openOrca = reactive<Record<string, boolean>>({});
+
+const navNodes = computed(() => nodes.value.filter((n) => showMinor.value || n.importance === 'major'));
+const minorHiddenCount = computed(() => nodes.value.length - navNodes.value.length);
+
+let searchTimer: ReturnType<typeof setTimeout> | null = null;
+function debouncedLoad() {
+  if (searchTimer) clearTimeout(searchTimer);
+  searchTimer = setTimeout(loadTimeline, 180);
+}
+
+async function loadTimeline() {
+  if (!currentWeek.value && props.weeks.length) {
+    currentWeek.value = props.defaultWeek || props.weeks[0].isoWeek;
+  }
+  if (!currentWeek.value) return;
+  loading.value = true;
+  try {
+    const res = await api.getTimeline({
+      ownerId: props.ownerId,
+      week: currentWeek.value,
+      repo: repoFilter.value,
+      role: roleFilter.value,
+      q: searchText.value,
+      onlyFavorites: onlyFavorites.value,
+    });
+    nodes.value = res.nodes;
+  } finally {
+    loading.value = false;
+  }
+}
+
+function selectWeek(wk: string) {
+  currentWeek.value = wk;
+  loadTimeline();
+}
+
+function toggleExpand(id: string) {
+  expandedOutputs[id] = !expandedOutputs[id];
+}
+
+function toggleOrca(id: string) {
+  openOrca[id] = !openOrca[id];
+}
+
+function setAllOrca(val: boolean) {
+  for (const n of nodes.value) {
+    if (n.orcaChildren.length) openOrca[n.id] = val;
+  }
+}
+
+function totalOrcaMin(n: TimelineNode): string {
+  return n.orcaChildren.reduce((s, c) => s + (c.durationMin || 0), 0).toFixed(0);
+}
+
+async function scrollToNode(id: string) {
+  activeNodeId.value = id;
+  let el = document.getElementById(`card-${id}`);
+  if (!el && !showMinor.value) {
+    showMinor.value = true;
+    await nextTick();
+    el = document.getElementById(`card-${id}`);
+  }
+  if (el) {
+    el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    flashedId.value = id;
+    setTimeout(() => {
+      if (flashedId.value === id) flashedId.value = '';
+    }, 1400);
+  }
+}
+
+async function doCopy(text: string) {
+  const ok = await copyToClipboard(text);
+  emit('toast', ok ? '已复制到剪贴板' : '复制失败');
+}
+
+function onFavoriteClick(n: TimelineNode) {
+  if (n.favoriteId) {
+    emit('remove-favorite', n.favoriteId);
+    return;
+  }
+  emit('open-favorite-modal', {
+    sourceOwnerId: props.ownerId,
+    sourceType: 'timeline',
+    sourceId: n.id,
+    repo: n.repo,
+    isoWeek: n.isoWeek,
+    category: n.orcaChildren.length ? '多智能体编排' : '开发实战提示词',
+    tags: [n.repo, n.agent],
+    title: n.title,
+    promptText: n.prompt,
+    improvedText: '',
+    note: `收藏自开发记录 ${n.time.slice(0, 16)}（${n.agent}/${n.mode}）`,
+  });
+}
+
+onMounted(loadTimeline);
+watch(() => props.refreshTick, loadTimeline);
+watch(
+  () => [props.ownerId, props.defaultWeek] as const,
+  ([, w]) => {
+    currentWeek.value = w || '';
+    repoFilter.value = 'all';
+    if (currentWeek.value) loadTimeline();
+    else nodes.value = [];
+  },
+);
+watch(
+  () => props.jumpRequest,
+  async (req) => {
+    if (!req) return;
+    if (req.week) currentWeek.value = req.week;
+    repoFilter.value = req.repo || 'all';
+    roleFilter.value = 'all';
+    searchText.value = '';
+    onlyFavorites.value = false;
+    await loadTimeline();
+    if (req.anchorId) {
+      await nextTick();
+      scrollToNode(req.anchorId);
+    }
+  },
+);
+</script>

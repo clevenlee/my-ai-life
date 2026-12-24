@@ -1,0 +1,258 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { getAppConfig, ROOT_DIR } from '../config/env.ts';
+import { generateReadablePassword, generateToken, hashPassword } from '../utils/crypto.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+export { ROOT_DIR };
+export const DB_PATH = getAppConfig().dbPath;
+export const DEFAULT_ADMIN_ID = getAppConfig().defaultAdminId;
+export const DEFAULT_ADMIN_USERNAME = getAppConfig().defaultAdminUsername;
+const SCHEMA_PATH = path.join(__dirname, 'schema.sql');
+const ADMIN_CRED_FILE = path.join(ROOT_DIR, 'data', '.admin-initial-password.txt');
+
+let dbInstance: DatabaseSync | null = null;
+
+function tableColumns(db: DatabaseSync, table: string): Set<string> {
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  return new Set(rows.map((r) => r.name));
+}
+
+function tableExists(db: DatabaseSync, table: string): boolean {
+  const row = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(table) as { name?: string } | undefined;
+  return Boolean(row?.name);
+}
+
+/**
+ * Lossless idempotent migration from single-user v1 schema to multi-user v2 + multi-device v3 schema.
+ * All pre-existing data is assigned to the configured default admin user.
+ */
+function migrateSchema(db: DatabaseSync): void {
+  const adminId = getAppConfig().defaultAdminId;
+  const addOwnerTables = [
+    'timeline_turns',
+    'orca_dispatches',
+    'wechat_milestones',
+    'prompt_cases',
+    'sync_runs',
+  ];
+  for (const tbl of addOwnerTables) {
+    if (tableExists(db, tbl) && !tableColumns(db, tbl).has('owner_user_id')) {
+      db.exec(`ALTER TABLE ${tbl} ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT '${adminId}';`);
+    }
+  }
+
+  if (tableExists(db, 'projects') && !tableColumns(db, 'projects').has('owner_user_id')) {
+    db.exec(`
+      BEGIN TRANSACTION;
+      ALTER TABLE projects RENAME TO _projects_v1;
+      CREATE TABLE projects (
+        owner_user_id TEXT NOT NULL DEFAULT '${DEFAULT_ADMIN_ID}',
+        id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        local_path TEXT NOT NULL DEFAULT '',
+        sort_order INTEGER NOT NULL DEFAULT 100,
+        PRIMARY KEY (owner_user_id, id)
+      );
+      INSERT INTO projects(owner_user_id, id, label, local_path, sort_order)
+      SELECT '${DEFAULT_ADMIN_ID}', id, label, local_path, sort_order FROM _projects_v1;
+      DROP TABLE _projects_v1;
+      COMMIT;
+    `);
+  }
+
+  if (tableExists(db, 'weeks') && !tableColumns(db, 'weeks').has('owner_user_id')) {
+    db.exec(`
+      BEGIN TRANSACTION;
+      ALTER TABLE weeks RENAME TO _weeks_v1;
+      CREATE TABLE weeks (
+        owner_user_id TEXT NOT NULL DEFAULT '${DEFAULT_ADMIN_ID}',
+        iso_week TEXT NOT NULL,
+        monday TEXT NOT NULL,
+        sunday TEXT NOT NULL,
+        sealed INTEGER NOT NULL DEFAULT 0,
+        sealed_at TEXT,
+        content_hash TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (owner_user_id, iso_week)
+      );
+      INSERT INTO weeks(owner_user_id, iso_week, monday, sunday, sealed, sealed_at, content_hash)
+      SELECT '${DEFAULT_ADMIN_ID}', iso_week, monday, sunday, sealed, sealed_at, content_hash FROM _weeks_v1;
+      DROP TABLE _weeks_v1;
+      COMMIT;
+    `);
+  }
+
+  if (tableExists(db, 'session_watermarks') && !tableColumns(db, 'session_watermarks').has('owner_user_id')) {
+    db.exec(`
+      BEGIN TRANSACTION;
+      ALTER TABLE session_watermarks RENAME TO _sw_v1;
+      CREATE TABLE session_watermarks (
+        owner_user_id TEXT NOT NULL DEFAULT '${DEFAULT_ADMIN_ID}',
+        session_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        agent TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        child_count INTEGER NOT NULL DEFAULT 0,
+        started_cn TEXT,
+        ended_cn TEXT,
+        message_count INTEGER NOT NULL DEFAULT 0,
+        extracted_turns INTEGER NOT NULL DEFAULT 0,
+        native_mtime INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (owner_user_id, session_id)
+      );
+      INSERT INTO session_watermarks(
+        owner_user_id, session_id, repo, agent, mode, child_count,
+        started_cn, ended_cn, message_count, extracted_turns, native_mtime, updated_at
+      )
+      SELECT '${DEFAULT_ADMIN_ID}', session_id, repo, agent, mode, child_count,
+             started_cn, ended_cn, message_count, extracted_turns, native_mtime, updated_at
+      FROM _sw_v1;
+      DROP TABLE _sw_v1;
+      COMMIT;
+    `);
+  }
+
+  if (tableExists(db, 'efficiency_snapshots') && !tableColumns(db, 'efficiency_snapshots').has('owner_user_id')) {
+    db.exec(`
+      BEGIN TRANSACTION;
+      ALTER TABLE efficiency_snapshots RENAME TO _eff_v1;
+      CREATE TABLE efficiency_snapshots (
+        owner_user_id TEXT NOT NULL DEFAULT '${DEFAULT_ADMIN_ID}',
+        section_key TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (owner_user_id, section_key)
+      );
+      INSERT INTO efficiency_snapshots(owner_user_id, section_key, payload_json, updated_at)
+      SELECT '${DEFAULT_ADMIN_ID}', section_key, payload_json, updated_at FROM _eff_v1;
+      DROP TABLE _eff_v1;
+      COMMIT;
+    `);
+  }
+
+  if (tableExists(db, 'prompt_favorites') && !tableColumns(db, 'prompt_favorites').has('user_id')) {
+    db.exec(`
+      BEGIN TRANSACTION;
+      DROP INDEX IF EXISTS idx_fav_source_unique;
+      ALTER TABLE prompt_favorites ADD COLUMN user_id TEXT NOT NULL DEFAULT '${DEFAULT_ADMIN_ID}';
+      ALTER TABLE prompt_favorites ADD COLUMN source_owner_id TEXT;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_fav_user_source_unique
+        ON prompt_favorites(user_id, source_type, source_id)
+        WHERE source_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_fav_user ON prompt_favorites(user_id, updated_at DESC);
+      COMMIT;
+    `);
+  }
+
+  // v3 multi-machine columns on upload_logs & session_watermarks
+  if (tableExists(db, 'upload_logs') && !tableColumns(db, 'upload_logs').has('device_id')) {
+    db.exec('ALTER TABLE upload_logs ADD COLUMN device_id TEXT;');
+    db.exec("ALTER TABLE upload_logs ADD COLUMN machine_code TEXT NOT NULL DEFAULT '';");
+  }
+  if (tableExists(db, 'session_watermarks') && !tableColumns(db, 'session_watermarks').has('device_id')) {
+    db.exec("ALTER TABLE session_watermarks ADD COLUMN device_id TEXT NOT NULL DEFAULT '';");
+  }
+}
+
+function ensureAdminUser(db: DatabaseSync): void {
+  const cfg = getAppConfig();
+  const existing = db.prepare('SELECT id FROM users WHERE username = ? OR role = ?').get(cfg.defaultAdminUsername, 'admin') as
+    | { id: string }
+    | undefined;
+  if (existing) return;
+
+  const initialPassword = cfg.adminInitialPassword || generateReadablePassword();
+  const pwHash = hashPassword(initialPassword);
+  const ingestToken = generateToken('mal_', 20);
+  const ts = nowCnStr();
+
+  db.prepare(
+    `INSERT INTO users(
+      id, username, display_name, password_hash, role, status, ingest_token, created_at, approved_at
+    ) VALUES (?, ?, ?, ?, 'admin', 'active', ?, ?, ?)`,
+  ).run(cfg.defaultAdminId, cfg.defaultAdminUsername, cfg.defaultAdminDisplayName, pwHash, ingestToken, ts, ts);
+
+  try {
+    fs.writeFileSync(
+      ADMIN_CRED_FILE,
+      `username: ${cfg.defaultAdminUsername}\npassword: ${initialPassword}\ngenerated_at: ${ts}\n`,
+      { mode: 0o600 },
+    );
+  } catch {
+    // ignore
+  }
+  console.log(`\n🔐 已初始化管理员账号: username=${cfg.defaultAdminUsername} / password=${initialPassword}\n`);
+}
+
+/**
+ * Ensure every existing user has at least one default device migrated from `users.ingest_token`.
+ */
+function ensureDefaultDevices(db: DatabaseSync): void {
+  const users = db.prepare('SELECT id, ingest_token, created_at FROM users').all() as {
+    id: string;
+    ingest_token: string;
+    created_at: string;
+  }[];
+  for (const u of users) {
+    const cnt = Number(
+      (db.prepare('SELECT COUNT(*) as c FROM user_ingest_devices WHERE user_id = ?').get(u.id) as { c: number }).c,
+    );
+    if (cnt === 0 && u.ingest_token) {
+      db.prepare(
+        `INSERT OR IGNORE INTO user_ingest_devices(
+          id, user_id, machine_code, label, ingest_token, status, created_at
+        ) VALUES (?, ?, 'default-machine', '默认主设备', ?, 'active', ?)`,
+      ).run(`dev_${u.id.replace(/^usr_/, '')}_def`, u.id, u.ingest_token, u.created_at || nowCnStr());
+    }
+  }
+}
+
+export function getDb(): DatabaseSync {
+  if (dbInstance) return dbInstance;
+  const dbPath = getAppConfig().dbPath;
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA foreign_keys = ON;');
+  db.exec('PRAGMA busy_timeout = 5000;');
+
+  migrateSchema(db);
+
+  if (fs.existsSync(SCHEMA_PATH)) {
+    db.exec(fs.readFileSync(SCHEMA_PATH, 'utf8'));
+  }
+
+  ensureAdminUser(db);
+  ensureDefaultDevices(db);
+  dbInstance = db;
+  return db;
+}
+
+export function resetDbForTests(): void {
+  if (dbInstance) {
+    dbInstance.close();
+    dbInstance = null;
+  }
+}
+
+export function nowCnStr(): string {
+  const now = new Date();
+  const cn = new Date(now.getTime() + 8 * 3600 * 1000);
+  return cn.toISOString().slice(0, 19).replace('T', ' ');
+}
+
+export function parseJsonSafe<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}

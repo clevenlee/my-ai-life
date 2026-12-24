@@ -1,0 +1,459 @@
+<template>
+  <div class="page-container">
+    <div class="eff-anchor-bar">
+      <span style="font-size:12px;font-weight:700;color:var(--muted);">快速定位分析段：</span>
+      <a class="eff-anchor-pill" href="#eff-sec-codex">① Codex 直出 vs 子智能体（独立对比）</a>
+      <a class="eff-anchor-pill" href="#eff-sec-swarm">② Antigravity Swarm（干活 vs 编排）</a>
+      <a class="eff-anchor-pill" href="#eff-sec-orca">③ Orca 跨 Harness（Codex ➔ Agy ROI）</a>
+      <span v-if="eff?.updatedAt" style="margin-left:auto;font-size:11.5px;color:var(--subtle);">
+        数据快照：{{ eff.updatedAt }}
+      </span>
+    </div>
+
+    <div v-if="loading" class="empty-state">⏳ 正在加载执行效率数据...</div>
+    <template v-else-if="eff">
+      <!-- =================================================================== -->
+      <!-- SECTION 1: Codex Direct vs Subagent (STRICTLY SEPARATED STANDALONE) -->
+      <!-- =================================================================== -->
+      <section id="eff-sec-codex" class="panel sec-codex">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--border);">
+          <div>
+            <h2 style="margin:0;font-size:18px;font-weight:800;">
+              ① Codex 内部执行模式独立对比：直出（Direct） vs 子智能体（Subagent / Team-Mode）
+            </h2>
+            <p style="margin:4px 0 0;font-size:13px;color:var(--muted);">
+              单独聚焦同一 Codex Harness 内部的两种执行模式（不与 Antigravity Swarm / Orca 混算），统计 2026-10-01 至今全部 7 个项目 Codex 主会话实测数据。
+            </p>
+          </div>
+          <span class="badge b-codex">
+            原生 JSONL Token 实测：直出 {{ cd.direct.native_token_sessions }}/{{ cd.direct.session_count }} · 子智能体 {{ cd.subagent.native_token_sessions }}/{{ cd.subagent.session_count }}
+          </span>
+        </div>
+
+        <div class="compare-grid-2">
+          <div class="mode-card direct">
+            <div class="mode-card-title">
+              <span>⚡ Codex 直出模式（0 子智能体）</span>
+              <span class="badge b-codex">{{ cd.direct.session_count }} 场会话</span>
+            </div>
+            <div class="mini-kpi-grid">
+              <div class="mini-kpi">
+                <div class="mini-kpi-v">{{ cd.direct.user_turns }} 轮</div>
+                <div class="mini-kpi-l">人工交互（场均 {{ cd.direct.avg_turns_per_session }} 轮）</div>
+              </div>
+              <div class="mini-kpi">
+                <div class="mini-kpi-v">{{ cd.direct.avg_parent_min_per_turn }} 分钟/轮</div>
+                <div class="mini-kpi-l">均轮耗时（总活跃 {{ cd.direct.total_active_min }} 分）</div>
+              </div>
+              <div class="mini-kpi">
+                <div class="mini-kpi-v">{{ cd.direct.msgs_per_turn }} 条/轮</div>
+                <div class="mini-kpi-l">单轮消息执行密度（共 {{ cd.direct.total_msgs }} 条）</div>
+              </div>
+              <div class="mini-kpi">
+                <div class="mini-kpi-v">{{ fmtTokM(cd.direct.total_tokens_m) }}</div>
+                <div class="mini-kpi-l">实测总 Token（缓存命中 {{ cd.direct.cache_hit_pct }}%）</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="mode-card subagent">
+            <div class="mode-card-title">
+              <span>👥 Codex 子智能体 / Team 模式</span>
+              <span class="badge b-agy">{{ cd.subagent.session_count }} 场主会话 · {{ cd.subagent.total_children }} 个子智能体</span>
+            </div>
+            <div class="mini-kpi-grid">
+              <div class="mini-kpi">
+                <div class="mini-kpi-v">{{ cd.subagent.user_turns }} 轮</div>
+                <div class="mini-kpi-l">人工交互（场均 {{ cd.subagent.avg_turns_per_session }} 轮 / {{ cd.subagent.avg_children_per_session }} 子 Agent）</div>
+              </div>
+              <div class="mini-kpi">
+                <div class="mini-kpi-v">{{ cd.subagent.avg_parent_min_per_turn }} 分（并行 {{ cd.subagent.avg_total_min_per_turn }} 分）</div>
+                <div class="mini-kpi-l">主线程均耗时 vs 累计并行机时（总 {{ (cd.subagent.total_active_min / 60).toFixed(1) }}h）</div>
+              </div>
+              <div class="mini-kpi">
+                <div class="mini-kpi-v">{{ cd.subagent.msgs_per_turn }} 条/轮（{{ throughputX }}×）</div>
+                <div class="mini-kpi-l">吞吐为直出的 {{ throughputX }} 倍（共 {{ cd.subagent.total_msgs.toLocaleString() }} 条）</div>
+              </div>
+              <div class="mini-kpi">
+                <div class="mini-kpi-v">{{ fmtTokM(cd.subagent.total_tokens_m) }}</div>
+                <div class="mini-kpi-l">实测总 Token（缓存命中 {{ cd.subagent.cache_hit_pct }}% · 产出 {{ fmtTokM(cd.subagent.output_tokens_m) }}）</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <h3 style="margin:6px 0 8px;font-size:14px;">🔍 Codex 子智能体模式内部解剖：主线程（编排汇总） vs 子智能体（实际干活）</h3>
+        <div class="bar-group">
+          <div class="bar-row">
+            <div class="bar-lbl">
+              <span>消息执行量占比（谁在干重活）</span>
+              <span>主线程 {{ cd.subagent.parent_msgs.toLocaleString() }} ({{ subParentMsgPct }}%) vs 子智能体 {{ cd.subagent.child_msgs.toLocaleString() }} ({{ subChildMsgPct }}%)</span>
+            </div>
+            <div class="stacked-bar">
+              <div class="seg" :style="{ width: `${subParentMsgPct}%`, background: '#3b82f6' }">主线程 {{ subParentMsgPct }}%</div>
+              <div class="seg" :style="{ width: `${subChildMsgPct}%`, background: '#7c3aed' }">子智能体 {{ subChildMsgPct }}%</div>
+            </div>
+          </div>
+
+          <div class="bar-row">
+            <div class="bar-lbl">
+              <span>累计活跃计算工时占比</span>
+              <span>主线程 {{ (cd.subagent.parent_active_min / 60).toFixed(1) }}h ({{ subParentMinPct }}%) vs 子智能体 {{ (cd.subagent.child_active_min / 60).toFixed(1) }}h ({{ subChildMinPct }}%)</span>
+            </div>
+            <div class="stacked-bar">
+              <div class="seg" :style="{ width: `${subParentMinPct}%`, background: '#2563eb' }">主线程 {{ subParentMinPct }}%</div>
+              <div class="seg" :style="{ width: `${subChildMinPct}%`, background: '#8b5cf6' }">子智能体 {{ subChildMinPct }}%</div>
+            </div>
+          </div>
+
+          <div class="bar-row">
+            <div class="bar-lbl">
+              <span>总 Token 消耗占比（原生 JSONL 实测）</span>
+              <span>主线程 {{ fmtTokM(cd.subagent.parent_tokens_m) }} ({{ cd.subagent.parent_share_pct }}%) vs 子智能体 {{ fmtTokM(cd.subagent.child_tokens_m) }} ({{ cd.subagent.child_share_pct }}%)</span>
+            </div>
+            <div class="stacked-bar">
+              <div class="seg" :style="{ width: `${cd.subagent.parent_share_pct}%`, background: '#f59e0b' }">主线程重读上下文 {{ cd.subagent.parent_share_pct }}%</div>
+              <div class="seg" :style="{ width: `${cd.subagent.child_share_pct}%`, background: '#10b981' }">子智能体短上下文执行 {{ cd.subagent.child_share_pct }}%</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-blue">
+          <strong>💡 Codex 直出 vs 子智能体核心复盘结论：</strong>
+          <ul>
+            <li><strong>子智能体性价比极高</strong>：子智能体承接了 <strong>{{ subChildMsgPct }}% 的执行消息量</strong> 和 <strong>{{ subChildMinPct }}% 的计算工时</strong>，却只花了 <strong>{{ cd.subagent.child_share_pct }}% 的 Token</strong>——因为每个子智能体短生命周期、上下文短而干净。</li>
+            <li><strong>真正的 Token 黑洞是“超长不切新会话的主线程”</strong>：单场 45~170 轮不切会话导致主线程吃掉 <strong>{{ cd.subagent.parent_share_pct }}%（{{ fmtTokM(cd.subagent.parent_tokens_m) }}）</strong>总 Token；<strong>最佳实践</strong>：每完成一个大阶段立即新开主会话或执行 <code>/compact</code>。</li>
+            <li><strong>模式决策线</strong>：单点排查、≤5 文件修复、装包联调、Skill 顺序审阅用 <strong>Codex 直出</strong>（均轮 {{ cd.direct.avg_parent_min_per_turn }} 分）；跨模块开发、E2E 独立验收、并行代码审计开 <strong>Codex 子智能体</strong>。</li>
+          </ul>
+        </div>
+
+        <h3 style="margin:14px 0 6px;font-size:14px;">📦 分项目 Codex 模式分布</h3>
+        <div class="tbl-wrap">
+          <table class="data-tbl">
+            <thead>
+              <tr>
+                <th>项目</th>
+                <th class="num">直出（会话 / 轮次）</th>
+                <th class="num">直出 Token</th>
+                <th class="num">子智能体（主会话 / 轮次）</th>
+                <th class="num">拉起子智能体数</th>
+                <th class="num">子智能体总 Token</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="r in cd.by_repo" :key="r.repo">
+                <td><span class="repo-badge" :class="`repo-${r.repo}`">{{ r.repo }}</span></td>
+                <td class="num">{{ r.direct_sessions }} 场 / {{ r.direct_turns }} 轮</td>
+                <td class="num">{{ fmtTokM(r.direct_tokens_m) }}</td>
+                <td class="num"><strong>{{ r.subagent_sessions }} 场</strong> / {{ r.subagent_turns }} 轮</td>
+                <td class="num"><strong>{{ r.subagent_children }} 个</strong></td>
+                <td class="num"><strong>{{ fmtTokM(r.subagent_tokens_m) }}</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-top:16px;flex-wrap:wrap;gap:8px;">
+          <h3 style="margin:0;font-size:14px;">🧾 代表性 Codex 会话明细</h3>
+          <div style="display:flex;gap:6px;">
+            <button class="btn btn-sm" :class="{ 'btn-primary': codexTableMode === 'subagent' }" @click="codexTableMode = 'subagent'">
+              👥 子智能体会话 Top 15
+            </button>
+            <button class="btn btn-sm" :class="{ 'btn-primary': codexTableMode === 'direct' }" @click="codexTableMode = 'direct'">
+              ⚡ 直出会话 Top 12
+            </button>
+          </div>
+        </div>
+        <div class="tbl-wrap">
+          <table class="data-tbl">
+            <thead>
+              <tr>
+                <th>会话</th>
+                <th>项目</th>
+                <th>主题摘要</th>
+                <th class="num">时间跨度</th>
+                <th class="num">人工轮次</th>
+                <th class="num">子智能体</th>
+                <th class="num">总消息</th>
+                <th class="num">活跃耗时</th>
+                <th class="num">实测 Token</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="x in codexRows" :key="x.id">
+                <td><code>{{ x.id }}</code></td>
+                <td><span class="repo-badge" :class="`repo-${x.repo}`">{{ x.repo }}</span></td>
+                <td style="max-width:340px;">{{ x.title }}</td>
+                <td class="num">{{ (x.started_cn || '').slice(5, 10) }} ~ {{ (x.ended_cn || '').slice(5, 10) }}</td>
+                <td class="num">{{ x.user_turns }}</td>
+                <td class="num"><strong>{{ x.child_count }}</strong></td>
+                <td class="num">{{ x.total_msgs.toLocaleString() }}</td>
+                <td class="num">{{ x.total_active_min }} 分</td>
+                <td class="num">
+                  <template v-if="x.has_native_tokens">
+                    {{ fmtTokM(x.total_tokens / 1e6) }}
+                    <span v-if="x.child_count" style="color:var(--subtle);font-size:11px;">
+                      (主 {{ fmtTokM(x.parent_tokens / 1e6) }} / 子 {{ fmtTokM(x.child_tokens / 1e6) }})
+                    </span>
+                  </template>
+                  <span v-else style="color:var(--subtle);">无原生 JSONL</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- SECTION 2: Antigravity Swarm (Work vs Orchestration)                -->
+      <!-- =================================================================== -->
+      <section id="eff-sec-swarm" class="panel sec-swarm">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--border);">
+          <div>
+            <h2 style="margin:0;font-size:18px;font-weight:800;">② Antigravity Swarm 内部效率拆解：实际干活 vs 编排调度</h2>
+            <p style="margin:4px 0 0;font-size:13px;color:var(--muted);">
+              基于全部 {{ sw.swarm_session_count }} 场 Antigravity Swarm/多智能体会话（累计调度 {{ sw.total_workers }} 个 Worker）的真实 <code>transcript.jsonl</code> 逐步骤工具与 Token 审计。
+            </p>
+          </div>
+          <span class="badge b-agy">
+            单 Agent 基线：{{ sw.single_baseline?.count || 0 }} 场 · {{ fmtTokM(sw.single_baseline?.total_tokens_m || 0) }} · {{ sw.single_baseline?.total_min || 0 }} 分钟
+          </span>
+        </div>
+
+        <div class="kpi-strip">
+          <div class="kpi-box"><div class="kpi-box-v">{{ sw.swarm_session_count }} 场 / {{ sw.total_workers }} Workers</div><div class="kpi-box-l">Swarm 会话与并行 Worker</div></div>
+          <div class="kpi-box"><div class="kpi-box-v">{{ fmtTokM(sw.total_tokens_m) }}</div><div class="kpi-box-l">Swarm 总 Token 消耗</div></div>
+          <div class="kpi-box"><div class="kpi-box-v" style="color:#059669;">{{ swWorkTokPct }}%</div><div class="kpi-box-l">实际干活 Token（{{ fmtTokM(sw.work_tokens_m) }}）</div></div>
+          <div class="kpi-box"><div class="kpi-box-v" style="color:#d97706;">{{ swOrchTokPct }}%</div><div class="kpi-box-l">纯编排调度税（{{ fmtTokM(sw.orch_tokens_m) }}）</div></div>
+          <div class="kpi-box"><div class="kpi-box-v">{{ ((sw.work_min + sw.orch_min) / 60).toFixed(1) }}h</div><div class="kpi-box-l">累计工时（干活 {{ sw.work_min }}m / 编排 {{ sw.orch_min }}m）</div></div>
+        </div>
+
+        <div class="bar-group">
+          <div class="bar-row">
+            <div class="bar-lbl">
+              <span>按动作类型拆解 Token（干活 vs 编排）</span>
+              <span>实际干活 {{ fmtTokM(sw.work_tokens_m) }} ({{ swWorkTokPct }}%) vs 纯编排 {{ fmtTokM(sw.orch_tokens_m) }} ({{ swOrchTokPct }}%)</span>
+            </div>
+            <div class="stacked-bar">
+              <div class="seg" :style="{ width: `${swWorkTokPct}%`, background: '#10b981' }">实际干活 {{ swWorkTokPct }}%</div>
+              <div class="seg" :style="{ width: `${swOrchTokPct}%`, background: '#f59e0b' }">编排 {{ swOrchTokPct }}%</div>
+            </div>
+          </div>
+
+          <div class="bar-row">
+            <div class="bar-lbl">
+              <span>按角色归属拆解 Token（Worker 施工 vs Coordinator 协调汇总）</span>
+              <span>Worker {{ fmtTokM(sw.worker_tokens_m) }} ({{ swWorkerPct }}%) vs Coordinator {{ fmtTokM(sw.coord_tokens_m) }} ({{ swCoordPct }}%)</span>
+            </div>
+            <div class="stacked-bar">
+              <div class="seg" :style="{ width: `${swWorkerPct}%`, background: '#7c3aed' }">Worker 执行 {{ swWorkerPct }}%</div>
+              <div class="seg" :style="{ width: `${swCoordPct}%`, background: '#ec4899' }">Coordinator {{ swCoordPct }}%</div>
+            </div>
+          </div>
+
+          <div class="bar-row">
+            <div class="bar-lbl">
+              <span>按活跃时间拆解（干活耗时 vs 编排耗时）</span>
+              <span>干活 {{ sw.work_min }} 分 ({{ swWorkMinPct }}%) vs 编排 {{ sw.orch_min }} 分 ({{ swOrchMinPct }}%)</span>
+            </div>
+            <div class="stacked-bar">
+              <div class="seg" :style="{ width: `${swWorkMinPct}%`, background: '#0ea5e9' }">干活 {{ swWorkMinPct }}%</div>
+              <div class="seg" :style="{ width: `${swOrchMinPct}%`, background: '#f97316' }">编排 {{ swOrchMinPct }}%</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-purple">
+          <strong>💡 Antigravity Swarm 效率特征：</strong>纯编排工具调用税仅占 <strong>{{ swOrchTokPct }}% Token / {{ swOrchMinPct }}% 时间</strong>，且 <strong>{{ swWorkerPct }}% 的算力落在独立并行 Worker 上</strong>，极适合跨前后端大批量施工与多路对抗审计。
+        </div>
+
+        <div class="tbl-wrap">
+          <table class="data-tbl">
+            <thead>
+              <tr>
+                <th>会话</th><th>项目</th><th>Swarm 任务</th><th class="num">日期</th><th class="num">Workers</th>
+                <th class="num">白板唤醒</th><th class="num">干活 Token</th><th class="num">编排 Token (占比)</th>
+                <th class="num">总 Token</th><th class="num">缓存命中</th><th class="num">干活 / 编排耗时</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="x in sw.sessions" :key="x.id">
+                <td><code>{{ x.id }}</code></td>
+                <td><span class="repo-badge" :class="`repo-${x.repo}`">{{ x.repo }}</span></td>
+                <td>{{ x.label }}</td>
+                <td class="num">{{ x.date }}</td>
+                <td class="num"><strong>{{ x.worker_count }}</strong></td>
+                <td class="num">{{ x.board_wakes }}</td>
+                <td class="num">{{ fmtTokM(x.work_tokens_m) }}</td>
+                <td class="num">{{ fmtTokM(x.orch_tokens_m) }} ({{ x.orch_pct }}%)</td>
+                <td class="num"><strong>{{ fmtTokM(x.total_tokens_m) }}</strong></td>
+                <td class="num">{{ x.cache_hit_pct }}%</td>
+                <td class="num">{{ x.work_min }}m / {{ x.orch_min }}m</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- SECTION 3: Orca Cross-Harness ROI (Codex -> Antigravity)            -->
+      <!-- =================================================================== -->
+      <section id="eff-sec-orca" class="panel sec-orca">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--border);">
+          <div>
+            <h2 style="margin:0;font-size:18px;font-weight:800;">③ Orca 跨 Harness 编排 ROI 复盘（Codex 协调 ➔ Antigravity 施工）</h2>
+            <p style="margin:4px 0 0;font-size:13px;color:var(--muted);">
+              审计 <code>orchestration.db</code> 全部 {{ oc.runs?.length || 0 }} 个 Run、{{ oc.total_dispatches }} 次真实派单（累计墙钟 {{ oc.total_wall_hours }} 小时），评估「哪些应派给 Agy 施工、哪些应由 Codex 直接处理」。
+            </p>
+          </div>
+          <span class="badge b-orca">均单墙钟 {{ oc.avg_dispatch_min }} 分钟</span>
+        </div>
+
+        <div class="kpi-strip">
+          <div class="kpi-box"><div class="kpi-box-v">{{ oc.total_dispatches }} 次</div><div class="kpi-box-l">跨 Harness 派单总数</div></div>
+          <div class="kpi-box"><div class="kpi-box-v">{{ oc.total_wall_hours }} 小时</div><div class="kpi-box-l">累计派单墙钟时长</div></div>
+          <div class="kpi-box"><div class="kpi-box-v" style="color:#166534;">{{ oc.agy_fit_count }} 次 ({{ orcaFitPct }}%)</div><div class="kpi-box-l">适合派给 Agy（高 ROI）</div></div>
+          <div class="kpi-box"><div class="kpi-box-v" style="color:#b45309;">{{ oc.optimize_count }} 次 ({{ orcaOptPct }}%)</div><div class="kpi-box-l">可提效（压缩返修轮次）</div></div>
+          <div class="kpi-box"><div class="kpi-box-v" style="color:#be123c;">{{ oc.codex_direct_count }} 次 ({{ orcaCodPct }}%)</div><div class="kpi-box-l">建议 Codex 直接处理</div></div>
+        </div>
+
+        <div class="bar-group">
+          <div class="bar-row">
+            <div class="bar-lbl">
+              <span>全部 {{ oc.total_dispatches }} 次跨 Harness 派单 ROI 分布</span>
+              <span>高 ROI {{ orcaFitPct }}% · 可提效 {{ orcaOptPct }}% · 应由 Codex 直出 {{ orcaCodPct }}%</span>
+            </div>
+            <div class="stacked-bar">
+              <div class="seg" :style="{ width: `${orcaFitPct}%`, background: '#10b981' }">适合派 Agy {{ orcaFitPct }}%</div>
+              <div class="seg" :style="{ width: `${orcaOptPct}%`, background: '#f59e0b' }">可压轮次 {{ orcaOptPct }}%</div>
+              <div class="seg" :style="{ width: `${orcaCodPct}%`, background: '#e11d48' }">建议 Codex 直出 {{ orcaCodPct }}%</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-teal">
+          <strong>💡 跨 Harness 黄金分界线：</strong>约 <strong>{{ orcaCodPct }}%（{{ oc.codex_direct_count }}/{{ oc.total_dispatches }} 次）</strong>的 Orca 派单属于 ≤20 分钟的单点修复或轻量校验，跨 Harness 派发重建上下文成本偏高；建议 ≤5 个文件或 ≤20 分钟的局部修复由 <strong>Codex 直出/小队处理</strong>，跨前后端/大批量施工才派 <strong>Orca ➔ Antigravity Swarm</strong>。
+        </div>
+
+        <div class="tbl-wrap" style="margin-bottom:14px;">
+          <table class="data-tbl">
+            <thead>
+              <tr>
+                <th>项目</th><th class="num">派单总数</th><th class="num">累计墙钟</th>
+                <th class="num">适合派 Agy</th><th class="num">可压轮次</th><th class="num">建议 Codex 直出</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="r in oc.by_repo" :key="r.repo">
+                <td><span class="repo-badge" :class="`repo-${r.repo}`">{{ r.repo }}</span></td>
+                <td class="num"><strong>{{ r.dispatches }} 次</strong></td>
+                <td class="num">{{ r.wall_hours }} 小时</td>
+                <td class="num" style="color:#166534;font-weight:700;">{{ r.agy_fit }} 次</td>
+                <td class="num" style="color:#92400e;font-weight:700;">{{ r.optimize }} 次</td>
+                <td class="num" style="color:#be123c;font-weight:700;">{{ r.codex_direct }} 次 ({{ Math.round((r.codex_direct / Math.max(1, r.dispatches)) * 100) }}%)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
+          <h3 style="margin:0;font-size:14px;">📋 全部 Orca 派单逐项 ROI 审计（{{ filteredOrca.length }} 条）</h3>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <select v-model="orcaRepoF" class="ctrl">
+              <option value="all">全部项目</option>
+              <option v-for="r in oc.by_repo" :key="r.repo" :value="r.repo">{{ r.repo }} ({{ r.dispatches }})</option>
+            </select>
+            <select v-model="orcaVerdictF" class="ctrl">
+              <option value="all">全部判定</option>
+              <option value="codex_direct">仅看「建议 Codex 直出」</option>
+              <option value="agy_fit">仅看「适合派 Agy」</option>
+              <option value="optimize">仅看「可提效压缩」</option>
+            </select>
+          </div>
+        </div>
+        <div class="tbl-wrap">
+          <table class="data-tbl">
+            <thead>
+              <tr>
+                <th class="num">#</th><th>项目</th><th class="num">派发时间</th><th class="num">墙钟</th>
+                <th>派单任务标题</th><th>ROI 判定</th><th>复盘依据</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(d, idx) in filteredOrca" :key="d.id">
+                <td class="num">#{{ idx + 1 }}</td>
+                <td><span class="repo-badge" :class="`repo-${d.repo}`">{{ d.repo }}</span></td>
+                <td class="num">{{ (d.time || '').slice(5, 16) }}</td>
+                <td class="num"><strong>{{ d.duration_min }} 分</strong></td>
+                <td style="max-width:320px;">{{ d.title }}</td>
+                <td>
+                  <span class="badge" :class="d.verdict === 'agy_fit' ? 'b-good' : d.verdict === 'codex_direct' ? 'b-danger' : 'b-warn'">
+                    {{ d.verdict_label }}
+                  </span>
+                </td>
+                <td style="font-size:12px;color:var(--muted);max-width:280px;">{{ d.reason }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </template>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from 'vue';
+import { api } from '../api/client';
+import { fmtTokM } from '../utils/format';
+
+const props = defineProps<{ ownerId: string; refreshTick: number }>();
+
+const loading = ref(false);
+const eff = ref<Record<string, any> | null>(null);
+const codexTableMode = ref<'subagent' | 'direct'>('subagent');
+const orcaRepoF = ref('all');
+const orcaVerdictF = ref('all');
+
+const cd = computed(() => eff.value?.codex_direct_vs_subagent || { direct: {}, subagent: {}, by_repo: [], top_direct_sessions: [], top_subagent_sessions: [] });
+const sw = computed(() => eff.value?.antigravity_swarm || { sessions: [], single_baseline: {} });
+const oc = computed(() => eff.value?.orca_cross_harness || { by_repo: [], dispatches: [], runs: [] });
+
+const throughputX = computed(() => (Number(cd.value.subagent?.msgs_per_turn || 0) / Math.max(0.1, Number(cd.value.direct?.msgs_per_turn || 1))).toFixed(1));
+const subParentMsgPct = computed(() => Math.round((Number(cd.value.subagent?.parent_msgs || 0) / Math.max(1, Number(cd.value.subagent?.total_msgs || 1))) * 1000) / 10);
+const subChildMsgPct = computed(() => (100 - subParentMsgPct.value).toFixed(1));
+const subParentMinPct = computed(() => Math.round((Number(cd.value.subagent?.parent_active_min || 0) / Math.max(1, Number(cd.value.subagent?.total_active_min || 1))) * 1000) / 10);
+const subChildMinPct = computed(() => (100 - subParentMinPct.value).toFixed(1));
+
+const codexRows = computed(() => (codexTableMode.value === 'subagent' ? cd.value.top_subagent_sessions || [] : cd.value.top_direct_sessions || []));
+
+const swWorkTokPct = computed(() => ((Number(sw.value.work_tokens_m || 0) / Math.max(0.001, Number(sw.value.total_tokens_m || 1))) * 100).toFixed(1));
+const swOrchTokPct = computed(() => (100 - Number(swWorkTokPct.value)).toFixed(1));
+const swWorkerPct = computed(() => ((Number(sw.value.worker_tokens_m || 0) / Math.max(0.001, Number(sw.value.total_tokens_m || 1))) * 100).toFixed(1));
+const swCoordPct = computed(() => (100 - Number(swWorkerPct.value)).toFixed(1));
+const swWorkMinPct = computed(() => ((Number(sw.value.work_min || 0) / Math.max(0.1, Number(sw.value.work_min || 0) + Number(sw.value.orch_min || 0))) * 100).toFixed(1));
+const swOrchMinPct = computed(() => (100 - Number(swWorkMinPct.value)).toFixed(1));
+
+const orcaFitPct = computed(() => ((Number(oc.value.agy_fit_count || 0) / Math.max(1, Number(oc.value.total_dispatches || 1))) * 100).toFixed(1));
+const orcaOptPct = computed(() => ((Number(oc.value.optimize_count || 0) / Math.max(1, Number(oc.value.total_dispatches || 1))) * 100).toFixed(1));
+const orcaCodPct = computed(() => (100 - Number(orcaFitPct.value) - Number(orcaOptPct.value)).toFixed(1));
+
+const filteredOrca = computed<any[]>(() =>
+  ((oc.value.dispatches || []) as any[]).filter((d: any) => {
+    if (orcaRepoF.value !== 'all' && d.repo !== orcaRepoF.value) return false;
+    if (orcaVerdictF.value !== 'all' && d.verdict !== orcaVerdictF.value) return false;
+    return true;
+  }),
+);
+
+async function loadEff() {
+  loading.value = true;
+  try {
+    eff.value = await api.getEfficiency(props.ownerId);
+  } finally {
+    loading.value = false;
+  }
+}
+
+onMounted(loadEff);
+watch(() => [props.refreshTick, props.ownerId], loadEff);
+</script>

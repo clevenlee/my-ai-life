@@ -1,0 +1,214 @@
+import type {
+  AdminDashboardResponse,
+  AuthUser,
+  OverviewResponse,
+  PromptCaseItem,
+  PromptFavoriteItem,
+  SharePeer,
+  TimelineNode,
+  UserIngestDevice,
+  UserStatus,
+  WorkReviewResponse,
+} from '@my-ai-life/shared';
+
+const TOKEN_KEY = 'mal_session_token';
+
+export function getStoredToken(): string {
+  return localStorage.getItem(TOKEN_KEY) || '';
+}
+
+export function setStoredToken(token: string): void {
+  if (token) localStorage.setItem(TOKEN_KEY, token);
+  else localStorage.removeItem(TOKEN_KEY);
+}
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const token = getStoredToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string>) || {}),
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const res = await fetch(url, { ...init, headers });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401 && !url.startsWith('/api/auth/login')) {
+      setStoredToken('');
+    }
+    throw new Error((data as { error?: string; message?: string })?.error || (data as { message?: string })?.message || `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
+export const api = {
+  // Auth
+  register: (payload: { username: string; displayName?: string; password: string }) =>
+    req<{ id: string; username: string; status: string; message: string }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  login: (payload: { username: string; password: string }) =>
+    req<{ token: string; user: AuthUser }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  me: () => req<{ user: AuthUser }>('/api/auth/me'),
+
+  logout: () => req<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+
+  rotateIngestToken: () => req<{ user: AuthUser }>('/api/auth/rotate-token', { method: 'POST' }),
+
+  // Multi-machine upload devices
+  getDevices: () => req<{ devices: UserIngestDevice[] }>('/api/devices'),
+
+  createDevice: (payload: { machineCode: string; label?: string }) =>
+    req<{ device: UserIngestDevice }>('/api/devices', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  rotateDeviceToken: (deviceId: string) =>
+    req<{ device: UserIngestDevice }>(`/api/devices/${encodeURIComponent(deviceId)}/rotate`, {
+      method: 'POST',
+    }),
+
+  unbindDevice: (deviceId: string) =>
+    req<{ device: UserIngestDevice }>(`/api/devices/${encodeURIComponent(deviceId)}/unbind`, {
+      method: 'POST',
+    }),
+
+  deleteDevice: (deviceId: string) =>
+    req<{ deleted: boolean }>(`/api/devices/${encodeURIComponent(deviceId)}`, {
+      method: 'DELETE',
+    }),
+
+  changePassword: (oldPassword: string, newPassword: string) =>
+    req<{ ok: boolean; message: string }>('/api/auth/password', {
+      method: 'POST',
+      body: JSON.stringify({ oldPassword, newPassword }),
+    }),
+
+  // Shares
+  getSharePeers: () => req<{ peers: SharePeer[] }>('/api/shares'),
+
+  updateShares: (viewerIds: string[]) =>
+    req<{ peers: SharePeer[] }>('/api/shares', {
+      method: 'PUT',
+      body: JSON.stringify({ viewerIds }),
+    }),
+
+  // Multi-user scoped workspace data
+  getOverview: (ownerId?: string) => {
+    const sp = new URLSearchParams();
+    if (ownerId) sp.set('ownerId', ownerId);
+    const qs = sp.toString();
+    return req<OverviewResponse>(`/api/overview${qs ? `?${qs}` : ''}`);
+  },
+
+  getWorkReview: (params: { ownerId?: string; granularity: string; period?: string; start?: string; end?: string }) => {
+    const sp = new URLSearchParams({ granularity: params.granularity });
+    if (params.ownerId) sp.set('ownerId', params.ownerId);
+    if (params.period) sp.set('period', params.period);
+    if (params.start) sp.set('start', params.start);
+    if (params.end) sp.set('end', params.end);
+    return req<WorkReviewResponse>(`/api/reviews?${sp.toString()}`);
+  },
+
+  getTimeline: (params: {
+    ownerId?: string;
+    week?: string;
+    repo?: string;
+    role?: string;
+    q?: string;
+    onlyFavorites?: boolean;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params.ownerId) sp.set('ownerId', params.ownerId);
+    if (params.week) sp.set('week', params.week);
+    if (params.repo) sp.set('repo', params.repo);
+    if (params.role) sp.set('role', params.role);
+    if (params.q) sp.set('q', params.q);
+    if (params.onlyFavorites) sp.set('onlyFavorites', '1');
+    return req<{ isoWeek: string; nodes: TimelineNode[] }>(`/api/timeline?${sp.toString()}`);
+  },
+
+  addWechatMilestone: (payload: {
+    repo: string;
+    time: string;
+    title: string;
+    navSummary?: string;
+    prompt: string;
+    output?: string;
+    attachments?: string[];
+  }) => req<{ id: string; isoWeek: string }>('/api/wechat', { method: 'POST', body: JSON.stringify(payload) }),
+
+  getEfficiency: (ownerId?: string) => {
+    const sp = new URLSearchParams();
+    if (ownerId) sp.set('ownerId', ownerId);
+    const qs = sp.toString();
+    return req<Record<string, any>>(`/api/efficiency${qs ? `?${qs}` : ''}`);
+  },
+
+  getPromptCases: (ownerId?: string) => {
+    const sp = new URLSearchParams();
+    if (ownerId) sp.set('ownerId', ownerId);
+    const qs = sp.toString();
+    return req<{ items: PromptCaseItem[] }>(`/api/prompts${qs ? `?${qs}` : ''}`);
+  },
+
+  // Strictly personal favorites
+  getFavorites: (params?: { repo?: string; category?: string; q?: string }) => {
+    const sp = new URLSearchParams();
+    if (params?.repo) sp.set('repo', params.repo);
+    if (params?.category) sp.set('category', params.category);
+    if (params?.q) sp.set('q', params.q);
+    return req<{ items: PromptFavoriteItem[] }>(`/api/favorites?${sp.toString()}`);
+  },
+
+  saveFavorite: (payload: {
+    id?: string;
+    sourceOwnerId?: string | null;
+    sourceType?: 'timeline' | 'prompt_case' | 'custom';
+    sourceId?: string | null;
+    repo?: string;
+    isoWeek?: string | null;
+    category?: string;
+    tags?: string[];
+    title: string;
+    promptText: string;
+    improvedText?: string;
+    note?: string;
+  }) =>
+    payload.id
+      ? req<PromptFavoriteItem>(`/api/favorites/${encodeURIComponent(payload.id)}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        })
+      : req<PromptFavoriteItem>('/api/favorites', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+
+  deleteFavorite: (id: string) =>
+    req<{ deleted: boolean; id: string }>(`/api/favorites/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // Admin-only endpoints
+  getAdminDashboard: () => req<AdminDashboardResponse>('/api/admin/dashboard'),
+
+  adminSync: (rebuild = false) =>
+    req<Record<string, any>>('/api/admin/sync', { method: 'POST', body: JSON.stringify({ rebuild }) }),
+
+  adminSetUserStatus: (userId: string, status: UserStatus) =>
+    req<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(userId)}/status`, {
+      method: 'POST',
+      body: JSON.stringify({ status }),
+    }),
+
+  adminResetPassword: (userId: string) =>
+    req<{ ok: boolean; newPassword: string }>(`/api/admin/users/${encodeURIComponent(userId)}/reset-password`, {
+      method: 'POST',
+    }),
+};

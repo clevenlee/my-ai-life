@@ -1,0 +1,32 @@
+# Dependencies & Build Outputs
+node_modules/
+apps/web/dist/
+*.tsbuildinfo
+
+# Local Environment & Private Configuration (NEVER commit!)
+.env
+.env.local
+.env.*.local
+config/local.json
+config/*.local.json
+
+# Local Runtime Data, SQLite DBs, Seeds & Generated Credentials (NEVER commit!)
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Personal Exported Static HTML / Training Snapshots (NEVER commit!)
+docs/ai-dev-timeline-*.html
+ai-dev-timeline-*.html
+training-portal/
+
+# OS & Editor Noise
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
