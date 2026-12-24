@@ -180,16 +180,167 @@ function resolvePlatformDirs() {
 // ---------------------------------------------------------------------------
 
 function parseArgs(argv) {
-  const opts = { url: '', since: '2026-10-01', until: '', rebuild: false, dryRun: false };
+  const opts = {
+    url: '',
+    since: '',
+    until: '',
+    rebuild: false,
+    dryRun: false,
+    yes: false,
+    reconfig: false,
+    includeAgents: null,
+    excludeAgents: null,
+    includeRepos: null,
+    excludeRepos: null,
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--url' && argv[i + 1]) opts.url = argv[++i];
     else if (a === '--since' && argv[i + 1]) opts.since = argv[++i];
     else if (a === '--until' && argv[i + 1]) opts.until = argv[++i];
+    else if (a === '--agents' && argv[i + 1]) opts.includeAgents = argv[++i].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+    else if (a === '--exclude-agents' && argv[i + 1]) opts.excludeAgents = argv[++i].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+    else if (a === '--repos' && argv[i + 1]) opts.includeRepos = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
+    else if (a === '--exclude-repos' && argv[i + 1]) opts.excludeRepos = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
     else if (a === '--rebuild') opts.rebuild = true;
     else if (a === '--dry-run') opts.dryRun = true;
+    else if (a === '--yes' || a === '-y') opts.yes = true;
+    else if (a === '--config' || a === '-i') opts.reconfig = true;
   }
   return opts;
+}
+
+function todayCnDate() {
+  return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function daysAgoCnDate(days) {
+  return new Date(Date.now() + 8 * 3600 * 1000 - days * 86400 * 1000).toISOString().slice(0, 10);
+}
+
+function isValidDateStr(s) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(String(s || '').trim());
+}
+
+function loadAgentConfig() {
+  if (!fs.existsSync(CONFIG_PATH)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveAgentConfig(patch) {
+  const prev = loadAgentConfig();
+  const next = { ...prev, ...patch };
+  try {
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), { mode: 0o600 });
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
+async function askLine(promptText) {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return (await rl.question(promptText)).trim();
+  } finally {
+    rl.close();
+  }
+}
+
+/**
+ * Zero-dependency interactive multi-select checkbox menu (arrow keys + Space + 'a' + Enter).
+ * Automatically falls back to numbered input on non-TTY / restricted terminals.
+ */
+async function promptMultiSelect(title, items, initialSelectedSet) {
+  if (!items.length) return [];
+
+  // Fallback for non-TTY terminals
+  if (!process.stdin.isTTY || !process.stdout.isTTY || typeof process.stdin.setRawMode !== 'function') {
+    console.log(`\n${title}`);
+    items.forEach((it, idx) => {
+      const mark = initialSelectedSet.has(it.value) ? '✓' : ' ';
+      console.log(`  [${mark}] ${idx + 1}. ${it.label}${it.hint ? ` (${it.hint})` : ''}`);
+    });
+    const ans = await askLine('输入要保留的编号（逗号分隔，如 1,2,3；输入 all 全选；直接回车保持当前选择）: ');
+    if (!ans) return items.filter((it) => initialSelectedSet.has(it.value)).map((it) => it.value);
+    if (ans.toLowerCase() === 'all') return items.map((it) => it.value);
+    const idxs = new Set(
+      ans
+        .split(/[,，\s]+/)
+        .map((n) => Number(n) - 1)
+        .filter((n) => Number.isInteger(n) && n >= 0 && n < items.length),
+    );
+    return items.filter((_, i) => idxs.has(i)).map((it) => it.value);
+  }
+
+  return new Promise((resolve) => {
+    const selected = new Set(items.filter((it) => initialSelectedSet.has(it.value)).map((it) => it.value));
+    let cursor = 0;
+    let renderedLines = 0;
+
+    const render = () => {
+      if (renderedLines > 0) {
+        process.stdout.write(`\x1b[${renderedLines}A\x1b[0J`);
+      }
+      const lines = [
+        `${title}  (↑/↓移动 · 空格勾选 · a全选/反选 · 回车确认)`,
+        ...items.map((it, idx) => {
+          const pointer = idx === cursor ? '❯' : ' ';
+          const box = selected.has(it.value) ? '[✓]' : '[ ]';
+          const hint = it.hint ? `  \x1b[90m${it.hint}\x1b[0m` : '';
+          return `${pointer} ${box} ${it.label}${hint}`;
+        }),
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      renderedLines = lines.length;
+    };
+
+    const cleanup = () => {
+      process.stdin.off('data', onKey);
+      try {
+        process.stdin.setRawMode(false);
+      } catch {
+        // ignore
+      }
+      process.stdin.pause();
+    };
+
+    const onKey = (buf) => {
+      const s = buf.toString('utf8');
+      if (s === '\u0003') {
+        // Ctrl+C
+        cleanup();
+        console.log('\n已取消操作。');
+        process.exit(0);
+      } else if (s === '\r' || s === '\n') {
+        cleanup();
+        resolve(items.filter((it) => selected.has(it.value)).map((it) => it.value));
+        return;
+      } else if (s === '\x1b[A' || s === 'k') {
+        cursor = (cursor - 1 + items.length) % items.length;
+      } else if (s === '\x1b[B' || s === 'j') {
+        cursor = (cursor + 1) % items.length;
+      } else if (s === ' ') {
+        const val = items[cursor].value;
+        if (selected.has(val)) selected.delete(val);
+        else selected.add(val);
+      } else if (s === 'a' || s === 'A') {
+        if (selected.size === items.length) selected.clear();
+        else items.forEach((it) => selected.add(it.value));
+      }
+      render();
+    };
+
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    process.stdin.on('data', onKey);
+    render();
+  });
 }
 
 function toMs(ts) {
@@ -1976,25 +2127,17 @@ function collectOrca(candidates, ctx) {
 
 async function resolveIngestUrl(cliUrl) {
   if (cliUrl) {
-    fs.writeFileSync(CONFIG_PATH, JSON.stringify({ ingestUrl: cliUrl }, null, 2), { mode: 0o600 });
+    saveAgentConfig({ ingestUrl: cliUrl });
     return cliUrl;
   }
-  if (fs.existsSync(CONFIG_PATH)) {
-    try {
-      const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
-      if (cfg.ingestUrl) return cfg.ingestUrl;
-    } catch {
-      // ignore
-    }
-  }
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const answer = (await rl.question('请输入系统个人授权上传地址（如 http://your-server-host:4190/api/ingest/push?token=mal_xxx）：\n> ')).trim();
-  rl.close();
+  const cfg = loadAgentConfig();
+  if (cfg.ingestUrl) return cfg.ingestUrl;
+  const answer = await askLine('请输入系统个人授权上传地址（如 http://your-server-host:4190/api/ingest/push?token=mal_xxx）：\n> ');
   if (!answer) {
     console.error('❌ 未输入授权上传地址，已退出。');
     process.exit(1);
   }
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify({ ingestUrl: answer }, null, 2), { mode: 0o600 });
+  saveAgentConfig({ ingestUrl: answer });
   console.log(`✅ 已保存授权地址至 ${CONFIG_PATH}（下次直接运行 node ${path.basename(process.argv[1])} 即可）`);
   return answer;
 }
@@ -2141,12 +2284,89 @@ async function main() {
   }
 
   const dirs = resolvePlatformDirs();
+  const savedCfg = loadAgentConfig();
+  const today = todayCnDate();
+
+  // -------------------------------------------------------------------------
+  // Interactive Step 1: Time Range (default: lastUploadedDate ~ today, or last 30 days ~ today)
+  // -------------------------------------------------------------------------
+  const hasLastDate = isValidDateStr(savedCfg.lastUploadedDate);
+  let sinceDate = isValidDateStr(opts.since)
+    ? opts.since
+    : hasLastDate
+      ? savedCfg.lastUploadedDate
+      : daysAgoCnDate(30);
+  let untilDate = isValidDateStr(opts.until) ? opts.until : today;
+  const rangeDefaultHint = hasLastDate ? '上次上传日期 ~ 今天' : '首次默认近一个月 ~ 今天';
+
+  const interactive = !opts.yes && process.stdin.isTTY;
+
+  if (interactive) {
+    console.log('\n============================================================');
+    console.log('🧭 My AI Life 增量同步向导（不修改可直接一路回车确认执行）');
+    console.log('============================================================');
+    console.log(`📅 [步骤 1/3] 时间段：${sinceDate} ~ ${untilDate}（${rangeDefaultHint}）`);
+    const ansRange = await askLine(
+      '   直接回车保持默认，或输入 起始日期 [结束日期]（例: 2026-12-01 或 2026-12-01 2026-12-24）: ',
+    );
+    if (ansRange) {
+      const parts = ansRange.split(/[\s,~至]+/).filter(Boolean);
+      if (parts[0] && isValidDateStr(parts[0])) sinceDate = parts[0];
+      if (parts[1] && isValidDateStr(parts[1])) untilDate = parts[1];
+      console.log(`   ✔ 已调整时间段为：${sinceDate} ~ ${untilDate}`);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Interactive Step 2: Platform (Harness) Selection
+  // -------------------------------------------------------------------------
+  const detectedPlatforms = [
+    { value: 'codex', label: 'Codex', detected: dirs.codexSessionsDirs.length > 0, hint: dirs.codexSessionsDirs[0] || '' },
+    { value: 'antigravity', label: 'Antigravity / CLI', detected: dirs.antigravityRoots.length > 0, hint: dirs.antigravityRoots[0]?.dir || '' },
+    { value: 'claude', label: 'Claude Code', detected: dirs.claudeProjectsDirs.length > 0, hint: dirs.claudeProjectsDirs[0] || '' },
+    { value: 'cursor', label: 'Cursor', detected: dirs.cursorUserDirs.length > 0, hint: dirs.cursorUserDirs[0] || '' },
+    { value: 'trae', label: 'Trae / Trae CN', detected: dirs.traeUserDirs.length > 0, hint: dirs.traeUserDirs[0] || '' },
+    { value: 'workbuddy', label: 'WorkBuddy', detected: dirs.workbuddyProjectsDirs.length > 0, hint: dirs.workbuddyProjectsDirs[0] || '' },
+    { value: 'deepseek-harness', label: 'DeepSeek Harness', detected: dirs.dshSessionsDirs.length > 0, hint: dirs.dshSessionsDirs[0] || '' },
+    { value: 'doubaowork', label: '豆包工作', detected: dirs.doubaoDirs.length > 0, hint: dirs.doubaoDirs[0] || '' },
+    { value: 'orca', label: 'Orca (含 Bot 编排)', detected: dirs.orcaDbCandidates.length > 0, hint: dirs.orcaDbCandidates[0] || '' },
+  ].filter((p) => p.detected);
+
+  let excludedAgents = new Set(Array.isArray(savedCfg.excludedAgents) ? savedCfg.excludedAgents : []);
+  if (opts.includeAgents) {
+    const inc = new Set(opts.includeAgents);
+    excludedAgents = new Set(detectedPlatforms.map((p) => p.value).filter((v) => !inc.has(v)));
+  } else if (opts.excludeAgents) {
+    excludedAgents = new Set(opts.excludeAgents);
+  }
+
+  let selectedAgents = new Set(detectedPlatforms.map((p) => p.value).filter((v) => !excludedAgents.has(v)));
+  const hasSavedFilter = Boolean(savedCfg.filterConfigured);
+
+  if (interactive && detectedPlatforms.length > 0) {
+    const chosenLabels = detectedPlatforms.filter((p) => selectedAgents.has(p.value)).map((p) => p.label);
+    const skippedLabels = detectedPlatforms.filter((p) => !selectedAgents.has(p.value)).map((p) => p.label);
+    console.log(
+      `\n🤖 [步骤 2/3] AI 平台：已选 [${chosenLabels.join(', ') || '无'}]${skippedLabels.length ? ` · 不传 [${skippedLabels.join(', ')}]` : ''}`,
+    );
+    let editPlatforms = opts.reconfig || !hasSavedFilter;
+    if (!editPlatforms) {
+      const ans = await askLine('   直接回车沿用以上平台，输入 n 重新勾选: ');
+      if (ans.toLowerCase() === 'n') editPlatforms = true;
+    }
+    if (editPlatforms) {
+      const picked = await promptMultiSelect('? 请勾选本次要上传的 AI 平台：', detectedPlatforms, selectedAgents);
+      selectedAgents = new Set(picked);
+      excludedAgents = new Set(detectedPlatforms.map((p) => p.value).filter((v) => !selectedAgents.has(v)));
+    }
+  }
+
   const seenSessionKeys = new Set();
-  activeEndCn = opts.until ? `${opts.until} 23:59:59` : '';
+  activeEndCn = untilDate ? `${untilDate} 23:59:59` : '';
   const ctx = {
-    since: opts.since,
-    until: opts.until,
-    startCn: `${opts.since} 00:00:00`,
+    since: sinceDate,
+    until: untilDate,
+    startCn: `${sinceDate} 00:00:00`,
     endCn: activeEndCn,
     sealedWeeks,
     remoteWm,
@@ -2182,17 +2402,114 @@ async function main() {
   };
 
   console.log(
-    `🔍 正在扫描本机原生 AI 工具日志（时间范围：${opts.since} ~ ${opts.until || '至今'}）...`,
+    `\n🔍 正在扫描已选平台原生日志（时间范围：${sinceDate} ~ ${untilDate}）...`,
   );
-  const { codexDirect, codexSub } = collectCodex(dirs.codexSessionsDirs, ctx);
-  const { swarmSessions, singleSessions } = collectAntigravity(dirs.antigravityRoots, ctx);
-  collectClaudeCode(dirs.claudeProjectsDirs, ctx);
-  collectWorkBuddy(dirs.workbuddyProjectsDirs, ctx);
-  collectDeepSeekHarness(dirs.dshSessionsDirs, ctx);
-  collectDoubaoWork(dirs.doubaoDirs, ctx);
-  collectVscdbIde(dirs.cursorUserDirs, 'cursor', ctx);
-  collectVscdbIde(dirs.traeUserDirs, 'trae', ctx);
-  const orca = collectOrca(dirs.orcaDbCandidates, ctx);
+  const { codexDirect, codexSub } = selectedAgents.has('codex')
+    ? collectCodex(dirs.codexSessionsDirs, ctx)
+    : { codexDirect: [], codexSub: [] };
+  const { swarmSessions, singleSessions } = selectedAgents.has('antigravity')
+    ? collectAntigravity(dirs.antigravityRoots, ctx)
+    : { swarmSessions: [], singleSessions: [] };
+  if (selectedAgents.has('claude')) collectClaudeCode(dirs.claudeProjectsDirs, ctx);
+  if (selectedAgents.has('workbuddy')) collectWorkBuddy(dirs.workbuddyProjectsDirs, ctx);
+  if (selectedAgents.has('deepseek-harness')) collectDeepSeekHarness(dirs.dshSessionsDirs, ctx);
+  if (selectedAgents.has('doubaowork')) collectDoubaoWork(dirs.doubaoDirs, ctx);
+  if (selectedAgents.has('cursor')) collectVscdbIde(dirs.cursorUserDirs, 'cursor', ctx);
+  if (selectedAgents.has('trae')) collectVscdbIde(dirs.traeUserDirs, 'trae', ctx);
+  const orca = selectedAgents.has('orca')
+    ? collectOrca(dirs.orcaDbCandidates, ctx)
+    : { runs: [], dispatches: [], botRequests: [] };
+
+  // -------------------------------------------------------------------------
+  // Interactive Step 3: Local Project / Folder Selection
+  // -------------------------------------------------------------------------
+  const turnCountByRepo = new Map();
+  for (const t of ctx.turnsToPush) {
+    turnCountByRepo.set(t.repo, (turnCountByRepo.get(t.repo) || 0) + 1);
+  }
+  const discoveredRepos = [...ctx.projectsMap.values()]
+    .map((p) => ({
+      value: p.id,
+      label: p.id,
+      hint: `${turnCountByRepo.get(p.id) || 0} 轮${p.local_path ? ` · ${p.local_path}` : ''}`,
+      turns: turnCountByRepo.get(p.id) || 0,
+    }))
+    .sort((a, b) => b.turns - a.turns || a.label.localeCompare(b.label));
+
+  let filterMode = savedCfg.filterMode === 'include' ? 'include' : 'exclude';
+  let excludedRepos = new Set(Array.isArray(savedCfg.excludedRepos) ? savedCfg.excludedRepos : []);
+  let includedRepos = new Set(Array.isArray(savedCfg.includedRepos) ? savedCfg.includedRepos : []);
+
+  if (opts.includeRepos) {
+    filterMode = 'include';
+    includedRepos = new Set(opts.includeRepos);
+  } else if (opts.excludeRepos) {
+    filterMode = 'exclude';
+    excludedRepos = new Set(opts.excludeRepos);
+  }
+
+  let allowedRepos = new Set(
+    discoveredRepos
+      .map((r) => r.value)
+      .filter((r) => (filterMode === 'include' ? includedRepos.has(r) : !excludedRepos.has(r))),
+  );
+
+  if (interactive && discoveredRepos.length > 0) {
+    const allowedList = discoveredRepos.filter((r) => allowedRepos.has(r.value)).map((r) => r.value);
+    const blockedList = discoveredRepos.filter((r) => !allowedRepos.has(r.value)).map((r) => r.value);
+    console.log(
+      `\n📁 [步骤 3/3] 本地项目/文件夹（共扫描到 ${discoveredRepos.length} 个 · 记忆策略：${filterMode === 'include' ? '白名单模式' : '排除模式'}）`,
+    );
+    console.log(
+      `   将上传 (${allowedList.length} 个): ${allowedList.slice(0, 8).join(', ')}${allowedList.length > 8 ? ` 等共 ${allowedList.length} 个` : ''}`,
+    );
+    if (blockedList.length) {
+      console.log(`   已排除 (${blockedList.length} 个): ${blockedList.join(', ')}`);
+    }
+    let editRepos = opts.reconfig || !hasSavedFilter;
+    if (!editRepos) {
+      const ans = await askLine('   直接回车沿用以上项目，输入 n 重新勾选项目/文件夹: ');
+      if (ans.toLowerCase() === 'n') editRepos = true;
+    }
+    if (editRepos) {
+      const picked = await promptMultiSelect('? 请勾选要上传的本地项目 / 文件夹：', discoveredRepos, allowedRepos);
+      allowedRepos = new Set(picked);
+      const modeAns = await askLine(
+        '   以后出现新项目时自动纳入？直接回车=自动纳入(排除模式)，输入 w=严格白名单(仅传已勾项目): ',
+      );
+      if (modeAns.toLowerCase() === 'w') {
+        filterMode = 'include';
+        includedRepos = new Set(picked);
+      } else {
+        filterMode = 'exclude';
+        excludedRepos = new Set(discoveredRepos.map((r) => r.value).filter((v) => !allowedRepos.has(v)));
+      }
+    }
+  }
+
+  // Apply project filter across turns, projects, Orca dispatches, watermarks & efficiency records
+  const repoAllowed = (repo) => !discoveredRepos.length || allowedRepos.has(repo);
+  ctx.turnsToPush = ctx.turnsToPush.filter((t) => repoAllowed(t.repo));
+  for (const r of [...ctx.projectsMap.keys()]) {
+    if (!repoAllowed(r)) ctx.projectsMap.delete(r);
+  }
+  for (const [sid, wm] of Object.entries(ctx.newWatermarks)) {
+    if (!repoAllowed(wm.repo)) delete ctx.newWatermarks[sid];
+  }
+  orca.dispatches = orca.dispatches.filter((d) => repoAllowed(d.repo));
+  const filteredCodexDirect = codexDirect.filter((x) => repoAllowed(x.repo));
+  const filteredCodexSub = codexSub.filter((x) => repoAllowed(x.repo));
+  const filteredSwarmSessions = swarmSessions.filter((x) => repoAllowed(x.repo));
+  const filteredSingleSessions = singleSessions.filter((x) => repoAllowed(x.repo));
+
+  // Save filter preferences so next run remembers them!
+  saveAgentConfig({
+    filterConfigured: true,
+    filterMode,
+    excludedAgents: [...excludedAgents],
+    excludedRepos: [...excludedRepos],
+    includedRepos: [...includedRepos],
+  });
 
   // Link Orca dispatches to nearest preceding Codex turn
   ctx.turnsToPush.sort((a, b) => a.time.localeCompare(b.time));
@@ -2279,39 +2596,39 @@ async function main() {
     session_watermarks: ctx.newWatermarks,
     efficiency: {
       codex_direct_vs_subagent: {
-        direct: aggCodex(codexDirect),
-        subagent: aggCodex(codexSub),
+        direct: aggCodex(filteredCodexDirect),
+        subagent: aggCodex(filteredCodexSub),
         by_repo: [...ctx.projectsMap.keys()]
           .map((r) => ({
             repo: r,
-            direct_sessions: codexDirect.filter((x) => x.repo === r).length,
-            subagent_sessions: codexSub.filter((x) => x.repo === r).length,
-            subagent_children: codexSub.filter((x) => x.repo === r).reduce((a, x) => a + x.child_count, 0),
-            direct_turns: codexDirect.filter((x) => x.repo === r).reduce((a, x) => a + x.user_turns, 0),
-            subagent_turns: codexSub.filter((x) => x.repo === r).reduce((a, x) => a + x.user_turns, 0),
-            direct_tokens_m: Math.round((codexDirect.filter((x) => x.repo === r).reduce((a, x) => a + x.total_tokens, 0) / 1e6) * 1000) / 1000,
-            subagent_tokens_m: Math.round((codexSub.filter((x) => x.repo === r).reduce((a, x) => a + x.total_tokens, 0) / 1e6) * 1000) / 1000,
+            direct_sessions: filteredCodexDirect.filter((x) => x.repo === r).length,
+            subagent_sessions: filteredCodexSub.filter((x) => x.repo === r).length,
+            subagent_children: filteredCodexSub.filter((x) => x.repo === r).reduce((a, x) => a + x.child_count, 0),
+            direct_turns: filteredCodexDirect.filter((x) => x.repo === r).reduce((a, x) => a + x.user_turns, 0),
+            subagent_turns: filteredCodexSub.filter((x) => x.repo === r).reduce((a, x) => a + x.user_turns, 0),
+            direct_tokens_m: Math.round((filteredCodexDirect.filter((x) => x.repo === r).reduce((a, x) => a + x.total_tokens, 0) / 1e6) * 1000) / 1000,
+            subagent_tokens_m: Math.round((filteredCodexSub.filter((x) => x.repo === r).reduce((a, x) => a + x.total_tokens, 0) / 1e6) * 1000) / 1000,
           }))
           .filter((x) => x.direct_sessions + x.subagent_sessions > 0),
-        top_direct_sessions: codexDirect.sort((a, b) => b.total_msgs - a.total_msgs).slice(0, 12),
-        top_subagent_sessions: codexSub.sort((a, b) => b.child_count - a.child_count).slice(0, 15),
+        top_direct_sessions: filteredCodexDirect.sort((a, b) => b.total_msgs - a.total_msgs).slice(0, 12),
+        top_subagent_sessions: filteredCodexSub.sort((a, b) => b.child_count - a.child_count).slice(0, 15),
       },
       antigravity_swarm: {
-        swarm_session_count: swarmSessions.length,
-        single_session_count: singleSessions.length,
-        total_workers: swarmSessions.reduce((a, x) => a + x.worker_count, 0),
-        total_tokens_m: Math.round(swarmSessions.reduce((a, x) => a + x.total_tokens_m, 0) * 1000) / 1000,
-        orch_tokens_m: Math.round(swarmSessions.reduce((a, x) => a + x.orch_tokens_m, 0) * 1000) / 1000,
-        work_tokens_m: Math.round(swarmSessions.reduce((a, x) => a + x.work_tokens_m, 0) * 1000) / 1000,
-        coord_tokens_m: Math.round(swarmSessions.reduce((a, x) => a + x.coord_tokens_m, 0) * 1000) / 1000,
-        worker_tokens_m: Math.round(swarmSessions.reduce((a, x) => a + x.worker_tokens_m, 0) * 1000) / 1000,
-        orch_min: Math.round(swarmSessions.reduce((a, x) => a + x.orch_min, 0) * 10) / 10,
-        work_min: Math.round(swarmSessions.reduce((a, x) => a + x.work_min, 0) * 10) / 10,
-        sessions: swarmSessions,
+        swarm_session_count: filteredSwarmSessions.length,
+        single_session_count: filteredSingleSessions.length,
+        total_workers: filteredSwarmSessions.reduce((a, x) => a + x.worker_count, 0),
+        total_tokens_m: Math.round(filteredSwarmSessions.reduce((a, x) => a + x.total_tokens_m, 0) * 1000) / 1000,
+        orch_tokens_m: Math.round(filteredSwarmSessions.reduce((a, x) => a + x.orch_tokens_m, 0) * 1000) / 1000,
+        work_tokens_m: Math.round(filteredSwarmSessions.reduce((a, x) => a + x.work_tokens_m, 0) * 1000) / 1000,
+        coord_tokens_m: Math.round(filteredSwarmSessions.reduce((a, x) => a + x.coord_tokens_m, 0) * 1000) / 1000,
+        worker_tokens_m: Math.round(filteredSwarmSessions.reduce((a, x) => a + x.worker_tokens_m, 0) * 1000) / 1000,
+        orch_min: Math.round(filteredSwarmSessions.reduce((a, x) => a + x.orch_min, 0) * 10) / 10,
+        work_min: Math.round(filteredSwarmSessions.reduce((a, x) => a + x.work_min, 0) * 10) / 10,
+        sessions: filteredSwarmSessions,
         single_baseline: {
-          count: singleSessions.length,
-          total_tokens_m: Math.round(singleSessions.reduce((a, x) => a + x.total_tokens_m, 0) * 1000) / 1000,
-          total_min: Math.round(singleSessions.reduce((a, x) => a + x.total_min, 0) * 10) / 10,
+          count: filteredSingleSessions.length,
+          total_tokens_m: Math.round(filteredSingleSessions.reduce((a, x) => a + x.total_tokens_m, 0) * 1000) / 1000,
+          total_min: Math.round(filteredSingleSessions.reduce((a, x) => a + x.total_min, 0) * 10) / 10,
         },
       },
       orca_cross_harness: {
@@ -2362,12 +2679,20 @@ async function main() {
     .map(([k, v]) => `${k}:${v}`)
     .join(', ');
   console.log(
-    `📦 扫描完成：项目 ${payload.projects.length} 个 | 待上传对话 ${ctx.turnsToPush.length} 轮 (${agentSummary || '无新增'}) | Orca ${orca.dispatches.length} 条 | 跳过未变更会话 ${ctx.skippedUnchanged} 个`,
+    `\n📦 扫描完成（${sinceDate} ~ ${untilDate}）：项目 ${payload.projects.length} 个 | 待上传对话 ${ctx.turnsToPush.length} 轮 (${agentSummary || '无新增'}) | Orca ${orca.dispatches.length} 条 | Bot ${orca.botRequests.length} 条 | 跳过未变更会话 ${ctx.skippedUnchanged} 个`,
   );
 
   if (opts.dryRun || !pushUrl) {
     console.log('🧪 --dry-run 模式，未实际发送请求。');
     return;
+  }
+
+  if (interactive) {
+    const confirmAns = await askLine('🚀 确认开始上传以上数据？[Y/n] (直接回车执行，输入 n 取消): ');
+    if (confirmAns.toLowerCase() === 'n') {
+      console.log('已取消本次上传（你的过滤偏好已保存）。');
+      return;
+    }
   }
 
   const res = await requestJson(pushUrl, { method: 'POST', body: payload, timeoutMs: 120_000 });
@@ -2376,7 +2701,9 @@ async function main() {
     console.error(`❌ 上传失败: ${result.error || res.status}`);
     process.exit(1);
   }
+  saveAgentConfig({ lastUploadedDate: today });
   console.log(`✅ ${result.message}`);
+  console.log(`💾 已记住本次上传时间 (${today}) 与平台/项目过滤配置，下次运行直接回车即可继续增量同步。`);
 }
 
 main().catch((err) => {

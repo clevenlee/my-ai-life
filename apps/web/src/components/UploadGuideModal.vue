@@ -16,7 +16,7 @@
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px;background:#f8fafc;border:1px solid var(--border);border-radius:10px;">
         <div>
           <div style="font-weight:700;font-size:13.5px;">第一步：下载零依赖跨平台 Node.js 原生增量客户端（支持 macOS / Windows / Linux，需 Node ≥ 22.5）</div>
-          <div style="font-size:12px;color:var(--subtle);">无需安装 AgentsView，直接只读采集 Codex / Antigravity / Claude Code / <strong>Cursor</strong> / <strong>Trae (含 Trae CN)</strong> / WorkBuddy / DeepSeek Harness / 豆包工作 / Orca（含 Bot 编排）；支持多机效率自动聚合不覆盖。</div>
+          <div style="font-size:12px;color:var(--subtle);">内置交互式引导向导：每次运行自动引导确认<strong>时间段（默认上次上传~今天，首次近 1 个月）</strong>、<strong>上传平台</strong>（Codex / Antigravity / Claude Code / Cursor / Trae / WorkBuddy / DeepSeek / 豆包工作 / Orca）与<strong>本地项目/文件夹</strong>，并自动记忆配置；不改选择时一路回车即可确认上传（无人值守可加 <code>--yes</code>）。</div>
         </div>
         <a href="/api/agent/download" download="my-ai-life-sync-agent.mjs" class="btn btn-sync" style="text-decoration:none;">
           ⬇️ 下载 my-ai-life-sync-agent.mjs
