@@ -232,15 +232,21 @@ function ensureDefaultDevices(db: DatabaseSync): void {
 
 function ensureDefaultPromptTags(db: DatabaseSync): void {
   const ts = nowCnStr();
+  const existsByName = db.prepare('SELECT id FROM prompt_tags WHERE name = ?');
   const ins = db.prepare(
     `INSERT OR IGNORE INTO prompt_tags(id, name, group_type, enabled, sort_order, created_at, updated_at)
      VALUES (?, ?, ?, 1, ?, ?, ?)`,
   );
   PROMPT_SCENARIO_TAGS.forEach((name, idx) => {
-    ins.run(`tag_sc_${idx + 1}`, name, 'scenario', idx + 1, ts, ts);
+    if (!existsByName.get(name)) {
+      ins.run(`tag_sc_${idx + 1}_${Buffer.from(name).toString('hex').slice(0, 6)}`, name, 'scenario', idx + 1, ts, ts);
+    }
   });
   PROMPT_HARNESS_TAGS.forEach((name, idx) => {
-    ins.run(`tag_hr_${idx + 1}`, name, 'harness', 100 + idx + 1, ts, ts);
+    if (!existsByName.get(name)) {
+      const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '_') || Buffer.from(name).toString('hex').slice(0, 6);
+      ins.run(`tag_hr_${slug}`, name, 'harness', 100 + idx + 1, ts, ts);
+    }
   });
 }
 
