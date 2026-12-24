@@ -140,6 +140,15 @@
                     <div class="msg-actions">
                       <span>{{ fmtChars(n.promptChars || n.prompt.length) }}</span>
                       <button
+                        v-if="n.kind === 'human_ai' && isSelf && !trainingMode"
+                        class="btn btn-sm"
+                        :class="n.promptCaseId ? 'btn-primary' : ''"
+                        :title="n.promptCaseId ? '已选入你的优秀提示词，点击可在优秀提示词页管理或取消' : '将这条提示词选入你的优秀提示词，方便分享给同事学习'"
+                        @click="onSelectPromptCaseClick(n)"
+                      >
+                        {{ n.promptCaseId ? '✨ 已选入优秀' : '✨ 选入优秀提示词' }}
+                      </button>
+                      <button
                         v-if="n.kind === 'human_ai'"
                         class="btn btn-sm btn-fav"
                         :class="{ active: Boolean(n.favoriteId) }"
@@ -258,6 +267,7 @@ import type { ProjectMeta, TimelineNode, WeekMeta } from '@my-ai-life/shared';
 import { api } from '../api/client';
 import { copyToClipboard, fmtChars } from '../utils/format';
 import type { FavoriteDraft } from './FavoriteModal.vue';
+import type { PromptCaseDraft } from './PromptCaseModal.vue';
 
 const props = defineProps<{
   ownerId: string;
@@ -273,6 +283,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'open-reader', payload: { title: string; content: string }): void;
   (e: 'open-favorite-modal', draft: FavoriteDraft): void;
+  (e: 'open-prompt-case-modal', draft: PromptCaseDraft): void;
   (e: 'remove-favorite', favId: string): void;
   (e: 'open-wechat-modal'): void;
   (e: 'toast', msg: string): void;
@@ -366,6 +377,23 @@ async function scrollToNode(id: string) {
 async function doCopy(text: string) {
   const ok = await copyToClipboard(text);
   emit('toast', ok ? '已复制到剪贴板' : '复制失败');
+}
+
+function onSelectPromptCaseClick(n: TimelineNode) {
+  emit('open-prompt-case-modal', {
+    id: n.promptCaseId || undefined,
+    tag: n.orcaChildren.length ? '多智能体编排' : '实战精选',
+    repo: n.repo,
+    isoWeek: n.isoWeek,
+    anchorId: n.id,
+    time: n.time.slice(0, 16),
+    title: n.title,
+    summary: n.outlineText || n.title,
+    highlights: [],
+    originalPrompt: n.prompt,
+    outcome: '',
+    improvedPrompt: n.prompt,
+  });
 }
 
 function onFavoriteClick(n: TimelineNode) {

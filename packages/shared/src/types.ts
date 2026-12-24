@@ -156,6 +156,7 @@ export interface TimelineNode {
   attachments?: string[];
   orcaChildren: OrcaDispatchItem[];
   favoriteId: string | null;
+  promptCaseId: string | null;
 }
 
 export interface PromptCorrection {

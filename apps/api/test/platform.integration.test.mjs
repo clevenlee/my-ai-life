@@ -15,7 +15,7 @@ const { getDb, resetDbForTests } = await import('../src/db/sqlite.ts');
 const { registerUser, loginUser, resolveAuthorizedOwnerId, recordUsage } = await import('../src/services/auth.service.ts');
 const { getAdminDashboard, setUserStatus } = await import('../src/services/admin.service.ts');
 const { listSharePeers, updateMyShares } = await import('../src/services/share.service.ts');
-const { createOrUpdateFavorite, listFavorites } = await import('../src/services/prompts.service.ts');
+const { createOrUpdateFavorite, createOrUpdatePromptCase, deletePromptCase, listFavorites, listPromptCases } = await import('../src/services/prompts.service.ts');
 const { getIngestWatermark, MachineMismatchError, pushIncrementalIngest } = await import('../src/services/ingest.service.ts');
 const { createUserDevice, unbindDeviceFingerprint } = await import('../src/services/device.service.ts');
 const { getOverview } = await import('../src/services/overview.service.ts');
@@ -67,6 +67,31 @@ test('Full multi-user auth, admin approval, sharing isolation, personal favorite
   assert.equal(listFavorites(adminLogin.user.id).length, 1);
   assert.equal(listFavorites(aliceLogin.user.id).length, 1);
   assert.equal(listFavorites(aliceLogin.user.id)[0].title, 'Alice Own Prompt');
+
+  // 5b. User self-curation of Prompt Cases + ownership isolation + delete/undo
+  const createdCase = createOrUpdatePromptCase(adminLogin.user.id, {
+    repo: 'demo-app',
+    tag: '实战精选',
+    title: 'Admin 精选分享提示词',
+    originalPrompt: '请按分层架构审查代码',
+    improvedPrompt: '请按分层架构审查代码并输出清单',
+  });
+  assert.equal(listPromptCases(aliceLogin.user.id, adminLogin.user.id).length, 1);
+  // Alice CANNOT delete Admin's prompt case
+  assert.equal(deletePromptCase(aliceLogin.user.id, createdCase.id), false);
+  // Admin CAN delete and undo (re-create with same id)
+  assert.equal(deletePromptCase(adminLogin.user.id, createdCase.id), true);
+  assert.equal(listPromptCases(adminLogin.user.id, adminLogin.user.id).length, 0);
+  createOrUpdatePromptCase(adminLogin.user.id, {
+    id: createdCase.id,
+    curatedBatch: 'user-curated',
+    repo: 'demo-app',
+    tag: '实战精选',
+    title: 'Admin 精选分享提示词',
+    originalPrompt: '请按分层架构审查代码',
+    improvedPrompt: '请按分层架构审查代码并输出清单',
+  });
+  assert.equal(listPromptCases(adminLogin.user.id, adminLogin.user.id).length, 1);
 
   // 6. Remote Node.js Agent Incremental Ingest for Alice
   const wm1 = getIngestWatermark(aliceLogin.user.ingestToken);

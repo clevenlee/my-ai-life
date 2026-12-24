@@ -91,6 +91,7 @@
               >
                 📍 跳回原对话
               </button>
+              <button v-if="!trainingMode" class="btn btn-sm" @click="promoteToPromptCase(item)">✨ 选入优秀提示词</button>
               <button v-if="!trainingMode" class="btn btn-sm" @click="editItem(item)">✏️ 编辑备注/优化版</button>
               <button v-if="!trainingMode" class="btn btn-sm btn-danger" @click="confirmDelete(item)">🗑️ 取消收藏</button>
             </div>
@@ -137,6 +138,7 @@ import type { ProjectMeta, PromptFavoriteItem } from '@my-ai-life/shared';
 import { api } from '../api/client';
 import { copyToClipboard, fmtChars } from '../utils/format';
 import type { FavoriteDraft } from './FavoriteModal.vue';
+import type { PromptCaseDraft } from './PromptCaseModal.vue';
 
 const props = defineProps<{
   repos: ProjectMeta[];
@@ -147,6 +149,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'open-reader', payload: { title: string; content: string }): void;
   (e: 'open-favorite-modal', draft: FavoriteDraft): void;
+  (e: 'open-prompt-case-modal', draft: PromptCaseDraft): void;
   (e: 'remove-favorite', favId: string): void;
   (e: 'jump-anchor', payload: { week: string; anchorId: string }): void;
   (e: 'toast', msg: string): void;
@@ -219,6 +222,22 @@ function openNewCustom() {
     promptText: '',
     improvedText: '',
     note: '',
+  });
+}
+
+function promoteToPromptCase(item: PromptFavoriteItem) {
+  emit('open-prompt-case-modal', {
+    tag: item.category || '实战精选',
+    repo: item.repo || 'general',
+    isoWeek: item.isoWeek || '',
+    anchorId: item.sourceType === 'timeline' && item.sourceId ? item.sourceId : '',
+    time: item.updatedAt.slice(0, 16),
+    title: item.title,
+    summary: item.note || item.title,
+    highlights: item.tags.length ? [`标签：${item.tags.join(' / ')}`] : [],
+    originalPrompt: item.promptText,
+    outcome: item.note || '',
+    improvedPrompt: item.improvedText || item.promptText,
   });
 }
 

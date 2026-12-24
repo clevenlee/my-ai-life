@@ -41,6 +41,14 @@ export function getTimelineByWeek(params: {
     favMap.set(r.source_id, r.id);
   }
 
+  // Curated prompt cases belonging to the viewed owner!
+  const promptCaseMap = new Map<string, string>();
+  for (const r of db
+    .prepare("SELECT id, anchor_id FROM prompt_cases WHERE owner_user_id = ? AND anchor_id != ''")
+    .all(params.ownerUserId) as { id: string; anchor_id: string }[]) {
+    promptCaseMap.set(r.anchor_id, r.id);
+  }
+
   const orcaByParent = new Map<string, OrcaDispatchItem[]>();
   const orcaRows = db
     .prepare(
@@ -115,6 +123,7 @@ export function getTimelineByWeek(params: {
       toolCalls: Number(r.tool_calls || 0),
       orcaChildren: orcaByParent.get(id) || [],
       favoriteId: favMap.get(id) || null,
+      promptCaseId: promptCaseMap.get(id) || null,
     };
   });
 
@@ -154,6 +163,7 @@ export function getTimelineByWeek(params: {
       attachments: parseJsonSafe<string[]>(w.attachments_json, []),
       orcaChildren: [],
       favoriteId: favMap.get(id) || null,
+      promptCaseId: null,
     });
   }
 

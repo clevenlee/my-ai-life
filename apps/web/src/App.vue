@@ -139,6 +139,7 @@
         :jump-request="jumpRequest"
         @open-reader="openReader"
         @open-favorite-modal="openFavModal"
+        @open-prompt-case-modal="openPromptCaseModal"
         @remove-favorite="removeFavorite"
         @open-wechat-modal="wechatModalOpen = true"
         @toast="showToast"
@@ -155,10 +156,13 @@
         v-if="promptsLoaded || activeTab === 'prompts'"
         v-show="activeTab === 'prompts'"
         :owner-id="selectedOwnerId"
+        :is-self="overview.ownerUser.isSelf"
+        :training-mode="trainingMode"
         :repos="overview.repos"
         :refresh-tick="refreshTick"
         @open-reader="openReader"
         @open-favorite-modal="openFavModal"
+        @open-prompt-case-modal="openPromptCaseModal"
         @remove-favorite="removeFavorite"
         @jump-anchor="jumpToTimeline"
         @toast="showToast"
@@ -172,6 +176,7 @@
         :refresh-tick="refreshTick"
         @open-reader="openReader"
         @open-favorite-modal="openFavModal"
+        @open-prompt-case-modal="openPromptCaseModal"
         @remove-favorite="removeFavorite"
         @jump-anchor="jumpToTimeline"
         @toast="showToast"
@@ -199,6 +204,15 @@
       :repos="overview?.repos || []"
       @close="favModal.open = false"
       @saved="onFavoriteMutated"
+      @toast="showToast"
+    />
+
+    <PromptCaseModal
+      :open="pcModal.open"
+      :draft="pcModal.draft"
+      :repos="overview?.repos || []"
+      @close="pcModal.open = false"
+      @saved="onPromptCaseSaved"
       @toast="showToast"
     />
 
@@ -239,6 +253,7 @@ import DevTimelineView from './components/DevTimelineView.vue';
 import EfficiencyView from './components/EfficiencyView.vue';
 import FavoriteModal, { type FavoriteDraft } from './components/FavoriteModal.vue';
 import FavoritesView from './components/FavoritesView.vue';
+import PromptCaseModal, { type PromptCaseDraft } from './components/PromptCaseModal.vue';
 import PromptClinicView from './components/PromptClinicView.vue';
 import ReaderDialog from './components/ReaderDialog.vue';
 import ShareModal from './components/ShareModal.vue';
@@ -263,6 +278,7 @@ let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
 const reader = reactive({ open: false, title: '', content: '' });
 const favModal = reactive<{ open: boolean; draft: FavoriteDraft | null }>({ open: false, draft: null });
+const pcModal = reactive<{ open: boolean; draft: PromptCaseDraft | null }>({ open: false, draft: null });
 const wechatModalOpen = ref(false);
 const shareModalOpen = ref(false);
 const uploadModalOpen = ref(false);
@@ -367,6 +383,16 @@ function openReader(payload: { title: string; content: string }) {
 function openFavModal(draft: FavoriteDraft) {
   favModal.draft = draft;
   favModal.open = true;
+}
+
+function openPromptCaseModal(draft: PromptCaseDraft) {
+  pcModal.draft = draft;
+  pcModal.open = true;
+}
+
+async function onPromptCaseSaved() {
+  await loadOverview();
+  refreshTick.value += 1;
 }
 
 async function onFavoriteMutated() {

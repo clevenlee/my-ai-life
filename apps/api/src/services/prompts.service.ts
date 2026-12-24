@@ -20,7 +20,7 @@ export function listPromptCases(viewerUserId: string, ownerUserId: string): Prom
               outcome, improved_prompt
        FROM prompt_cases
        WHERE owner_user_id = ?
-       ORDER BY sort_order ASC, id ASC`,
+       ORDER BY sort_order ASC, id DESC`,
     )
     .all(ownerUserId) as Record<string, unknown>[];
 
@@ -45,6 +45,117 @@ export function listPromptCases(viewerUserId: string, ownerUserId: string): Prom
       favoriteId: favMap.get(id) || null,
     };
   });
+}
+
+/**
+ * Create or update a user-curated prompt case (for sharing with colleagues in Prompt Clinic).
+ */
+export function createOrUpdatePromptCase(
+  ownerUserId: string,
+  input: {
+    id?: string;
+    tag?: string;
+    repo?: string;
+    isoWeek?: string;
+    anchorId?: string;
+    time?: string;
+    title: string;
+    summary?: string;
+    highlights?: string[];
+    originalPrompt: string;
+    corrections?: PromptCorrection[];
+    outcome?: string;
+    improvedPrompt?: string;
+    curatedBatch?: string;
+  },
+): PromptCaseItem {
+  const db = getDb();
+  const ts = nowCnStr();
+  const anchorId = (input.anchorId || '').trim();
+
+  let existing: Record<string, unknown> | undefined;
+  if (input.id) {
+    existing = db.prepare('SELECT * FROM prompt_cases WHERE id = ? AND owner_user_id = ?').get(input.id, ownerUserId) as
+      | Record<string, unknown>
+      | undefined;
+  } else if (anchorId) {
+    existing = db
+      .prepare('SELECT * FROM prompt_cases WHERE owner_user_id = ? AND anchor_id = ?')
+      .get(ownerUserId, anchorId) as Record<string, unknown> | undefined;
+  }
+
+  const summary = (input.summary || input.title).trim();
+  const highlights = (input.highlights || []).map((s) => s.trim()).filter(Boolean);
+  const corrections = (input.corrections || []).filter((c) => c.text?.trim());
+  const improved = (input.improvedPrompt ?? '').trim() || input.originalPrompt;
+
+  if (existing) {
+    const eid = String(existing.id);
+    db.prepare(
+      `UPDATE prompt_cases
+       SET tag = ?, repo = ?, iso_week = ?, anchor_id = ?, time = ?, title = ?, summary = ?,
+           highlights_json = ?, original_prompt = ?, corrections_json = ?, outcome = ?, improved_prompt = ?
+       WHERE id = ? AND owner_user_id = ?`,
+    ).run(
+      (input.tag || String(existing.tag || '实战精选')).trim(),
+      (input.repo || String(existing.repo || 'general')).trim(),
+      (input.isoWeek || String(existing.iso_week || '')).trim(),
+      anchorId || String(existing.anchor_id || ''),
+      (input.time || String(existing.time || ts.slice(0, 16))).trim(),
+      input.title.trim(),
+      summary,
+      JSON.stringify(highlights),
+      input.originalPrompt,
+      JSON.stringify(corrections),
+      (input.outcome ?? String(existing.outcome || '')).trim(),
+      improved,
+      eid,
+      ownerUserId,
+    );
+    return listPromptCases(ownerUserId, ownerUserId).find((c) => c.id === eid)!;
+  }
+
+  const id = input.id?.trim() || `case_${crypto.randomBytes(6).toString('hex')}`;
+  const minSortRow = db
+    .prepare('SELECT MIN(sort_order) as m FROM prompt_cases WHERE owner_user_id = ?')
+    .get(ownerUserId) as { m?: number } | undefined;
+  const sortOrder = minSortRow?.m != null ? Number(minSortRow.m) - 1 : 0;
+
+  db.prepare(
+    `INSERT INTO prompt_cases(
+      id, owner_user_id, curated_batch, locked, tag, repo, iso_week, anchor_id, time,
+      title, summary, highlights_json, original_prompt, corrections_json,
+      outcome, improved_prompt, sort_order
+    ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    id,
+    ownerUserId,
+    input.curatedBatch || 'user-curated',
+    (input.tag || '实战精选').trim(),
+    (input.repo || 'general').trim(),
+    (input.isoWeek || '').trim(),
+    anchorId,
+    (input.time || ts.slice(0, 16)).trim(),
+    input.title.trim(),
+    summary,
+    JSON.stringify(highlights.length ? highlights : ['用户手动精选的实战高价值提示词，适合团队共享学习']),
+    input.originalPrompt,
+    JSON.stringify(corrections),
+    (input.outcome || '').trim(),
+    improved,
+    sortOrder,
+  );
+
+  return listPromptCases(ownerUserId, ownerUserId).find((c) => c.id === id)!;
+}
+
+/**
+ * Remove a prompt case owned by `ownerUserId`.
+ */
+export function deletePromptCase(ownerUserId: string, id: string): boolean {
+  const db = getDb();
+  const res = db.prepare('DELETE FROM prompt_cases WHERE id = ? AND owner_user_id = ?').run(id, ownerUserId);
+  return Number(res.changes) > 0;
 }
 
 function mapFavRow(r: Record<string, unknown>): PromptFavoriteItem {

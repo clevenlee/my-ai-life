@@ -159,6 +159,35 @@ export const api = {
     return req<{ items: PromptCaseItem[] }>(`/api/prompts${qs ? `?${qs}` : ''}`);
   },
 
+  savePromptCase: (payload: {
+    id?: string;
+    tag?: string;
+    repo?: string;
+    isoWeek?: string;
+    anchorId?: string;
+    time?: string;
+    title: string;
+    summary?: string;
+    highlights?: string[];
+    originalPrompt: string;
+    corrections?: { time: string; text: string }[];
+    outcome?: string;
+    improvedPrompt?: string;
+    curatedBatch?: string;
+  }) =>
+    payload.id && !payload.curatedBatch
+      ? req<PromptCaseItem>(`/api/prompts/${encodeURIComponent(payload.id)}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        })
+      : req<PromptCaseItem>('/api/prompts', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+
+  deletePromptCase: (id: string) =>
+    req<{ deleted: boolean; id: string }>(`/api/prompts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
   // Strictly personal favorites
   getFavorites: (params?: { repo?: string; category?: string; q?: string }) => {
     const sp = new URLSearchParams();

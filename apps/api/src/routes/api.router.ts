@@ -33,7 +33,9 @@ import {
 import { getOverview } from '../services/overview.service.ts';
 import {
   createOrUpdateFavorite,
+  createOrUpdatePromptCase,
   deleteFavorite,
+  deletePromptCase,
   listFavorites,
   listPromptCases,
 } from '../services/prompts.service.ts';
@@ -360,6 +362,94 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       const ownerId = resolveOwner();
       recordUsage(user.id, 'prompts', pathname);
       sendJson(res, 200, { items: listPromptCases(user.id, ownerId) });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/prompts') {
+      const body = await readJsonBody<{
+        id?: string;
+        tag?: string;
+        repo?: string;
+        isoWeek?: string;
+        anchorId?: string;
+        time?: string;
+        title?: string;
+        summary?: string;
+        highlights?: string[];
+        originalPrompt?: string;
+        corrections?: { time: string; text: string }[];
+        outcome?: string;
+        improvedPrompt?: string;
+        curatedBatch?: string;
+      }>(req);
+      if (!body.title?.trim() || !body.originalPrompt?.trim()) {
+        sendJson(res, 400, { error: '标题和原始提示词不能为空' });
+        return true;
+      }
+      const saved = createOrUpdatePromptCase(user.id, {
+        id: body.id,
+        tag: body.tag,
+        repo: body.repo,
+        isoWeek: body.isoWeek,
+        anchorId: body.anchorId,
+        time: body.time,
+        title: body.title,
+        summary: body.summary,
+        highlights: body.highlights,
+        originalPrompt: body.originalPrompt,
+        corrections: body.corrections,
+        outcome: body.outcome,
+        improvedPrompt: body.improvedPrompt,
+        curatedBatch: body.curatedBatch,
+      });
+      recordUsage(user.id, 'prompts', pathname);
+      sendJson(res, 200, saved);
+      return true;
+    }
+
+    if (method === 'PUT' && pathname.startsWith('/api/prompts/')) {
+      const id = decodeURIComponent(pathname.slice('/api/prompts/'.length));
+      const body = await readJsonBody<{
+        tag?: string;
+        repo?: string;
+        isoWeek?: string;
+        anchorId?: string;
+        time?: string;
+        title?: string;
+        summary?: string;
+        highlights?: string[];
+        originalPrompt?: string;
+        corrections?: { time: string; text: string }[];
+        outcome?: string;
+        improvedPrompt?: string;
+      }>(req);
+      if (!body.title?.trim() || !body.originalPrompt?.trim()) {
+        sendJson(res, 400, { error: '标题和原始提示词不能为空' });
+        return true;
+      }
+      const saved = createOrUpdatePromptCase(user.id, {
+        id,
+        tag: body.tag,
+        repo: body.repo,
+        isoWeek: body.isoWeek,
+        anchorId: body.anchorId,
+        time: body.time,
+        title: body.title,
+        summary: body.summary,
+        highlights: body.highlights,
+        originalPrompt: body.originalPrompt,
+        corrections: body.corrections,
+        outcome: body.outcome,
+        improvedPrompt: body.improvedPrompt,
+      });
+      sendJson(res, 200, saved);
+      return true;
+    }
+
+    if (method === 'DELETE' && pathname.startsWith('/api/prompts/')) {
+      const id = decodeURIComponent(pathname.slice('/api/prompts/'.length));
+      const ok = deletePromptCase(user.id, id);
+      sendJson(res, ok ? 200 : 404, { deleted: ok, id });
       return true;
     }
 
