@@ -353,6 +353,54 @@ export interface UploadLogItem {
   createdAt: string;
 }
 
+export interface AdminUserUploadBatch {
+  id: number;
+  machineCode: string;
+  sourceHost: string;
+  mode: string;
+  status: string;
+  addedTurns: number;
+  updatedTurns: number;
+  addedOrca: number;
+  batchTurnsRemaining: number;
+  batchOrcaRemaining: number;
+  message: string;
+  createdAt: string;
+}
+
+export interface AdminUserDataSummary {
+  user: {
+    id: string;
+    username: string;
+    displayName: string;
+    role: UserRole;
+    status: UserStatus;
+  };
+  stats: {
+    turns: number;
+    orcaDispatches: number;
+    wechatMilestones: number;
+    projects: number;
+    weeks: number;
+    promptCases: number;
+    favorites: number;
+    minDate: string;
+    maxDate: string;
+  };
+  uploads: AdminUserUploadBatch[];
+}
+
+export interface AdminPurgeDataResult {
+  ok: boolean;
+  mode: 'all' | 'range' | 'upload';
+  deletedTurns: number;
+  deletedOrca: number;
+  deletedWechat: number;
+  deletedPrompts: number;
+  deletedFavorites: number;
+  message: string;
+}
+
 export interface AdminDashboardResponse {
   summary: {
     totalUsers: number;

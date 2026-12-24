@@ -334,6 +334,16 @@ export function pushIncrementalIngest(
 
   db.exec('BEGIN TRANSACTION;');
   try {
+    // Pre-create upload_logs row to obtain batch uploadLogId for per-upload rollback/cleanup
+    const logInsert = db
+      .prepare(
+        `INSERT INTO upload_logs(
+          user_id, device_id, machine_code, source_host, mode, status, message, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'running', '', ?)`,
+      )
+      .run(auth.userId, auth.deviceId, auth.machineCode, sourceHost, rebuild ? 'rebuild' : 'incremental', ts);
+    const uploadLogId = Number(logInsert.lastInsertRowid);
+
     const upsertProj = db.prepare(
       `INSERT INTO projects(owner_user_id, id, label, local_path, sort_order)
        VALUES (?, ?, ?, ?, 50)
@@ -348,11 +358,12 @@ export function pushIncrementalIngest(
 
     const upsertTurn = db.prepare(
       `INSERT INTO timeline_turns(
-        id, owner_user_id, session_id, repo, agent, mode, iso_week, time, end_time,
+        id, owner_user_id, upload_log_id, session_id, repo, agent, mode, iso_week, time, end_time,
         duration, duration_sec, importance, is_raw_prompt_nav, outline_text, title,
         prompt, output, prompt_chars, output_chars, tool_calls, work_type
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
+        upload_log_id = excluded.upload_log_id,
         mode = excluded.mode,
         end_time = excluded.end_time,
         duration = excluded.duration,
@@ -379,6 +390,7 @@ export function pushIncrementalIngest(
       upsertTurn.run(
         tid,
         auth.userId,
+        uploadLogId,
         scopedSessionId,
         t.repo || 'unknown',
         t.agent || 'codex',
@@ -414,11 +426,12 @@ export function pushIncrementalIngest(
 
     const upsertOrca = db.prepare(
       `INSERT INTO orca_dispatches(
-        id, owner_user_id, parent_turn_id, repo, run_id, iso_week, time, end_time,
+        id, owner_user_id, upload_log_id, parent_turn_id, repo, run_id, iso_week, time, end_time,
         duration, duration_min, title, status, assignee_handle,
         prompt, output, prompt_chars, output_chars, verdict, verdict_label, reason
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
+        upload_log_id = excluded.upload_log_id,
         parent_turn_id = excluded.parent_turn_id,
         status = excluded.status,
         end_time = excluded.end_time,
@@ -439,6 +452,7 @@ export function pushIncrementalIngest(
       upsertOrca.run(
         cid,
         auth.userId,
+        uploadLogId,
         pid,
         c.repo || 'unknown',
         c.run_id || '',
@@ -547,28 +561,16 @@ export function pushIncrementalIngest(
     const msg = `远程上传成功（${auth.displayName} · 机器 ${auth.machineCode}）：新增 ${addedTurns} 轮对话、更新 ${updatedTurns} 轮、新增 ${addedOrca} 次 Orca，跳过 ${skippedWeeks.size} 个已封存周（${durSec}s）`;
 
     db.prepare(
-      `INSERT INTO upload_logs(
-        user_id, device_id, machine_code, source_host, mode, status, added_turns, updated_turns,
-        added_orca, sealed_weeks_skipped, duration_sec, message, created_at
-      ) VALUES (?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      auth.userId,
-      auth.deviceId,
-      auth.machineCode,
-      sourceHost,
-      rebuild ? 'rebuild' : 'incremental',
-      addedTurns,
-      updatedTurns,
-      addedOrca,
-      skippedWeeks.size,
-      durSec,
-      msg,
-      ts,
-    );
+      `UPDATE upload_logs
+       SET status = 'completed', added_turns = ?, updated_turns = ?, added_orca = ?,
+           sealed_weeks_skipped = ?, duration_sec = ?, message = ?
+       WHERE id = ?`,
+    ).run(addedTurns, updatedTurns, addedOrca, skippedWeeks.size, durSec, msg, uploadLogId);
 
     db.exec('COMMIT;');
     return {
       status: 'completed',
+      uploadLogId,
       owner: auth.username,
       machineCode: auth.machineCode,
       addedTurns,

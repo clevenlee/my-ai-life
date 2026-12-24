@@ -1,5 +1,7 @@
 import type {
   AdminDashboardResponse,
+  AdminPurgeDataResult,
+  AdminUserDataSummary,
   AuthUser,
   OverviewResponse,
   PromptAttachment,
@@ -306,5 +308,23 @@ export const api = {
   adminResetPassword: (userId: string) =>
     req<{ ok: boolean; newPassword: string }>(`/api/admin/users/${encodeURIComponent(userId)}/reset-password`, {
       method: 'POST',
+    }),
+
+  adminGetUserDataSummary: (userId: string) =>
+    req<AdminUserDataSummary>(`/api/admin/users/${encodeURIComponent(userId)}/data-summary`),
+
+  adminPurgeUserData: (
+    userId: string,
+    payload: {
+      mode: 'all' | 'range' | 'upload';
+      startDate?: string;
+      endDate?: string;
+      uploadLogId?: number;
+      includePrompts?: boolean;
+    },
+  ) =>
+    req<AdminPurgeDataResult>(`/api/admin/users/${encodeURIComponent(userId)}/purge-data`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 };

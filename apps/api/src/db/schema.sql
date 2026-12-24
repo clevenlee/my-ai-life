@@ -160,6 +160,7 @@ CREATE TABLE IF NOT EXISTS session_watermarks (
 CREATE TABLE IF NOT EXISTS timeline_turns (
   id TEXT PRIMARY KEY,
   owner_user_id TEXT NOT NULL DEFAULT 'usr_admin',
+  upload_log_id INTEGER,
   session_id TEXT NOT NULL,
   repo TEXT NOT NULL,
   agent TEXT NOT NULL,
@@ -187,6 +188,7 @@ CREATE INDEX IF NOT EXISTS idx_turns_owner_repo_time ON timeline_turns(owner_use
 CREATE TABLE IF NOT EXISTS orca_dispatches (
   id TEXT PRIMARY KEY,
   owner_user_id TEXT NOT NULL DEFAULT 'usr_admin',
+  upload_log_id INTEGER,
   parent_turn_id TEXT,
   repo TEXT NOT NULL,
   run_id TEXT NOT NULL,

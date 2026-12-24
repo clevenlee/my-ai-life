@@ -301,6 +301,7 @@
                     >
                       {{ u.role === 'admin' ? '降为成员' : '👑 设为管理员' }}
                     </button>
+                    <button class="btn btn-sm" @click="openUserDataManage(u.id, u.displayName)">🧹 数据管理</button>
                     <button class="btn btn-sm" @click="resetPw(u.id, u.username)">🔑 重置密码</button>
                   </div>
                 </td>
@@ -373,6 +374,15 @@
         </div>
       </div>
     </template>
+
+    <UserDataManageModal
+      :open="dataModalOpen"
+      :user-id="dataModalUserId"
+      :user-name="dataModalUserName"
+      @close="dataModalOpen = false"
+      @purged="onUserDataPurged"
+      @toast="$emit('toast', $event)"
+    />
   </div>
 </template>
 
@@ -383,6 +393,7 @@ import { api } from '../api/client';
 import { copyToClipboard } from '../utils/format';
 import AttachmentGallery from './AttachmentGallery.vue';
 import MarkdownBlock from './MarkdownBlock.vue';
+import UserDataManageModal from './UserDataManageModal.vue';
 
 const emit = defineEmits<{
   (e: 'synced'): void;
@@ -405,6 +416,21 @@ const savingTag = ref(false);
 const editingTagId = ref('');
 const editingTagName = ref('');
 const editingTagGroup = ref<PromptTagGroup>('scenario');
+
+const dataModalOpen = ref(false);
+const dataModalUserId = ref('');
+const dataModalUserName = ref('');
+
+function openUserDataManage(userId: string, displayName: string) {
+  dataModalUserId.value = userId;
+  dataModalUserName.value = displayName;
+  dataModalOpen.value = true;
+}
+
+async function onUserDataPurged() {
+  emit('synced');
+  await loadDashboard();
+}
 
 async function loadPromptTags() {
   try {

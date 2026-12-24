@@ -1,6 +1,9 @@
 import type {
   AdminDashboardResponse,
+  AdminPurgeDataResult,
+  AdminUserDataSummary,
   AdminUserItem,
+  AdminUserUploadBatch,
   LoginLogItem,
   SyncRunRecord,
   UploadLogItem,
@@ -170,4 +173,290 @@ export function resetUserPassword(userId: string): string {
   db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(newPassword), userId);
   db.prepare('DELETE FROM user_sessions WHERE user_id = ?').run(userId);
   return newPassword;
+}
+
+/**
+ * Inspect a single user's data inventory & upload batches for admin data management.
+ */
+export function getAdminUserDataSummary(userId: string): AdminUserDataSummary {
+  const db = getDb();
+  const u = db
+    .prepare('SELECT id, username, display_name, role, status FROM users WHERE id = ?')
+    .get(userId) as Record<string, unknown> | undefined;
+  if (!u) throw new Error('找不到该用户');
+
+  const countOf = (sql: string, ...args: (string | number)[]) =>
+    Number((db.prepare(sql).get(...args) as { c?: number } | undefined)?.c || 0);
+
+  const rangeRow = db
+    .prepare('SELECT MIN(substr(time, 1, 10)) as dmin, MAX(substr(time, 1, 10)) as dmax FROM timeline_turns WHERE owner_user_id = ?')
+    .get(userId) as { dmin?: string; dmax?: string } | undefined;
+
+  const uploadRows = db
+    .prepare(
+      `SELECT up.*,
+              (SELECT COUNT(*) FROM timeline_turns t WHERE t.owner_user_id = up.user_id AND t.upload_log_id = up.id) as rem_turns,
+              (SELECT COUNT(*) FROM orca_dispatches o WHERE o.owner_user_id = up.user_id AND o.upload_log_id = up.id) as rem_orca
+       FROM upload_logs up
+       WHERE up.user_id = ?
+       ORDER BY up.id DESC
+       LIMIT 30`,
+    )
+    .all(userId) as Record<string, unknown>[];
+
+  const uploads: AdminUserUploadBatch[] = uploadRows.map((r) => ({
+    id: Number(r.id),
+    machineCode: String(r.machine_code || ''),
+    sourceHost: String(r.source_host || ''),
+    mode: String(r.mode || 'incremental'),
+    status: String(r.status || 'completed'),
+    addedTurns: Number(r.added_turns || 0),
+    updatedTurns: Number(r.updated_turns || 0),
+    addedOrca: Number(r.added_orca || 0),
+    batchTurnsRemaining: Number(r.rem_turns || 0),
+    batchOrcaRemaining: Number(r.rem_orca || 0),
+    message: String(r.message || ''),
+    createdAt: String(r.created_at || ''),
+  }));
+
+  return {
+    user: {
+      id: String(u.id),
+      username: String(u.username),
+      displayName: String(u.display_name || u.username),
+      role: (u.role === 'admin' ? 'admin' : 'member') as UserRole,
+      status: (u.status as UserStatus) || 'active',
+    },
+    stats: {
+      turns: countOf('SELECT COUNT(*) as c FROM timeline_turns WHERE owner_user_id = ?', userId),
+      orcaDispatches: countOf('SELECT COUNT(*) as c FROM orca_dispatches WHERE owner_user_id = ?', userId),
+      wechatMilestones: countOf('SELECT COUNT(*) as c FROM wechat_milestones WHERE owner_user_id = ?', userId),
+      projects: countOf('SELECT COUNT(*) as c FROM projects WHERE owner_user_id = ?', userId),
+      weeks: countOf('SELECT COUNT(*) as c FROM weeks WHERE owner_user_id = ?', userId),
+      promptCases: countOf('SELECT COUNT(*) as c FROM prompt_cases WHERE owner_user_id = ?', userId),
+      favorites: countOf('SELECT COUNT(*) as c FROM prompt_favorites WHERE user_id = ?', userId),
+      minDate: rangeRow?.dmin || '',
+      maxDate: rangeRow?.dmax || '',
+    },
+    uploads,
+  };
+}
+
+/**
+ * Clean up orphaned weeks, projects, and sealed week locks after partial data deletion
+ * so the user's dashboard stays accurate and deleted ranges can be cleanly re-uploaded.
+ */
+function pruneOrphanedUserMetadata(userId: string): void {
+  const db = getDb();
+  // Remove weeks that no longer have any turns, orca dispatches, or wechat milestones
+  db.prepare(
+    `DELETE FROM weeks
+     WHERE owner_user_id = ?
+       AND iso_week NOT IN (
+         SELECT DISTINCT iso_week FROM timeline_turns WHERE owner_user_id = ?
+         UNION
+         SELECT DISTINCT iso_week FROM orca_dispatches WHERE owner_user_id = ?
+         UNION
+         SELECT DISTINCT iso_week FROM wechat_milestones WHERE owner_user_id = ?
+       )`,
+  ).run(userId, userId, userId, userId);
+
+  // Unlock device_sealed_weeks for removed weeks so re-upload works smoothly
+  db.prepare(
+    `DELETE FROM device_sealed_weeks
+     WHERE device_id IN (SELECT id FROM user_ingest_devices WHERE user_id = ?)
+       AND iso_week NOT IN (SELECT iso_week FROM weeks WHERE owner_user_id = ?)`,
+  ).run(userId, userId);
+
+  // Remove projects that no longer have any turns, orca dispatches, wechat milestones, or prompt cases
+  db.prepare(
+    `DELETE FROM projects
+     WHERE owner_user_id = ?
+       AND id NOT IN (
+         SELECT DISTINCT repo FROM timeline_turns WHERE owner_user_id = ?
+         UNION
+         SELECT DISTINCT repo FROM orca_dispatches WHERE owner_user_id = ?
+         UNION
+         SELECT DISTINCT repo FROM wechat_milestones WHERE owner_user_id = ?
+         UNION
+         SELECT DISTINCT repo FROM prompt_cases WHERE owner_user_id = ?
+       )`,
+  ).run(userId, userId, userId, userId, userId);
+}
+
+/**
+ * Admin single-user data purge:
+ * - mode = 'all': clear all synced records (optionally including prompt_cases & favorites)
+ * - mode = 'range': clear records within [startDate, endDate]
+ * - mode = 'upload': clear records belonging to a specific upload_log_id batch
+ */
+export function purgeUserData(
+  userId: string,
+  input: {
+    mode: 'all' | 'range' | 'upload';
+    startDate?: string;
+    endDate?: string;
+    uploadLogId?: number;
+    includePrompts?: boolean;
+  },
+): AdminPurgeDataResult {
+  const db = getDb();
+  const u = db.prepare('SELECT id, username, display_name FROM users WHERE id = ?').get(userId) as
+    | { id: string; username: string; display_name: string }
+    | undefined;
+  if (!u) throw new Error('找不到该用户');
+
+  let deletedTurns = 0;
+  let deletedOrca = 0;
+  let deletedWechat = 0;
+  let deletedPrompts = 0;
+  let deletedFavorites = 0;
+
+  db.exec('BEGIN TRANSACTION;');
+  try {
+    if (input.mode === 'all') {
+      deletedTurns = Number(db.prepare('DELETE FROM timeline_turns WHERE owner_user_id = ?').run(userId).changes);
+      deletedOrca = Number(db.prepare('DELETE FROM orca_dispatches WHERE owner_user_id = ?').run(userId).changes);
+      deletedWechat = Number(db.prepare('DELETE FROM wechat_milestones WHERE owner_user_id = ?').run(userId).changes);
+      db.prepare('DELETE FROM weeks WHERE owner_user_id = ?').run(userId);
+      db.prepare('DELETE FROM projects WHERE owner_user_id = ?').run(userId);
+      db.prepare('DELETE FROM session_watermarks WHERE owner_user_id = ?').run(userId);
+      db.prepare(
+        'DELETE FROM device_sealed_weeks WHERE device_id IN (SELECT id FROM user_ingest_devices WHERE user_id = ?)',
+      ).run(userId);
+      db.prepare('DELETE FROM efficiency_snapshots WHERE owner_user_id = ?').run(userId);
+      db.prepare('DELETE FROM device_efficiency_snapshots WHERE owner_user_id = ?').run(userId);
+      db.prepare("UPDATE upload_logs SET status = 'purged' WHERE user_id = ? AND status = 'completed'").run(userId);
+
+      if (input.includePrompts) {
+        deletedPrompts = Number(db.prepare('DELETE FROM prompt_cases WHERE owner_user_id = ?').run(userId).changes);
+        deletedFavorites = Number(db.prepare('DELETE FROM prompt_favorites WHERE user_id = ?').run(userId).changes);
+      }
+    } else if (input.mode === 'range') {
+      const start = (input.startDate || '').trim();
+      const end = (input.endDate || '').trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end) || start > end) {
+        throw new Error('请提供有效的起止日期（YYYY-MM-DD，且开始日期不晚于结束日期）');
+      }
+      const startTs = `${start} 00:00:00`;
+      const endTs = `${end} 23:59:59`;
+
+      // Collect affected iso_weeks before deletion so we can unlock their sealed flags
+      const affectedWeeks = (
+        db
+          .prepare(
+            `SELECT DISTINCT iso_week FROM timeline_turns WHERE owner_user_id = ? AND time >= ? AND time <= ?
+             UNION
+             SELECT DISTINCT iso_week FROM orca_dispatches WHERE owner_user_id = ? AND time >= ? AND time <= ?`,
+          )
+          .all(userId, startTs, endTs, userId, startTs, endTs) as { iso_week: string }[]
+      ).map((r) => r.iso_week);
+
+      deletedTurns = Number(
+        db
+          .prepare('DELETE FROM timeline_turns WHERE owner_user_id = ? AND time >= ? AND time <= ?')
+          .run(userId, startTs, endTs).changes,
+      );
+      deletedOrca = Number(
+        db
+          .prepare('DELETE FROM orca_dispatches WHERE owner_user_id = ? AND time >= ? AND time <= ?')
+          .run(userId, startTs, endTs).changes,
+      );
+      deletedWechat = Number(
+        db
+          .prepare('DELETE FROM wechat_milestones WHERE owner_user_id = ? AND time >= ? AND time <= ?')
+          .run(userId, startTs, endTs).changes,
+      );
+      // Clear overlapping session_watermarks so user can re-upload that date range if needed
+      db.prepare(
+        'DELETE FROM session_watermarks WHERE owner_user_id = ? AND (ended_cn >= ? AND started_cn <= ?)',
+      ).run(userId, startTs, endTs);
+
+      for (const wk of affectedWeeks) {
+        db.prepare(
+          'DELETE FROM device_sealed_weeks WHERE iso_week = ? AND device_id IN (SELECT id FROM user_ingest_devices WHERE user_id = ?)',
+        ).run(wk, userId);
+      }
+      pruneOrphanedUserMetadata(userId);
+    } else if (input.mode === 'upload') {
+      const logId = Number(input.uploadLogId || 0);
+      if (!Number.isInteger(logId) || logId <= 0) {
+        throw new Error('请指定有效的上传批次 ID');
+      }
+      const logRow = db
+        .prepare('SELECT id, device_id, message FROM upload_logs WHERE id = ? AND user_id = ?')
+        .get(logId, userId) as { id: number; device_id?: string; message?: string } | undefined;
+      if (!logRow) throw new Error('找不到该用户的指定上传记录');
+
+      const affectedWeeks = (
+        db
+          .prepare(
+            `SELECT DISTINCT iso_week FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id = ?
+             UNION
+             SELECT DISTINCT iso_week FROM orca_dispatches WHERE owner_user_id = ? AND upload_log_id = ?`,
+          )
+          .all(userId, logId, userId, logId) as { iso_week: string }[]
+      ).map((r) => r.iso_week);
+
+      const affectedSessions = (
+        db
+          .prepare('SELECT DISTINCT session_id FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id = ?')
+          .all(userId, logId) as { session_id: string }[]
+      ).map((r) => r.session_id);
+
+      deletedTurns = Number(
+        db.prepare('DELETE FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id = ?').run(userId, logId).changes,
+      );
+      deletedOrca = Number(
+        db.prepare('DELETE FROM orca_dispatches WHERE owner_user_id = ? AND upload_log_id = ?').run(userId, logId).changes,
+      );
+
+      for (const sid of affectedSessions) {
+        // session_id in timeline_turns may have `<machineCode>:` prefix; clear matching watermarks
+        const rawSid = sid.includes(':') ? sid.slice(sid.indexOf(':') + 1) : sid;
+        db.prepare('DELETE FROM session_watermarks WHERE owner_user_id = ? AND (session_id = ? OR session_id = ?)').run(
+          userId,
+          sid,
+          rawSid,
+        );
+      }
+      for (const wk of affectedWeeks) {
+        db.prepare(
+          'DELETE FROM device_sealed_weeks WHERE iso_week = ? AND device_id IN (SELECT id FROM user_ingest_devices WHERE user_id = ?)',
+        ).run(wk, userId);
+      }
+
+      const prevMsg = String(logRow.message || '');
+      const nextMsg = prevMsg.includes('[已清空]') ? prevMsg : `${prevMsg} [已清空]`;
+      db.prepare("UPDATE upload_logs SET status = 'purged', message = ? WHERE id = ?").run(nextMsg, logId);
+      pruneOrphanedUserMetadata(userId);
+    } else {
+      throw new Error('不支持的清理模式');
+    }
+
+    db.exec('COMMIT;');
+  } catch (e) {
+    db.exec('ROLLBACK;');
+    throw e;
+  }
+
+  const label = u.display_name || u.username;
+  const modeLabel =
+    input.mode === 'all'
+      ? '全部同步数据'
+      : input.mode === 'range'
+        ? `${input.startDate} ~ ${input.endDate} 时间段数据`
+        : `上传批次 #${input.uploadLogId} 数据`;
+  const extra =
+    deletedPrompts || deletedFavorites ? `，优秀提示词 ${deletedPrompts} 条、个人收藏 ${deletedFavorites} 条` : '';
+  return {
+    ok: true,
+    mode: input.mode,
+    deletedTurns,
+    deletedOrca,
+    deletedWechat,
+    deletedPrompts,
+    deletedFavorites,
+    message: `✅ 已清空「${label}」的${modeLabel}：删除对话 ${deletedTurns} 轮、Orca ${deletedOrca} 条、微信节点 ${deletedWechat} 条${extra}`,
+  };
 }

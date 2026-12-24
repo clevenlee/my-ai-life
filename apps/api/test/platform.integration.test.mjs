@@ -13,7 +13,7 @@ process.env.ADMIN_INITIAL_PASSWORD = 'TestAdmin#2026';
 
 const { getDb, resetDbForTests } = await import('../src/db/sqlite.ts');
 const { registerUser, loginUser, resolveAuthorizedOwnerId, recordUsage } = await import('../src/services/auth.service.ts');
-const { getAdminDashboard, setUserStatus } = await import('../src/services/admin.service.ts');
+const { getAdminDashboard, getAdminUserDataSummary, purgeUserData, setUserStatus } = await import('../src/services/admin.service.ts');
 const { listSharePeers, updateMyShares } = await import('../src/services/share.service.ts');
 const {
   applyPromptCaseToHall,
@@ -335,6 +335,64 @@ test('Full multi-user auth, admin approval, sharing isolation, personal favorite
   assert.ok(dash.summary.totalLogins >= 2);
   assert.equal(dash.summary.totalUploads, 4);
   assert.ok(dash.summary.totalUsageCalls >= 1);
+
+  // 8. Admin Single-User Data Management: purge by upload batch, by date range, and all
+  const batchPush = pushIncrementalIngest(
+    devOffice.ingestToken,
+    {
+      sourceHost: 'Alice-New-MBP',
+      machineFingerprint: 'FP_NEW_MAC_333',
+      mode: 'incremental',
+      weeks: [{ iso_week: '2026-W51', monday: '2026-12-14', sunday: '2026-12-20', sealed: false }],
+      turns: [
+        {
+          id: 'cod:22222222:t0',
+          session_id: 'sess-alice-2',
+          repo: 'demo-app',
+          agent: 'codex',
+          mode: 'direct',
+          iso_week: '2026-W51',
+          time: '2026-12-18 09:00:00',
+          end_time: '2026-12-18 09:02:00',
+          duration: '2分钟',
+          duration_sec: 120,
+          importance: 'major',
+          is_raw_prompt_nav: true,
+          outline_text: '批次测试记录',
+          title: '批次测试记录',
+          prompt: '批次测试记录',
+          output: 'OK',
+          prompt_chars: 6,
+          output_chars: 2,
+          tool_calls: 1,
+          work_type: '功能实现',
+        },
+      ],
+    },
+    'office-mac',
+  );
+  const sumBefore = getAdminUserDataSummary(aliceLogin.user.id);
+  assert.equal(sumBefore.stats.turns, 2);
+  const batchRow = sumBefore.uploads.find((x) => x.id === batchPush.uploadLogId);
+  assert.equal(batchRow?.batchTurnsRemaining, 1);
+
+  // 8a. Purge specific upload batch -> removes ONLY that batch's turn!
+  const pUpload = purgeUserData(aliceLogin.user.id, { mode: 'upload', uploadLogId: Number(batchPush.uploadLogId) });
+  assert.equal(pUpload.deletedTurns, 1);
+  assert.equal(getAdminUserDataSummary(aliceLogin.user.id).stats.turns, 1);
+
+  // 8b. Purge by date range (2026-12-09 ~ 2026-12-11) -> removes the remaining 2026-12-10 turn!
+  const pRange = purgeUserData(aliceLogin.user.id, { mode: 'range', startDate: '2026-12-09', endDate: '2026-12-11' });
+  assert.equal(pRange.deletedTurns, 1);
+  assert.equal(getAdminUserDataSummary(aliceLogin.user.id).stats.turns, 0);
+
+  // 8c. Purge ALL (default preserves favorites; with includePrompts clears favorites too)
+  assert.equal(listFavorites(aliceLogin.user.id).length, 1);
+  purgeUserData(aliceLogin.user.id, { mode: 'all', includePrompts: false });
+  assert.equal(listFavorites(aliceLogin.user.id).length, 1);
+  const pAllWithPrompts = purgeUserData(aliceLogin.user.id, { mode: 'all', includePrompts: true });
+  assert.equal(pAllWithPrompts.deletedFavorites, 1);
+  assert.equal(listFavorites(aliceLogin.user.id).length, 0);
 
   resetDbForTests();
   fs.rmSync(tmpDir, { recursive: true, force: true });

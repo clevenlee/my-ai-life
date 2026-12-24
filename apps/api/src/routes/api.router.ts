@@ -4,7 +4,14 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { URL } from 'node:url';
 import type { PromptAttachment, PromptTagGroup, UserRole, UserStatus } from '@my-ai-life/shared';
 import { ROOT_DIR } from '../db/sqlite.ts';
-import { getAdminDashboard, resetUserPassword, setUserRole, setUserStatus } from '../services/admin.service.ts';
+import {
+  getAdminDashboard,
+  getAdminUserDataSummary,
+  purgeUserData,
+  resetUserPassword,
+  setUserRole,
+  setUserStatus,
+} from '../services/admin.service.ts';
 import { getAttachmentFile, saveUploadedAttachment } from '../services/attachment.service.ts';
 import {
   authenticateRequest,
@@ -726,6 +733,38 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
           reviewNote: body.reviewNote,
         });
         sendJson(res, 200, { item: reviewed });
+        return true;
+      }
+
+      const dataSummaryMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)\/data-summary$/);
+      if (method === 'GET' && dataSummaryMatch) {
+        const targetId = decodeURIComponent(dataSummaryMatch[1]);
+        sendJson(res, 200, getAdminUserDataSummary(targetId));
+        return true;
+      }
+
+      const purgeDataMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)\/purge-data$/);
+      if (method === 'POST' && purgeDataMatch) {
+        const targetId = decodeURIComponent(purgeDataMatch[1]);
+        const body = await readJsonBody<{
+          mode?: 'all' | 'range' | 'upload';
+          startDate?: string;
+          endDate?: string;
+          uploadLogId?: number;
+          includePrompts?: boolean;
+        }>(req);
+        if (!body.mode || !['all', 'range', 'upload'].includes(body.mode)) {
+          sendJson(res, 400, { error: '请指定有效的清理模式（all / range / upload）' });
+          return true;
+        }
+        const result = purgeUserData(targetId, {
+          mode: body.mode,
+          startDate: body.startDate,
+          endDate: body.endDate,
+          uploadLogId: body.uploadLogId,
+          includePrompts: Boolean(body.includePrompts),
+        });
+        sendJson(res, 200, result);
         return true;
       }
 

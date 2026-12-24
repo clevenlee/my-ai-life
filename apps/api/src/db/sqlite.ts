@@ -175,6 +175,14 @@ function migrateSchema(db: DatabaseSync): void {
     if (!cols.has('hall_reviewed_at')) db.exec('ALTER TABLE prompt_cases ADD COLUMN hall_reviewed_at TEXT;');
     if (!cols.has('hall_reviewed_by')) db.exec('ALTER TABLE prompt_cases ADD COLUMN hall_reviewed_by TEXT;');
   }
+
+  // v5 upload batch tracking for per-upload rollback/cleanup
+  if (tableExists(db, 'timeline_turns') && !tableColumns(db, 'timeline_turns').has('upload_log_id')) {
+    db.exec('ALTER TABLE timeline_turns ADD COLUMN upload_log_id INTEGER;');
+  }
+  if (tableExists(db, 'orca_dispatches') && !tableColumns(db, 'orca_dispatches').has('upload_log_id')) {
+    db.exec('ALTER TABLE orca_dispatches ADD COLUMN upload_log_id INTEGER;');
+  }
 }
 
 function ensureAdminUser(db: DatabaseSync): void {
