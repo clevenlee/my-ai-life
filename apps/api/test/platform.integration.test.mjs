@@ -15,7 +15,19 @@ const { getDb, resetDbForTests } = await import('../src/db/sqlite.ts');
 const { registerUser, loginUser, resolveAuthorizedOwnerId, recordUsage } = await import('../src/services/auth.service.ts');
 const { getAdminDashboard, setUserStatus } = await import('../src/services/admin.service.ts');
 const { listSharePeers, updateMyShares } = await import('../src/services/share.service.ts');
-const { createOrUpdateFavorite, createOrUpdatePromptCase, deletePromptCase, listFavorites, listPromptCases } = await import('../src/services/prompts.service.ts');
+const {
+  applyPromptCaseToHall,
+  cancelPromptCase,
+  createOrUpdateFavorite,
+  createOrUpdatePromptCase,
+  deletePromptCase,
+  listFavorites,
+  listPromptCases,
+  listTeamHallPromptCases,
+  restorePromptCase,
+  reviewPromptCaseHall,
+} = await import('../src/services/prompts.service.ts');
+const { getAttachmentFile, saveUploadedAttachment } = await import('../src/services/attachment.service.ts');
 const { getIngestWatermark, MachineMismatchError, pushIncrementalIngest } = await import('../src/services/ingest.service.ts');
 const { createUserDevice, unbindDeviceFingerprint } = await import('../src/services/device.service.ts');
 const { getOverview } = await import('../src/services/overview.service.ts');
@@ -68,30 +80,74 @@ test('Full multi-user auth, admin approval, sharing isolation, personal favorite
   assert.equal(listFavorites(aliceLogin.user.id).length, 1);
   assert.equal(listFavorites(aliceLogin.user.id)[0].title, 'Alice Own Prompt');
 
-  // 5b. User self-curation of Prompt Cases + ownership isolation + delete/undo
+  // 5b. User self-curation + empty improvedPrompt + fixed multi-select tags + soft-cancel/restore/purge + Team Hall of Fame
+  const att = saveUploadedAttachment(adminLogin.user.id, {
+    fileName: 'diagram.png',
+    mimeType: 'image/png',
+    dataBase64: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  });
+  assert.equal(att.isImage, true);
+  assert.ok(getAttachmentFile(att.id)?.filePath);
+
   const createdCase = createOrUpdatePromptCase(adminLogin.user.id, {
     repo: 'demo-app',
-    tag: '实战精选',
+    tags: ['架构设计和优化', 'Java后端开发'],
+    anchorId: 'cod:secret-turn-1',
+    isoWeek: '2026-W51',
     title: 'Admin 精选分享提示词',
-    originalPrompt: '请按分层架构审查代码',
-    improvedPrompt: '请按分层架构审查代码并输出清单',
+    originalPrompt: '## 分层架构审查\n请按分层架构审查代码',
+    // Explicitly empty improvedPrompt MUST stay empty (never auto-copy originalPrompt!)
+    improvedPrompt: '',
+    attachments: [att],
   });
+  assert.equal(createdCase.improvedPrompt, '');
+  assert.deepEqual(createdCase.tags, ['架构设计和优化', 'Java后端开发']);
+  assert.equal(createdCase.attachments.length, 1);
   assert.equal(listPromptCases(aliceLogin.user.id, adminLogin.user.id).length, 1);
-  // Alice CANNOT delete Admin's prompt case
+
+  // Alice CANNOT cancel/delete Admin's prompt case
+  assert.equal(cancelPromptCase(aliceLogin.user.id, createdCase.id), false);
   assert.equal(deletePromptCase(aliceLogin.user.id, createdCase.id), false);
-  // Admin CAN delete and undo (re-create with same id)
-  assert.equal(deletePromptCase(adminLogin.user.id, createdCase.id), true);
-  assert.equal(listPromptCases(adminLogin.user.id, adminLogin.user.id).length, 0);
-  createOrUpdatePromptCase(adminLogin.user.id, {
-    id: createdCase.id,
-    curatedBatch: 'user-curated',
-    repo: 'demo-app',
-    tag: '实战精选',
-    title: 'Admin 精选分享提示词',
-    originalPrompt: '请按分层架构审查代码',
-    improvedPrompt: '请按分层架构审查代码并输出清单',
+
+  // Soft-cancel -> moves to canceled list -> restore -> back in active list
+  assert.equal(cancelPromptCase(adminLogin.user.id, createdCase.id), true);
+  assert.equal(listPromptCases(adminLogin.user.id, adminLogin.user.id, 'active').length, 0);
+  assert.equal(listPromptCases(adminLogin.user.id, adminLogin.user.id, 'canceled').length, 1);
+  assert.equal(restorePromptCase(adminLogin.user.id, createdCase.id), true);
+  assert.equal(listPromptCases(adminLogin.user.id, adminLogin.user.id, 'active').length, 1);
+
+  // Fully manual prompt (no source/anchorId) + Apply to Team Hall of Fame -> Admin approves with 5 stars
+  const manualCase = createOrUpdatePromptCase(aliceLogin.user.id, {
+    repo: 'general',
+    tags: ['PPT 制作', '方案编写'],
+    title: '纯手动编写的 PPT 大纲提示词',
+    originalPrompt: '请生成一份 10 页高管汇报 PPT 大纲',
+    improvedPrompt: '',
   });
-  assert.equal(listPromptCases(adminLogin.user.id, adminLogin.user.id).length, 1);
+  assert.equal(manualCase.anchorId, '');
+  assert.equal(manualCase.improvedPrompt, '');
+
+  const applied = applyPromptCaseToHall(adminLogin.user.id, createdCase.id);
+  assert.equal(applied.hallStatus, 'pending');
+  const reviewed = reviewPromptCaseHall('Admin', createdCase.id, {
+    action: 'approve',
+    stars: 5,
+    reviewNote: '非常实用的架构审查模板',
+  });
+  assert.equal(reviewed.hallStatus, 'approved');
+  assert.equal(reviewed.hallStars, 5);
+
+  // Team Hall of Fame is visible to ALL users, keeps author info, and STRIPS anchorId!
+  const hallList = listTeamHallPromptCases(aliceLogin.user.id);
+  assert.equal(hallList.length, 1);
+  assert.equal(hallList[0].ownerDisplayName, 'Admin');
+  assert.equal(hallList[0].hallStars, 5);
+  assert.equal(hallList[0].anchorId, '');
+
+  // Permanent purge from canceled list works
+  assert.equal(cancelPromptCase(aliceLogin.user.id, manualCase.id), true);
+  assert.equal(deletePromptCase(aliceLogin.user.id, manualCase.id), true);
+  assert.equal(listPromptCases(aliceLogin.user.id, aliceLogin.user.id, 'canceled').length, 0);
 
   // 6. Remote Node.js Agent Incremental Ingest for Alice
   const wm1 = getIngestWatermark(aliceLogin.user.ingestToken);

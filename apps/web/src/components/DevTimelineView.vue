@@ -382,7 +382,7 @@ async function doCopy(text: string) {
 function onSelectPromptCaseClick(n: TimelineNode) {
   emit('open-prompt-case-modal', {
     id: n.promptCaseId || undefined,
-    tag: n.orcaChildren.length ? '多智能体编排' : '实战精选',
+    tags: n.orcaChildren.length ? ['架构设计和优化', '全栈开发'] : ['功能开发'],
     repo: n.repo,
     isoWeek: n.isoWeek,
     anchorId: n.id,
@@ -392,7 +392,9 @@ function onSelectPromptCaseClick(n: TimelineNode) {
     highlights: [],
     originalPrompt: n.prompt,
     outcome: '',
-    improvedPrompt: n.prompt,
+    // Keep improvedPrompt empty by default (never auto-copy originalPrompt)
+    improvedPrompt: '',
+    attachments: [],
   });
 }
 

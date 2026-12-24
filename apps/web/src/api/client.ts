@@ -2,11 +2,14 @@ import type {
   AdminDashboardResponse,
   AuthUser,
   OverviewResponse,
+  PromptAttachment,
   PromptCaseItem,
+  PromptCaseStatus,
   PromptFavoriteItem,
   SharePeer,
   TimelineNode,
   UserIngestDevice,
+  UserRole,
   UserStatus,
   WorkReviewResponse,
 } from '@my-ai-life/shared';
@@ -20,6 +23,13 @@ export function getStoredToken(): string {
 export function setStoredToken(token: string): void {
   if (token) localStorage.setItem(TOKEN_KEY, token);
   else localStorage.removeItem(TOKEN_KEY);
+}
+
+export function attachmentAuthUrl(url: string): string {
+  const token = getStoredToken();
+  if (!token) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}token=${encodeURIComponent(token)}`;
 }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -152,9 +162,18 @@ export const api = {
     return req<Record<string, any>>(`/api/efficiency${qs ? `?${qs}` : ''}`);
   },
 
-  getPromptCases: (ownerId?: string) => {
+  uploadAttachment: (payload: { fileName: string; mimeType?: string; dataBase64: string }) =>
+    req<{ attachment: PromptAttachment }>('/api/attachments', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getTeamHallPrompts: () => req<{ items: PromptCaseItem[] }>('/api/prompts/hall'),
+
+  getPromptCases: (ownerId?: string, status: PromptCaseStatus = 'active') => {
     const sp = new URLSearchParams();
     if (ownerId) sp.set('ownerId', ownerId);
+    if (status === 'canceled') sp.set('status', 'canceled');
     const qs = sp.toString();
     return req<{ items: PromptCaseItem[] }>(`/api/prompts${qs ? `?${qs}` : ''}`);
   },
@@ -162,6 +181,7 @@ export const api = {
   savePromptCase: (payload: {
     id?: string;
     tag?: string;
+    tags?: string[];
     repo?: string;
     isoWeek?: string;
     anchorId?: string;
@@ -173,6 +193,7 @@ export const api = {
     corrections?: { time: string; text: string }[];
     outcome?: string;
     improvedPrompt?: string;
+    attachments?: PromptAttachment[];
     curatedBatch?: string;
   }) =>
     payload.id && !payload.curatedBatch
@@ -184,6 +205,20 @@ export const api = {
           method: 'POST',
           body: JSON.stringify(payload),
         }),
+
+  cancelPromptCase: (id: string) =>
+    req<{ canceled: boolean; id: string }>(`/api/prompts/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+
+  restorePromptCase: (id: string) =>
+    req<{ restored: boolean; id: string }>(`/api/prompts/${encodeURIComponent(id)}/restore`, { method: 'POST' }),
+
+  purgePromptCase: (id: string) =>
+    req<{ deleted: boolean; hard: boolean; id: string }>(`/api/prompts/${encodeURIComponent(id)}?hard=1`, {
+      method: 'DELETE',
+    }),
+
+  applyPromptToHall: (id: string) =>
+    req<PromptCaseItem>(`/api/prompts/${encodeURIComponent(id)}/apply-hall`, { method: 'POST' }),
 
   deletePromptCase: (id: string) =>
     req<{ deleted: boolean; id: string }>(`/api/prompts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
@@ -234,6 +269,21 @@ export const api = {
     req<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(userId)}/status`, {
       method: 'POST',
       body: JSON.stringify({ status }),
+    }),
+
+  adminSetUserRole: (userId: string, role: UserRole) =>
+    req<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(userId)}/role`, {
+      method: 'POST',
+      body: JSON.stringify({ role }),
+    }),
+
+  adminReviewPromptHall: (
+    promptId: string,
+    payload: { action: 'approve' | 'reject' | 'remove'; stars?: number; reviewNote?: string },
+  ) =>
+    req<{ item: PromptCaseItem }>(`/api/admin/prompts/${encodeURIComponent(promptId)}/review`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   adminResetPassword: (userId: string) =>

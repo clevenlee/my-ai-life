@@ -225,13 +225,14 @@ CREATE TABLE IF NOT EXISTS wechat_milestones (
 );
 CREATE INDEX IF NOT EXISTS idx_wechat_owner_week ON wechat_milestones(owner_user_id, iso_week, time);
 
--- 14. Curated Prompt Clinic cases (per user)
+-- 14. Curated Prompt Clinic cases (per user + Team Hall of Fame)
 CREATE TABLE IF NOT EXISTS prompt_cases (
   id TEXT PRIMARY KEY,
   owner_user_id TEXT NOT NULL DEFAULT 'usr_admin',
   curated_batch TEXT NOT NULL,
   locked INTEGER NOT NULL DEFAULT 1,
   tag TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]',
   repo TEXT NOT NULL,
   iso_week TEXT NOT NULL,
   anchor_id TEXT NOT NULL DEFAULT '',
@@ -242,10 +243,33 @@ CREATE TABLE IF NOT EXISTS prompt_cases (
   original_prompt TEXT NOT NULL,
   corrections_json TEXT NOT NULL DEFAULT '[]',
   outcome TEXT NOT NULL DEFAULT '',
-  improved_prompt TEXT NOT NULL,
+  improved_prompt TEXT NOT NULL DEFAULT '',
+  attachments_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'active',
+  canceled_at TEXT,
+  hall_status TEXT NOT NULL DEFAULT 'none',
+  hall_stars INTEGER NOT NULL DEFAULT 0,
+  hall_review_note TEXT NOT NULL DEFAULT '',
+  hall_submitted_at TEXT,
+  hall_reviewed_at TEXT,
+  hall_reviewed_by TEXT,
   sort_order INTEGER NOT NULL DEFAULT 100
 );
-CREATE INDEX IF NOT EXISTS idx_prompts_owner ON prompt_cases(owner_user_id, sort_order);
+CREATE INDEX IF NOT EXISTS idx_prompts_owner ON prompt_cases(owner_user_id, status, sort_order);
+CREATE INDEX IF NOT EXISTS idx_prompts_hall ON prompt_cases(hall_status, hall_stars DESC);
+
+-- 14b. Uploaded attachments & images for prompt cases
+CREATE TABLE IF NOT EXISTS prompt_attachments (
+  id TEXT PRIMARY KEY,
+  owner_user_id TEXT NOT NULL,
+  file_name TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  is_image INTEGER NOT NULL DEFAULT 0,
+  storage_name TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_prompt_att_owner ON prompt_attachments(owner_user_id, created_at DESC);
 
 -- 15. Personal-level Prompt Favorites (strictly private per user_id!)
 CREATE TABLE IF NOT EXISTS prompt_favorites (

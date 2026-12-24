@@ -2,9 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { URL } from 'node:url';
-import type { UserStatus } from '@my-ai-life/shared';
+import type { PromptAttachment, UserRole, UserStatus } from '@my-ai-life/shared';
 import { ROOT_DIR } from '../db/sqlite.ts';
-import { getAdminDashboard, resetUserPassword, setUserStatus } from '../services/admin.service.ts';
+import { getAdminDashboard, resetUserPassword, setUserRole, setUserStatus } from '../services/admin.service.ts';
+import { getAttachmentFile, saveUploadedAttachment } from '../services/attachment.service.ts';
 import {
   authenticateRequest,
   changeOwnPassword,
@@ -32,12 +33,17 @@ import {
 } from '../services/ingest.service.ts';
 import { getOverview } from '../services/overview.service.ts';
 import {
+  applyPromptCaseToHall,
+  cancelPromptCase,
   createOrUpdateFavorite,
   createOrUpdatePromptCase,
   deleteFavorite,
   deletePromptCase,
   listFavorites,
   listPromptCases,
+  listTeamHallPromptCases,
+  restorePromptCase,
+  reviewPromptCaseHall,
 } from '../services/prompts.service.ts';
 import { getWorkReview } from '../services/review.service.ts';
 import { listSharePeers, updateMyShares } from '../services/share.service.ts';
@@ -186,12 +192,48 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     // =========================================================================
     // 2. Authenticated Workspace Endpoints (Require Valid Session Bearer Token)
     // =========================================================================
-    const auth = authenticateRequest(req);
+    const querySessionToken =
+      method === 'GET' && pathname.startsWith('/api/attachments/') ? url.searchParams.get('token') || undefined : undefined;
+    const auth = authenticateRequest(req, querySessionToken);
     if (!auth) {
       sendJson(res, 401, { error: '请先登录系统' });
       return true;
     }
     const { user, token: sessionToken } = auth;
+
+    // Prompt Attachments Upload & Authenticated Media Serving
+    if (method === 'POST' && pathname === '/api/attachments') {
+      const body = await readJsonBody<{ fileName?: string; mimeType?: string; dataBase64?: string }>(req);
+      if (!body.fileName || !body.dataBase64) {
+        sendJson(res, 400, { error: '请提供文件名与文件内容' });
+        return true;
+      }
+      const saved = saveUploadedAttachment(user.id, {
+        fileName: body.fileName,
+        mimeType: body.mimeType,
+        dataBase64: body.dataBase64,
+      });
+      sendJson(res, 201, { attachment: saved });
+      return true;
+    }
+
+    if (method === 'GET' && pathname.startsWith('/api/attachments/')) {
+      const id = decodeURIComponent(pathname.slice('/api/attachments/'.length));
+      const file = getAttachmentFile(id);
+      if (!file) {
+        sendJson(res, 404, { error: '附件不存在' });
+        return true;
+      }
+      const disp = file.isImage ? 'inline' : 'attachment';
+      res.writeHead(200, {
+        'Content-Type': file.mimeType,
+        'Content-Length': String(file.sizeBytes),
+        'Content-Disposition': `${disp}; filename*=UTF-8''${encodeURIComponent(file.fileName)}`,
+        'Cache-Control': 'private, max-age=86400',
+      });
+      fs.createReadStream(file.filePath).pipe(res);
+      return true;
+    }
 
     if (method === 'GET' && pathname === '/api/auth/me') {
       sendJson(res, 200, { user });
@@ -358,10 +400,18 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       return true;
     }
 
+    // Team Hall of Fame (ALL authenticated users can view!)
+    if (method === 'GET' && pathname === '/api/prompts/hall') {
+      recordUsage(user.id, 'team_hall', pathname);
+      sendJson(res, 200, { items: listTeamHallPromptCases(user.id) });
+      return true;
+    }
+
     if (method === 'GET' && pathname === '/api/prompts') {
       const ownerId = resolveOwner();
+      const statusParam = url.searchParams.get('status') === 'canceled' ? 'canceled' : 'active';
       recordUsage(user.id, 'prompts', pathname);
-      sendJson(res, 200, { items: listPromptCases(user.id, ownerId) });
+      sendJson(res, 200, { items: listPromptCases(user.id, ownerId, statusParam) });
       return true;
     }
 
@@ -369,6 +419,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       const body = await readJsonBody<{
         id?: string;
         tag?: string;
+        tags?: string[];
         repo?: string;
         isoWeek?: string;
         anchorId?: string;
@@ -380,6 +431,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         corrections?: { time: string; text: string }[];
         outcome?: string;
         improvedPrompt?: string;
+        attachments?: PromptAttachment[];
         curatedBatch?: string;
       }>(req);
       if (!body.title?.trim() || !body.originalPrompt?.trim()) {
@@ -389,6 +441,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       const saved = createOrUpdatePromptCase(user.id, {
         id: body.id,
         tag: body.tag,
+        tags: body.tags,
         repo: body.repo,
         isoWeek: body.isoWeek,
         anchorId: body.anchorId,
@@ -400,6 +453,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         corrections: body.corrections,
         outcome: body.outcome,
         improvedPrompt: body.improvedPrompt,
+        attachments: body.attachments,
         curatedBatch: body.curatedBatch,
       });
       recordUsage(user.id, 'prompts', pathname);
@@ -407,10 +461,35 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       return true;
     }
 
+    const promptCancelMatch = pathname.match(/^\/api\/prompts\/([^/]+)\/cancel$/);
+    if (method === 'POST' && promptCancelMatch) {
+      const id = decodeURIComponent(promptCancelMatch[1]);
+      const ok = cancelPromptCase(user.id, id);
+      sendJson(res, ok ? 200 : 404, { canceled: ok, id });
+      return true;
+    }
+
+    const promptRestoreMatch = pathname.match(/^\/api\/prompts\/([^/]+)\/restore$/);
+    if (method === 'POST' && promptRestoreMatch) {
+      const id = decodeURIComponent(promptRestoreMatch[1]);
+      const ok = restorePromptCase(user.id, id);
+      sendJson(res, ok ? 200 : 404, { restored: ok, id });
+      return true;
+    }
+
+    const promptApplyHallMatch = pathname.match(/^\/api\/prompts\/([^/]+)\/apply-hall$/);
+    if (method === 'POST' && promptApplyHallMatch) {
+      const id = decodeURIComponent(promptApplyHallMatch[1]);
+      const updated = applyPromptCaseToHall(user.id, id);
+      sendJson(res, 200, updated);
+      return true;
+    }
+
     if (method === 'PUT' && pathname.startsWith('/api/prompts/')) {
       const id = decodeURIComponent(pathname.slice('/api/prompts/'.length));
       const body = await readJsonBody<{
         tag?: string;
+        tags?: string[];
         repo?: string;
         isoWeek?: string;
         anchorId?: string;
@@ -422,6 +501,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         corrections?: { time: string; text: string }[];
         outcome?: string;
         improvedPrompt?: string;
+        attachments?: PromptAttachment[];
       }>(req);
       if (!body.title?.trim() || !body.originalPrompt?.trim()) {
         sendJson(res, 400, { error: '标题和原始提示词不能为空' });
@@ -430,6 +510,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       const saved = createOrUpdatePromptCase(user.id, {
         id,
         tag: body.tag,
+        tags: body.tags,
         repo: body.repo,
         isoWeek: body.isoWeek,
         anchorId: body.anchorId,
@@ -441,6 +522,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         corrections: body.corrections,
         outcome: body.outcome,
         improvedPrompt: body.improvedPrompt,
+        attachments: body.attachments,
       });
       sendJson(res, 200, saved);
       return true;
@@ -448,8 +530,9 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
 
     if (method === 'DELETE' && pathname.startsWith('/api/prompts/')) {
       const id = decodeURIComponent(pathname.slice('/api/prompts/'.length));
-      const ok = deletePromptCase(user.id, id);
-      sendJson(res, ok ? 200 : 404, { deleted: ok, id });
+      const hard = url.searchParams.get('hard') === '1';
+      const ok = hard ? deletePromptCase(user.id, id) : cancelPromptCase(user.id, id);
+      sendJson(res, ok ? 200 : 404, { deleted: ok, hard, id });
       return true;
     }
 
@@ -575,6 +658,40 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         }
         setUserStatus(targetId, body.status);
         sendJson(res, 200, { ok: true, id: targetId, status: body.status });
+        return true;
+      }
+
+      const roleMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)\/role$/);
+      if (method === 'POST' && roleMatch) {
+        const targetId = decodeURIComponent(roleMatch[1]);
+        const body = await readJsonBody<{ role?: UserRole }>(req);
+        if (!body.role || !['admin', 'member'].includes(body.role)) {
+          sendJson(res, 400, { error: '无效的角色类型' });
+          return true;
+        }
+        setUserRole(targetId, body.role);
+        sendJson(res, 200, { ok: true, id: targetId, role: body.role });
+        return true;
+      }
+
+      const hallReviewMatch = pathname.match(/^\/api\/admin\/prompts\/([^/]+)\/review$/);
+      if (method === 'POST' && hallReviewMatch) {
+        const targetId = decodeURIComponent(hallReviewMatch[1]);
+        const body = await readJsonBody<{
+          action?: 'approve' | 'reject' | 'remove';
+          stars?: number;
+          reviewNote?: string;
+        }>(req);
+        if (!body.action || !['approve', 'reject', 'remove'].includes(body.action)) {
+          sendJson(res, 400, { error: '无效的审核动作' });
+          return true;
+        }
+        const reviewed = reviewPromptCaseHall(user.displayName || user.username, targetId, {
+          action: body.action,
+          stars: body.stars,
+          reviewNote: body.reviewNote,
+        });
+        sendJson(res, 200, { item: reviewed });
         return true;
       }
 

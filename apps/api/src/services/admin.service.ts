@@ -9,6 +9,7 @@ import type {
 } from '@my-ai-life/shared';
 import { DEFAULT_ADMIN_ID, getDb, nowCnStr } from '../db/sqlite.ts';
 import { generateReadablePassword, hashPassword } from '../utils/crypto.ts';
+import { listHallApplicationsForAdmin } from './prompts.service.ts';
 
 export function getAdminDashboard(): AdminDashboardResponse {
   const db = getDb();
@@ -111,6 +112,9 @@ export function getAdminDashboard(): AdminDashboardResponse {
   const totalUsageCalls = Number((db.prepare('SELECT COUNT(*) as c FROM usage_logs').get() as { c: number }).c) || 0;
   const totalTurns = Number((db.prepare('SELECT COUNT(*) as c FROM timeline_turns').get() as { c: number }).c) || 0;
   const totalFavorites = Number((db.prepare('SELECT COUNT(*) as c FROM prompt_favorites').get() as { c: number }).c) || 0;
+  const hallApplications = listHallApplicationsForAdmin();
+  const pendingHallCount = hallApplications.filter((x) => x.hallStatus === 'pending').length;
+  const approvedHallCount = hallApplications.filter((x) => x.hallStatus === 'approved').length;
 
   return {
     summary: {
@@ -122,8 +126,11 @@ export function getAdminDashboard(): AdminDashboardResponse {
       totalUsageCalls,
       totalTurns,
       totalFavorites,
+      pendingHallCount,
+      approvedHallCount,
     },
     users,
+    hallApplications,
     loginLogs,
     uploadLogs,
     recentSyncRuns,
@@ -147,6 +154,14 @@ export function setUserStatus(userId: string, status: UserStatus): void {
     db.prepare('UPDATE users SET status = ? WHERE id = ?').run(status, userId);
     db.prepare('DELETE FROM user_sessions WHERE user_id = ?').run(userId);
   }
+}
+
+export function setUserRole(userId: string, role: UserRole): void {
+  if (userId === DEFAULT_ADMIN_ID && role !== 'admin') {
+    throw new Error('不能取消默认管理员权限');
+  }
+  const db = getDb();
+  db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, userId);
 }
 
 export function resetUserPassword(userId: string): string {

@@ -105,6 +105,10 @@ export interface OverviewResponse {
     orcaDispatches: number;
     wechatMilestones: number;
     promptCases: number;
+    canceledPromptCases: number;
+    teamHallCount: number;
+    pendingHallCount: number;
+    pendingUsersCount: number;
     favoriteCount: number;
   };
   repos: ProjectMeta[];
@@ -159,6 +163,37 @@ export interface TimelineNode {
   promptCaseId: string | null;
 }
 
+export const PROMPT_SCENARIO_TAGS = [
+  '架构设计和优化',
+  '功能开发',
+  'Bug 修复',
+  '自动化测试',
+  '安全相关',
+  '性能相关',
+  '全栈开发',
+  'Java后端开发',
+  '前端开发',
+  '方案编写',
+  'PPT 制作',
+  '图片制作',
+  '视频制作',
+] as const;
+
+export type PromptScenarioTag = (typeof PROMPT_SCENARIO_TAGS)[number];
+
+export interface PromptAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  isImage: boolean;
+  url: string;
+  uploadedAt: string;
+}
+
+export type PromptCaseStatus = 'active' | 'canceled';
+export type HallOfFameStatus = 'none' | 'pending' | 'approved' | 'rejected';
+
 export interface PromptCorrection {
   time: string;
   text: string;
@@ -166,9 +201,13 @@ export interface PromptCorrection {
 
 export interface PromptCaseItem {
   id: string;
+  ownerUserId: string;
+  ownerUsername?: string;
+  ownerDisplayName?: string;
   curatedBatch: string;
   locked: boolean;
   tag: string;
+  tags: string[];
   repo: string;
   isoWeek: string;
   anchorId: string;
@@ -180,6 +219,15 @@ export interface PromptCaseItem {
   corrections: PromptCorrection[];
   outcome: string;
   improvedPrompt: string;
+  attachments: PromptAttachment[];
+  status: PromptCaseStatus;
+  canceledAt: string | null;
+  hallStatus: HallOfFameStatus;
+  hallStars: number;
+  hallReviewNote: string;
+  hallSubmittedAt: string | null;
+  hallReviewedAt: string | null;
+  hallReviewedBy: string | null;
   favoriteId: string | null;
 }
 
@@ -291,8 +339,11 @@ export interface AdminDashboardResponse {
     totalUsageCalls: number;
     totalTurns: number;
     totalFavorites: number;
+    pendingHallCount: number;
+    approvedHallCount: number;
   };
   users: AdminUserItem[];
+  hallApplications: PromptCaseItem[];
   loginLogs: LoginLogItem[];
   uploadLogs: UploadLogItem[];
   recentSyncRuns: SyncRunRecord[];

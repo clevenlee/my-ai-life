@@ -6,7 +6,7 @@
         <div>
           <h2 style="margin:0;font-size:17px;font-weight:800;">🔄 管理员本机数据刷新控制台</h2>
           <p style="margin:4px 0 0;font-size:12.5px;color:var(--muted);">
-            仅管理员可触发本机数据源（AgentsView / Codex / Antigravity / Orca）增量刷新至默认管理员账号；已封存历史周、锁定提示词与个人收藏永不覆盖。
+            仅管理员可触发本机数据源（Codex / Antigravity / Orca 等）增量刷新至默认管理员账号；已封存历史周、锁定提示词与个人收藏永不覆盖。
           </p>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -51,16 +51,135 @@
           <div class="kpi-box-v" :style="dash.summary.pendingUsers > 0 ? 'color:#b45309;' : ''">{{ dash.summary.pendingUsers }}</div>
           <div class="kpi-box-l">待管理员审批账号</div>
         </div>
+        <div class="kpi-box" :style="dash.summary.pendingHallCount > 0 ? 'border-color:#f59e0b;background:#fffbeb;' : ''">
+          <div class="kpi-box-v" :style="dash.summary.pendingHallCount > 0 ? 'color:#b45309;' : ''">🏆 {{ dash.summary.pendingHallCount }}</div>
+          <div class="kpi-box-l">待审团队上榜（已上榜 {{ dash.summary.approvedHallCount }}）</div>
+        </div>
         <div class="kpi-box"><div class="kpi-box-v">{{ dash.summary.totalLogins }}</div><div class="kpi-box-l">累计成功登录次数</div></div>
         <div class="kpi-box"><div class="kpi-box-v">{{ dash.summary.totalUploads }}</div><div class="kpi-box-l">远程增量上传次数</div></div>
-        <div class="kpi-box"><div class="kpi-box-v">{{ dash.summary.totalUsageCalls }}</div><div class="kpi-box-l">累计功能使用次数</div></div>
         <div class="kpi-box"><div class="kpi-box-v">{{ dash.summary.totalTurns.toLocaleString() }}</div><div class="kpi-box-l">全平台 AI 对话总轮次</div></div>
         <div class="kpi-box"><div class="kpi-box-v">⭐ {{ dash.summary.totalFavorites }}</div><div class="kpi-box-l">全平台个人提示词收藏</div></div>
       </div>
 
-      <!-- User Approval & Usage Table -->
+      <!-- Team Hall of Fame Review Queue -->
+      <div class="panel" style="border-top:4px solid #d97706;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
+          <div>
+            <h3 style="margin:0;font-size:15.5px;font-weight:800;">🏆 团队黄金提示词上榜审核与评星</h3>
+            <p style="margin:3px 0 0;font-size:12.5px;color:var(--muted);">
+              成员提交上榜申请后，管理员可预览内容、评定 1~5 星并批准上榜；上榜后全员在「🏆 团队黄金榜」可见（自动隐藏原始开发记录跳转入口）。
+            </p>
+          </div>
+          <div class="seg-switch">
+            <button class="seg-btn" :class="{ active: hallFilter === 'pending' }" @click="hallFilter = 'pending'">
+              ⏳ 待审核 ({{ dash.summary.pendingHallCount }})
+            </button>
+            <button class="seg-btn" :class="{ active: hallFilter === 'approved' }" @click="hallFilter = 'approved'">
+              🏆 已上榜 ({{ dash.summary.approvedHallCount }})
+            </button>
+            <button class="seg-btn" :class="{ active: hallFilter === 'all' }" @click="hallFilter = 'all'">
+              全部 ({{ dash.hallApplications.length }})
+            </button>
+          </div>
+        </div>
+
+        <div v-if="!filteredHallApps.length" style="font-size:12.5px;color:var(--subtle);padding:18px 0;text-align:center;">
+          当前筛选下暂无上榜申请记录。
+        </div>
+
+        <div v-else style="display:flex;flex-direction:column;gap:12px;">
+          <div
+            v-for="item in filteredHallApps"
+            :key="item.id"
+            class="hall-review-card"
+            :class="{ pending: item.hallStatus === 'pending' }"
+          >
+            <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+              <div style="min-width:0;flex:1;">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:5px;">
+                  <span
+                    class="badge"
+                    :class="item.hallStatus === 'pending' ? 'b-warn' : item.hallStatus === 'approved' ? 'b-good' : 'b-danger'"
+                  >
+                    {{ item.hallStatus === 'pending' ? '⏳ 待审核' : item.hallStatus === 'approved' ? `🏆 已上榜 ${item.hallStars}★` : '❌ 已驳回' }}
+                  </span>
+                  <span class="badge b-muted">👤 {{ item.ownerDisplayName || item.ownerUsername }}</span>
+                  <span class="repo-badge">{{ item.repo === 'general' ? '通用' : item.repo }}</span>
+                  <span v-for="t in item.tags" :key="t" class="badge b-codex">{{ t }}</span>
+                  <span style="font-size:11.5px;color:var(--subtle);">提交于 {{ item.hallSubmittedAt || item.time }}</span>
+                </div>
+                <div style="font-size:14.5px;font-weight:800;color:var(--text);">{{ item.title }}</div>
+              </div>
+              <button class="btn btn-sm" @click="expandedHall[item.id] = !expandedHall[item.id]">
+                {{ expandedHall[item.id] ? '▲ 收起预览' : '👁️ 展开正文与附件预览' }}
+              </button>
+            </div>
+
+            <!-- Expandable Full Markdown & Attachment Preview -->
+            <div v-if="expandedHall[item.id]" style="margin-top:10px;display:flex;flex-direction:column;gap:8px;">
+              <div class="msg-box prompt-box">
+                <div class="msg-head">
+                  <span>📝 提示词正文</span>
+                  <button v-if="item.originalPrompt.length > 520" class="btn btn-sm" @click="fullPreview[item.id] = !fullPreview[item.id]">
+                    {{ fullPreview[item.id] ? '▲ 收起正文' : '▼ 展开全部' }}
+                  </button>
+                </div>
+                <div class="msg-content md-container" :class="fullPreview[item.id] ? 'expanded' : 'clamped'">
+                  <MarkdownBlock :content="item.originalPrompt" />
+                </div>
+              </div>
+              <div v-if="item.improvedPrompt && item.improvedPrompt.trim()" class="msg-box gold-box">
+                <div class="msg-head"><span>✨ 改进版黄金提示词</span></div>
+                <div class="msg-content md-container" :class="fullPreview[item.id] ? 'expanded' : 'clamped'">
+                  <MarkdownBlock :content="item.improvedPrompt" />
+                </div>
+              </div>
+              <AttachmentGallery v-if="item.attachments?.length" :attachments="item.attachments" />
+            </div>
+
+            <!-- Star Picker & Review Controls -->
+            <div class="hall-review-controls">
+              <div class="star-picker">
+                <span style="font-size:12px;font-weight:700;color:var(--muted);">评定星级：</span>
+                <button
+                  v-for="s in 5"
+                  :key="s"
+                  type="button"
+                  class="star-pick-btn"
+                  :aria-label="`评为 ${s} 星`"
+                  :class="{ on: (reviewStars[item.id] ?? (item.hallStars || 5)) >= s }"
+                  @click="reviewStars[item.id] = s"
+                >
+                  ★
+                </button>
+                <span style="font-size:12px;font-weight:700;color:#b45309;">{{ reviewStars[item.id] ?? (item.hallStars || 5) }} 星</span>
+              </div>
+              <input
+                v-model="reviewNotes[item.id]"
+                class="ctrl"
+                style="flex:1;min-width:200px;"
+                type="text"
+                :placeholder="item.hallReviewNote || '可选：填写推荐评语或驳回原因...'"
+              />
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="btn btn-sm btn-primary" @click="reviewHall(item, 'approve')">
+                  {{ item.hallStatus === 'approved' ? '⭐ 更新星级/评语' : '✅ 批准上榜' }}
+                </button>
+                <button v-if="item.hallStatus === 'pending'" class="btn btn-sm btn-danger" @click="reviewHall(item, 'reject')">
+                  ❌ 驳回
+                </button>
+                <button v-if="item.hallStatus === 'approved'" class="btn btn-sm btn-danger" @click="reviewHall(item, 'remove')">
+                  ⬇️ 撤下榜单
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- User Approval & Role Management Table -->
       <div class="panel">
-        <h3 style="margin:0 0 10px;font-size:15px;font-weight:800;">👥 用户审批与使用活跃统计</h3>
+        <h3 style="margin:0 0 10px;font-size:15px;font-weight:800;">👥 用户审批、管理员权限与活跃统计</h3>
         <div class="tbl-wrap">
           <table class="data-tbl">
             <thead>
@@ -94,6 +213,13 @@
                   <div style="display:flex;gap:5px;flex-wrap:wrap;">
                     <button v-if="u.status !== 'active'" class="btn btn-sm btn-primary" @click="setStatus(u.id, 'active')">✅ 批准通过</button>
                     <button v-if="u.status === 'active' && u.role !== 'admin'" class="btn btn-sm btn-danger" @click="setStatus(u.id, 'disabled')">🚫 禁用</button>
+                    <button
+                      v-if="u.status === 'active'"
+                      class="btn btn-sm"
+                      @click="toggleRole(u.id, u.role === 'admin' ? 'member' : 'admin', u.displayName)"
+                    >
+                      {{ u.role === 'admin' ? '降为成员' : '👑 设为管理员' }}
+                    </button>
                     <button class="btn btn-sm" @click="resetPw(u.id, u.username)">🔑 重置密码</button>
                   </div>
                 </td>
@@ -170,10 +296,12 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
-import type { AdminDashboardResponse, UserStatus } from '@my-ai-life/shared';
+import { computed, onMounted, reactive, ref } from 'vue';
+import type { AdminDashboardResponse, PromptCaseItem, UserRole, UserStatus } from '@my-ai-life/shared';
 import { api } from '../api/client';
 import { copyToClipboard } from '../utils/format';
+import AttachmentGallery from './AttachmentGallery.vue';
+import MarkdownBlock from './MarkdownBlock.vue';
 
 const emit = defineEmits<{
   (e: 'synced'): void;
@@ -183,6 +311,17 @@ const emit = defineEmits<{
 const loading = ref(false);
 const syncing = ref(false);
 const dash = ref<AdminDashboardResponse | null>(null);
+const hallFilter = ref<'pending' | 'approved' | 'all'>('pending');
+const expandedHall = reactive<Record<string, boolean>>({});
+const fullPreview = reactive<Record<string, boolean>>({});
+const reviewStars = reactive<Record<string, number>>({});
+const reviewNotes = reactive<Record<string, string>>({});
+
+const filteredHallApps = computed(() => {
+  const list = dash.value?.hallApplications || [];
+  if (hallFilter.value === 'all') return list;
+  return list.filter((x) => x.hallStatus === hallFilter.value);
+});
 
 function moduleLabel(m: string): string {
   const map: Record<string, string> = {
@@ -191,6 +330,7 @@ function moduleLabel(m: string): string {
     timeline: '开发记录',
     efficiency: '执行效率',
     prompts: '优秀提示词',
+    team_hall: '团队黄金榜',
     favorites: '提示词收藏',
     shares: '分享设置',
     wechat: '微信补录',
@@ -202,6 +342,13 @@ async function loadDashboard() {
   loading.value = true;
   try {
     dash.value = await api.getAdminDashboard();
+    for (const item of dash.value.hallApplications) {
+      if (reviewStars[item.id] === undefined) reviewStars[item.id] = item.hallStars || 5;
+      if (reviewNotes[item.id] === undefined) reviewNotes[item.id] = item.hallReviewNote || '';
+    }
+    if (hallFilter.value === 'pending' && dash.value.summary.pendingHallCount === 0 && dash.value.summary.approvedHallCount > 0) {
+      hallFilter.value = 'approved';
+    }
   } catch (err) {
     emit('toast', `加载后台失败：${err instanceof Error ? err.message : String(err)}`);
   } finally {
@@ -209,13 +356,44 @@ async function loadDashboard() {
   }
 }
 
+async function reviewHall(item: PromptCaseItem, action: 'approve' | 'reject' | 'remove') {
+  try {
+    const stars = reviewStars[item.id] ?? (item.hallStars || 5);
+    const reviewNote = reviewNotes[item.id] ?? '';
+    await api.adminReviewPromptHall(item.id, { action, stars, reviewNote });
+    emit(
+      'toast',
+      action === 'approve'
+        ? `🏆 已批准「${item.title}」上榜（${stars}星）`
+        : action === 'reject'
+          ? `已驳回「${item.title}」的上榜申请`
+          : `已将「${item.title}」撤下团队黄金榜`,
+    );
+    emit('synced');
+    await loadDashboard();
+  } catch (err) {
+    emit('toast', `审核失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 async function setStatus(userId: string, status: UserStatus) {
   try {
     await api.adminSetUserStatus(userId, status);
     emit('toast', status === 'active' ? '✅ 已批准该账号登录' : '🚫 已禁用该账号');
+    emit('synced');
     await loadDashboard();
   } catch (err) {
     emit('toast', `操作失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function toggleRole(userId: string, role: UserRole, displayName: string) {
+  try {
+    await api.adminSetUserRole(userId, role);
+    emit('toast', role === 'admin' ? `👑 已将 ${displayName} 设为管理员` : `已将 ${displayName} 调整为普通成员`);
+    await loadDashboard();
+  } catch (err) {
+    emit('toast', `调整权限失败：${err instanceof Error ? err.message : String(err)}`);
   }
 }
 

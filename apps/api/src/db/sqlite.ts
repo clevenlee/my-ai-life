@@ -159,6 +159,21 @@ function migrateSchema(db: DatabaseSync): void {
   if (tableExists(db, 'session_watermarks') && !tableColumns(db, 'session_watermarks').has('device_id')) {
     db.exec("ALTER TABLE session_watermarks ADD COLUMN device_id TEXT NOT NULL DEFAULT '';");
   }
+
+  // v4 prompt_cases enhancements: multi-select tags, attachments, soft-cancel trash, team hall of fame
+  if (tableExists(db, 'prompt_cases')) {
+    const cols = tableColumns(db, 'prompt_cases');
+    if (!cols.has('tags_json')) db.exec("ALTER TABLE prompt_cases ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]';");
+    if (!cols.has('attachments_json')) db.exec("ALTER TABLE prompt_cases ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';");
+    if (!cols.has('status')) db.exec("ALTER TABLE prompt_cases ADD COLUMN status TEXT NOT NULL DEFAULT 'active';");
+    if (!cols.has('canceled_at')) db.exec('ALTER TABLE prompt_cases ADD COLUMN canceled_at TEXT;');
+    if (!cols.has('hall_status')) db.exec("ALTER TABLE prompt_cases ADD COLUMN hall_status TEXT NOT NULL DEFAULT 'none';");
+    if (!cols.has('hall_stars')) db.exec('ALTER TABLE prompt_cases ADD COLUMN hall_stars INTEGER NOT NULL DEFAULT 0;');
+    if (!cols.has('hall_review_note')) db.exec("ALTER TABLE prompt_cases ADD COLUMN hall_review_note TEXT NOT NULL DEFAULT '';");
+    if (!cols.has('hall_submitted_at')) db.exec('ALTER TABLE prompt_cases ADD COLUMN hall_submitted_at TEXT;');
+    if (!cols.has('hall_reviewed_at')) db.exec('ALTER TABLE prompt_cases ADD COLUMN hall_reviewed_at TEXT;');
+    if (!cols.has('hall_reviewed_by')) db.exec('ALTER TABLE prompt_cases ADD COLUMN hall_reviewed_by TEXT;');
+  }
 }
 
 function ensureAdminUser(db: DatabaseSync): void {

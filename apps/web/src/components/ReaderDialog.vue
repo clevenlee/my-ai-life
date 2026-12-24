@@ -3,17 +3,23 @@
     <div class="dlg-head">
       <h1 id="reader-dlg-title">{{ title }}</h1>
       <div style="display:flex;gap:8px;">
-        <button type="button" class="btn btn-sm" @click="doCopy">📋 复制全文</button>
+        <button type="button" class="btn btn-sm" @click="rawMode = !rawMode">
+          {{ rawMode ? '✨ Markdown 视图' : '📄 原文视图' }}
+        </button>
+        <button type="button" class="btn btn-sm btn-primary" @click="doCopy">📋 复制全文</button>
         <button type="button" class="btn btn-sm" autofocus @click="close">✕ 关闭</button>
       </div>
     </div>
-    <div class="dlg-body pre-text">{{ content }}</div>
+    <div class="dlg-body" :class="rawMode ? 'pre-text' : 'md-container'">
+      <MarkdownBlock :content="content" :raw-mode="rawMode" />
+    </div>
   </dialog>
 </template>
 
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { attachDialogLightDismissFallback, copyToClipboard } from '../utils/format';
+import MarkdownBlock from './MarkdownBlock.vue';
 
 const props = defineProps<{
   open: boolean;
@@ -27,6 +33,7 @@ const emit = defineEmits<{
 }>();
 
 const dlgRef = ref<HTMLDialogElement | null>(null);
+const rawMode = ref(false);
 let cleanupFallback = () => {};
 
 onMounted(() => {
@@ -43,6 +50,7 @@ watch(
     const el = dlgRef.value;
     if (!el) return;
     if (isOpen && !el.open) {
+      rawMode.value = false;
       el.showModal();
     } else if (!isOpen && el.open) {
       el.close();

@@ -43,7 +43,7 @@ export function getOverview(viewerUserId: string, ownerUserId: string): Overview
 
   const promptsByRepo = new Map<string, number>();
   for (const r of db
-    .prepare('SELECT repo, COUNT(*) as cnt FROM prompt_cases WHERE owner_user_id = ? GROUP BY repo')
+    .prepare("SELECT repo, COUNT(*) as cnt FROM prompt_cases WHERE owner_user_id = ? AND COALESCE(status, 'active') = 'active' GROUP BY repo")
     .all(ownerUserId) as { repo: string; cnt: number }[]) {
     promptsByRepo.set(r.repo, Number(r.cnt) || 0);
   }
@@ -126,7 +126,39 @@ export function getOverview(viewerUserId: string, ownerUserId: string): Overview
   const favTotal =
     Number((db.prepare('SELECT COUNT(*) as c FROM prompt_favorites WHERE user_id = ?').get(viewerUserId) as { c: number }).c) || 0;
   const promptTotal =
-    Number((db.prepare('SELECT COUNT(*) as c FROM prompt_cases WHERE owner_user_id = ?').get(ownerUserId) as { c: number }).c) || 0;
+    Number(
+      (
+        db
+          .prepare("SELECT COUNT(*) as c FROM prompt_cases WHERE owner_user_id = ? AND COALESCE(status, 'active') = 'active'")
+          .get(ownerUserId) as { c: number }
+      ).c,
+    ) || 0;
+  const canceledPromptTotal =
+    Number(
+      (
+        db
+          .prepare("SELECT COUNT(*) as c FROM prompt_cases WHERE owner_user_id = ? AND status = 'canceled'")
+          .get(ownerUserId) as { c: number }
+      ).c,
+    ) || 0;
+  const teamHallTotal =
+    Number(
+      (
+        db
+          .prepare("SELECT COUNT(*) as c FROM prompt_cases WHERE COALESCE(status, 'active') = 'active' AND hall_status = 'approved'")
+          .get() as { c: number }
+      ).c,
+    ) || 0;
+  const pendingHallTotal =
+    Number(
+      (
+        db
+          .prepare("SELECT COUNT(*) as c FROM prompt_cases WHERE COALESCE(status, 'active') = 'active' AND hall_status = 'pending'")
+          .get() as { c: number }
+      ).c,
+    ) || 0;
+  const pendingUsersTotal =
+    Number((db.prepare("SELECT COUNT(*) as c FROM users WHERE status = 'pending'").get() as { c: number }).c) || 0;
   const wechatTotal =
     Number((db.prepare('SELECT COUNT(*) as c FROM wechat_milestones WHERE owner_user_id = ?').get(ownerUserId) as { c: number }).c) || 0;
   const orcaTotal =
@@ -189,6 +221,10 @@ export function getOverview(viewerUserId: string, ownerUserId: string): Overview
       orcaDispatches: orcaTotal,
       wechatMilestones: wechatTotal,
       promptCases: promptTotal,
+      canceledPromptCases: canceledPromptTotal,
+      teamHallCount: teamHallTotal,
+      pendingHallCount: pendingHallTotal,
+      pendingUsersCount: pendingUsersTotal,
       favoriteCount: favTotal,
     },
     repos,

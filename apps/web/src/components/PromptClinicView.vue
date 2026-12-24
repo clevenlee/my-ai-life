@@ -5,34 +5,51 @@
         <button class="btn" @click="navCollapsed = !navCollapsed">
           {{ navCollapsed ? '▶ 展开导航' : '◀ 收起导航' }}
         </button>
+
+        <!-- Active vs Canceled (Trash) Segmented Switcher for Owner -->
+        <div v-if="isSelf && !trainingMode" class="seg-switch">
+          <button class="seg-btn" :class="{ active: listMode === 'active' }" @click="switchListMode('active')">
+            ✨ 优秀提示词 ({{ activeCount }})
+          </button>
+          <button class="seg-btn" :class="{ active: listMode === 'canceled' }" @click="switchListMode('canceled')">
+            🗑️ 已取消 ({{ canceledCount }})
+          </button>
+        </div>
+
         <select v-model="repoFilter" class="ctrl">
-          <option value="all">全部 {{ repos.length }} 个项目</option>
+          <option value="all">全部项目</option>
+          <option value="general">通用 / 无特定项目</option>
           <option v-for="r in repos" :key="r.id" :value="r.id">{{ r.label }} ({{ r.promptCases }}组)</option>
         </select>
+
         <select v-model="tagFilter" class="ctrl">
-          <option value="all">全部场景分类</option>
-          <option v-for="t in tags" :key="t" :value="t">{{ t }}</option>
+          <option value="all">全部场景分类 (13项)</option>
+          <option v-for="t in SCENARIO_TAGS" :key="t" :value="t">{{ t }}</option>
         </select>
-        <input v-model="searchText" class="ctrl ctrl-search" type="text" placeholder="搜索提示词 / 修正记录 / 黄金模板..." />
-        <label class="toggle-lbl" style="background:#fffbeb;border-color:#fde68a;color:#92400e;">
+
+        <input v-model="searchText" class="ctrl ctrl-search" type="text" placeholder="搜索标题 / 提示词 / 复盘..." />
+
+        <label v-if="listMode === 'active'" class="toggle-lbl" style="background:#fffbeb;border-color:#fde68a;color:#92400e;">
           <input v-model="onlyFavorites" type="checkbox" />
           ⭐ 仅看已收藏
         </label>
+
         <button
-          v-if="pendingRemoveCount > 0"
+          v-if="pendingRemoveCount > 0 && listMode === 'active'"
           class="btn btn-sm"
           style="background:#fffbeb;border-color:#f59e0b;color:#92400e;"
-          @click="loadCases"
+          @click="loadCases(true)"
         >
-          🔄 刷新列表（清理 {{ pendingRemoveCount }} 条已取消项）
+          🔄 刷新列表（移入已取消 {{ pendingRemoveCount }} 条）
         </button>
+
         <button
           v-if="isSelf && !trainingMode"
           class="btn btn-primary"
           style="margin-left:auto;"
           @click="openNewCase"
         >
-          + 新建优秀提示词
+          ✍️ 手动新建提示词
         </button>
       </div>
     </div>
@@ -40,24 +57,31 @@
     <div class="split-shell">
       <aside class="left-nav" :class="{ collapsed: navCollapsed }">
         <div class="left-nav-head">
-          <span>优秀提示词目录</span>
+          <span>{{ listMode === 'canceled' ? '🗑️ 已取消的优秀提示词' : '✨ 优秀提示词目录' }}</span>
           <span>{{ filtered.length }} / {{ cases.length }} 组</span>
         </div>
         <div v-if="!filtered.length" style="padding:18px;font-size:12px;color:var(--subtle);text-align:center;">
-          暂无优秀提示词。你可以在「📋 开发记录」或「⭐ 我的收藏」点击「✨ 选入优秀提示词」添加。
+          {{
+            listMode === 'canceled'
+              ? '暂无已取消的优秀提示词。'
+              : '暂无优秀提示词。可点击右上角「✍️ 手动新建提示词」，或在「📋 开发记录」「⭐ 我的收藏」中选入。'
+          }}
         </div>
         <button
           v-for="c in filtered"
           :key="c.id"
           class="nav-item"
-          :class="{ active: activeId === c.id, minor: Boolean(pendingRemoved[c.id]) }"
+          :class="{ active: activeId === c.id, 'canceled-item': Boolean(pendingRemoved[c.id]) || listMode === 'canceled' }"
           @click="scrollToCase(c.id)"
         >
           <div class="nav-meta">
-            <span class="repo-badge" :class="`repo-${c.repo}`">📦 {{ c.repo }}</span>
-            <span class="badge b-codex">{{ c.tag }}</span>
-            <span v-if="pendingRemoved[c.id]" class="badge b-warn">已取消（刷新消失）</span>
-            <span v-else-if="c.favoriteId" class="badge b-gold">⭐ 已收藏</span>
+            <span class="repo-badge" :class="`repo-${c.repo}`">{{ c.repo === 'general' ? '通用' : c.repo }}</span>
+            <span v-for="t in c.tags.slice(0, 2)" :key="t" class="badge b-codex">{{ t }}</span>
+            <span v-if="c.tags.length > 2" class="badge b-muted">+{{ c.tags.length - 2 }}</span>
+            <span v-if="pendingRemoved[c.id]" class="badge b-warn">已取消</span>
+            <span v-else-if="c.hallStatus === 'approved'" class="badge b-gold">🏆 {{ c.hallStars }}★</span>
+            <span v-else-if="c.hallStatus === 'pending'" class="badge b-warn">⏳ 审核中</span>
+            <span v-else-if="c.favoriteId" class="badge b-gold">⭐</span>
           </div>
           <div
             style="font-size:13px;font-weight:700;color:var(--text);margin-bottom:3px;line-height:1.35;"
@@ -72,11 +96,15 @@
       <section class="right-pane">
         <div v-if="loading" class="empty-state">⏳ 正在加载优秀提示词库...</div>
         <div v-else-if="!filtered.length" class="empty-state">
-          <div style="font-size:15px;font-weight:700;color:var(--text);margin-bottom:8px;">✨ 暂无优秀提示词案例</div>
-          <p style="margin:0 0 12px;font-size:13px;">
-            你可以在「📋 开发记录」或「⭐ 我的收藏」挑选自己的高质量提示词加入这里，分享给同事共同学习。
+          <div style="font-size:15px;font-weight:700;color:var(--text);margin-bottom:8px;">
+            {{ listMode === 'canceled' ? '🗑️ 已取消列表为空' : '✨ 暂无优秀提示词案例' }}
+          </div>
+          <p v-if="listMode === 'active'" style="margin:0 0 12px;font-size:13px;">
+            你可以直接手动编写一条全新提示词，或在「📋 开发记录」「⭐ 我的收藏」中挑选高价值提示词加入这里。
           </p>
-          <button v-if="isSelf && !trainingMode" class="btn btn-primary" @click="openNewCase">+ 立即新建第一条</button>
+          <button v-if="isSelf && !trainingMode && listMode === 'active'" class="btn btn-primary" @click="openNewCase">
+            ✍️ 手动新建第一条提示词
+          </button>
         </div>
 
         <article
@@ -88,13 +116,24 @@
           :style="pendingRemoved[c.id] ? 'border-color:#f59e0b;background:#fffbeb;' : ''"
         >
           <div class="prompt-card-head">
-            <div>
-              <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-bottom:5px;">
-                <span class="repo-badge" :class="`repo-${c.repo}`">📦 项目：{{ c.repo }}</span>
-                <span class="badge b-codex">{{ c.tag }}</span>
+            <div style="min-width:0;flex:1;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+                <span class="repo-badge" :class="`repo-${c.repo}`">
+                  📦 {{ c.repo === 'general' ? '通用 / 无特定项目' : c.repo }}
+                </span>
+                <span v-for="t in c.tags" :key="t" class="badge b-codex">{{ t }}</span>
                 <span class="badge b-muted">🕒 {{ c.time }}</span>
-                <span v-if="pendingRemoved[c.id]" class="badge b-warn">⚠️ 已取消选入（刷新页面后消失，可随时撤销）</span>
-                <span v-else class="badge b-good">✨ 已选入分享</span>
+                <span v-if="!c.anchorId" class="badge b-muted">✍️ 手动编写</span>
+                <span v-else-if="c.curatedBatch !== 'user-curated'" class="badge b-agy">🤖 机器提取</span>
+                <span v-if="pendingRemoved[c.id]" class="badge b-warn">⚠️ 已取消选入（刷新后移入「已取消」列表，可随时撤销）</span>
+                <span v-else-if="listMode === 'canceled'" class="badge b-danger">🗑️ 已取消 · {{ c.canceledAt || '' }}</span>
+                <span v-else-if="c.hallStatus === 'approved'" class="badge b-gold">
+                  🏆 已上团队黄金榜 · {{ '★'.repeat(c.hallStars) }} ({{ c.hallStars }}星)
+                </span>
+                <span v-else-if="c.hallStatus === 'pending'" class="badge b-warn">⏳ 已申请上榜（待管理员审核）</span>
+                <span v-else-if="c.hallStatus === 'rejected'" class="badge b-danger" :title="c.hallReviewNote">
+                  ❌ 上榜未通过{{ c.hallReviewNote ? `：${c.hallReviewNote}` : '' }}
+                </span>
               </div>
               <h3
                 style="margin:0;font-size:16px;font-weight:800;color:var(--text);"
@@ -103,24 +142,41 @@
                 {{ c.title }}
               </h3>
             </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <template v-if="pendingRemoved[c.id]">
-                <button class="btn btn-sm btn-primary" @click="undoRemove(c)">↩️ 撤销取消（重新选入）</button>
+
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              <!-- Canceled Tab Actions: Restore or Permanent Purge -->
+              <template v-if="listMode === 'canceled' && !trainingMode">
+                <button class="btn btn-sm btn-primary" @click="restoreCanceled(c)">↩️ 恢复到优秀提示词</button>
+                <button class="btn btn-sm btn-danger" @click="askPurgeCase(c)">🗑️ 彻底清除</button>
               </template>
+
+              <!-- Soft-canceled in-place (before refresh) -->
+              <template v-else-if="pendingRemoved[c.id]">
+                <button class="btn btn-sm btn-primary" @click="undoCancel(c)">↩️ 撤销取消（重新选入）</button>
+              </template>
+
+              <!-- Active Tab Actions -->
               <template v-else>
                 <button
                   class="btn btn-sm btn-fav"
                   :class="{ active: Boolean(c.favoriteId) }"
                   @click="onFavoriteClick(c)"
                 >
-                  {{ c.favoriteId ? '★ 已收藏' : '☆ 收藏到我的提示词库' }}
+                  {{ c.favoriteId ? '★ 已收藏' : '☆ 收藏' }}
                 </button>
                 <button
                   v-if="c.anchorId"
                   class="btn btn-sm"
-                  @click="$emit('jump-anchor', { week: c.isoWeek || '2026-W51', anchorId: c.anchorId })"
+                  @click="$emit('jump-anchor', { week: c.isoWeek || undefined, anchorId: c.anchorId })"
                 >
-                  📍 跳回开发记录 ({{ c.isoWeek }})
+                  📍 跳回开发记录{{ c.isoWeek ? ` (${c.isoWeek})` : '' }}
+                </button>
+                <button
+                  v-if="isSelf && !trainingMode && (c.hallStatus === 'none' || c.hallStatus === 'rejected')"
+                  class="btn btn-sm btn-hall"
+                  @click="applyHall(c)"
+                >
+                  🏆 {{ c.hallStatus === 'rejected' ? '重新申请上榜' : '申请上榜' }}
                 </button>
                 <button v-if="isSelf && !trainingMode" class="btn btn-sm" @click="editCase(c)">✏️ 编辑</button>
                 <button v-if="isSelf && !trainingMode" class="btn btn-sm btn-danger" @click="askCancelCase(c)">
@@ -131,18 +187,26 @@
           </div>
 
           <div class="prompt-card-body">
+            <div v-if="c.hallStatus === 'approved' && c.hallReviewNote" class="callout callout-gold" style="margin:0;padding:8px 12px;font-size:12.5px;">
+              🏅 <strong>管理员上榜评语（{{ c.hallReviewedBy || '管理员' }} · {{ '★'.repeat(c.hallStars) }}）：</strong>{{ c.hallReviewNote }}
+            </div>
+
             <div v-if="c.highlights.length" class="highlights-box">
-              <strong>🌟 为什么这组提示词值得团队学习：</strong>
+              <strong>🌟 推荐理由与亮点：</strong>
               <ul>
                 <li v-for="(h, i) in c.highlights" :key="i">{{ h }}</li>
               </ul>
             </div>
 
+            <!-- Original Prompt (Markdown rendered by default + Raw toggle) -->
             <div class="msg-box prompt-box">
               <div class="msg-head">
-                <span>📝 人类原始提示词（Verbatim 原稿）</span>
+                <span>📝 原始提示词正文</span>
                 <div class="msg-actions">
                   <span>{{ fmtChars(c.originalPrompt.length) }}</span>
+                  <button class="btn btn-sm" @click="rawOrig[c.id] = !rawOrig[c.id]">
+                    {{ rawOrig[c.id] ? '✨ MD 视图' : '📄 原文' }}
+                  </button>
                   <button v-if="c.originalPrompt.length > 520" class="btn btn-sm" @click="expOrig[c.id] = !expOrig[c.id]">
                     {{ expOrig[c.id] ? '▲ 收起' : '▼ 展开全部' }}
                   </button>
@@ -150,13 +214,13 @@
                   <button class="btn btn-sm" @click="$emit('open-reader', { title: `原稿：${c.title}`, content: c.originalPrompt })">⛶ 全屏</button>
                 </div>
               </div>
-              <div class="msg-content" :class="c.originalPrompt.length > 520 ? (expOrig[c.id] ? 'expanded' : 'clamped') : ''">
-                {{ c.originalPrompt }}
+              <div class="msg-content md-container" :class="c.originalPrompt.length > 520 ? (expOrig[c.id] ? 'expanded' : 'clamped') : ''">
+                <MarkdownBlock :content="c.originalPrompt" :raw-mode="Boolean(rawOrig[c.id])" />
               </div>
             </div>
 
             <div v-if="c.corrections.length" class="corrections-box">
-              <strong>🔧 后续真实人工修正与踩坑演进：</strong>
+              <strong>🔧 后续人工修正与演进：</strong>
               <div v-for="(cr, i) in c.corrections" :key="i" class="corr-item">
                 <span style="font-weight:700;margin-right:6px;">[{{ cr.time }}]</span>{{ cr.text }}
               </div>
@@ -164,11 +228,15 @@
 
             <div v-if="c.outcome" class="outcome-box"><strong>🎯 实效复盘：</strong>{{ c.outcome }}</div>
 
-            <div class="msg-box gold-box">
+            <!-- Improved Prompt: ONLY shown when non-empty! -->
+            <div v-if="c.improvedPrompt && c.improvedPrompt.trim()" class="msg-box gold-box">
               <div class="msg-head">
                 <span>✨ 改进版黄金提示词（可直接复用）</span>
                 <div class="msg-actions">
                   <span>{{ fmtChars(c.improvedPrompt.length) }}</span>
+                  <button class="btn btn-sm" @click="rawImp[c.id] = !rawImp[c.id]">
+                    {{ rawImp[c.id] ? '✨ MD 视图' : '📄 原文' }}
+                  </button>
                   <button v-if="c.improvedPrompt.length > 680" class="btn btn-sm" @click="expImp[c.id] = !expImp[c.id]">
                     {{ expImp[c.id] ? '▲ 收起' : '▼ 展开全部' }}
                   </button>
@@ -176,26 +244,22 @@
                   <button class="btn btn-sm" @click="$emit('open-reader', { title: `黄金模板：${c.title}`, content: c.improvedPrompt })">⛶ 全屏</button>
                 </div>
               </div>
-              <div class="msg-content" :class="c.improvedPrompt.length > 680 ? (expImp[c.id] ? 'expanded' : 'clamped') : ''">
-                {{ c.improvedPrompt }}
+              <div class="msg-content md-container" :class="c.improvedPrompt.length > 680 ? (expImp[c.id] ? 'expanded' : 'clamped') : ''">
+                <MarkdownBlock :content="c.improvedPrompt" :raw-mode="Boolean(rawImp[c.id])" />
               </div>
               <div class="msg-foot">
-                <span>{{ fmtChars(c.improvedPrompt.length) }} · 适用项目：{{ c.repo }}</span>
-                <div class="msg-actions">
-                  <button v-if="c.improvedPrompt.length > 680" class="btn btn-sm" @click="expImp[c.id] = !expImp[c.id]">
-                    {{ expImp[c.id] ? '▲ 收起' : '▼ 展开全部' }}
-                  </button>
-                  <button class="btn btn-sm" @click="doCopy(c.improvedPrompt)">📋 复制</button>
-                  <button class="btn btn-sm" @click="$emit('open-reader', { title: `黄金模板：${c.title}`, content: c.improvedPrompt })">⛶ 全屏</button>
-                </div>
+                <span>{{ fmtChars(c.improvedPrompt.length) }} · 适用项目：{{ c.repo === 'general' ? '通用' : c.repo }}</span>
               </div>
             </div>
+
+            <!-- Inline Images & Downloadable Attachments -->
+            <AttachmentGallery v-if="c.attachments?.length" :attachments="c.attachments" />
           </div>
         </article>
       </section>
     </div>
 
-    <!-- Two-Step Confirmation Dialog for Canceling Selection -->
+    <!-- Two-Step Confirmation Dialog: Cancel Selection -->
     <dialog ref="confirmDlgRef" class="native-dialog" style="width:min(480px,92vw);" closedby="any" aria-labelledby="cancel-pc-title" @close="confirmTarget = null">
       <div class="dlg-head">
         <h1 id="cancel-pc-title">⚠️ 二次确认：取消选入优秀提示词？</h1>
@@ -203,10 +267,13 @@
       </div>
       <div class="dlg-body" style="font-size:13.5px;line-height:1.7;">
         <p style="margin:0 0 10px;">
-          确定要将 <strong>「{{ confirmTarget?.title }}」</strong> 移出你的优秀提示词列表吗？
+          确定要将 <strong>「{{ confirmTarget?.title }}」</strong> 移出当前优秀提示词列表吗？
         </p>
+        <div v-if="confirmTarget?.hallStatus === 'approved'" class="callout callout-gold" style="margin:0 0 10px;font-size:12.5px;">
+          🏆 <strong>注意：</strong>该提示词目前已登上「团队黄金榜」，取消选入后将同步从团队黄金榜中下线（恢复后将重新展示）。
+        </div>
         <div class="callout callout-blue" style="margin:0;font-size:12.5px;">
-          💡 <strong>防误操作保护：</strong>确认取消后，当前页面仍会原地保留该卡片（标注「已取消选入」），<strong>刷新页面后才会彻底消失</strong>；刷新前你随时可点击「↩️ 撤销取消」一键恢复。
+          💡 <strong>安全保护：</strong>确认后，当前页面仍会原地保留该卡片（刷新后才消失）；同时该条目会进入「🗑️ 已取消的优秀提示词」列表，你可以随时恢复或彻底清除。
         </div>
       </div>
       <div class="dlg-foot">
@@ -216,16 +283,40 @@
         </button>
       </div>
     </dialog>
+
+    <!-- Two-Step Confirmation Dialog: Permanent Purge from Canceled List -->
+    <dialog ref="purgeDlgRef" class="native-dialog" style="width:min(460px,92vw);" closedby="any" aria-labelledby="purge-pc-title" @close="purgeTarget = null">
+      <div class="dlg-head">
+        <h1 id="purge-pc-title">🗑️ 彻底清除确认</h1>
+        <button type="button" class="btn btn-sm" @click="closePurge">✕</button>
+      </div>
+      <div class="dlg-body" style="font-size:13.5px;line-height:1.7;">
+        <p style="margin:0 0 8px;">
+          确定要彻底清除 <strong>「{{ purgeTarget?.title }}」</strong> 吗？
+        </p>
+        <p style="margin:0;font-size:12.5px;color:#be123c;">彻底清除后将无法恢复，请谨慎确认。</p>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" class="btn" autofocus @click="closePurge">取消</button>
+        <button type="button" class="btn btn-danger" :disabled="purging" @click="confirmPurgeNow">
+          {{ purging ? '清除中...' : '确认彻底清除' }}
+        </button>
+      </div>
+    </dialog>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
-import type { ProjectMeta, PromptCaseItem } from '@my-ai-life/shared';
+import { PROMPT_SCENARIO_TAGS, type ProjectMeta, type PromptCaseItem, type PromptCaseStatus } from '@my-ai-life/shared';
 import { api } from '../api/client';
 import { attachDialogLightDismissFallback, copyToClipboard, fmtChars } from '../utils/format';
+import AttachmentGallery from './AttachmentGallery.vue';
 import type { FavoriteDraft } from './FavoriteModal.vue';
+import MarkdownBlock from './MarkdownBlock.vue';
 import type { PromptCaseDraft } from './PromptCaseModal.vue';
+
+const SCENARIO_TAGS = PROMPT_SCENARIO_TAGS;
 
 const props = defineProps<{
   ownerId: string;
@@ -233,6 +324,8 @@ const props = defineProps<{
   trainingMode: boolean;
   repos: ProjectMeta[];
   refreshTick: number;
+  activeCountProp?: number;
+  canceledCountProp?: number;
 }>();
 
 const emit = defineEmits<{
@@ -240,13 +333,15 @@ const emit = defineEmits<{
   (e: 'open-favorite-modal', draft: FavoriteDraft): void;
   (e: 'open-prompt-case-modal', draft: PromptCaseDraft): void;
   (e: 'remove-favorite', favId: string): void;
-  (e: 'jump-anchor', payload: { week: string; anchorId: string }): void;
+  (e: 'jump-anchor', payload: { week?: string; anchorId: string }): void;
+  (e: 'mutated'): void;
   (e: 'toast', msg: string): void;
 }>();
 
 const loading = ref(false);
+const listMode = ref<PromptCaseStatus>('active');
 const cases = ref<PromptCaseItem[]>([]);
-const navCollapsed = ref(false);
+const navCollapsed = ref(typeof window !== 'undefined' && window.innerWidth <= 960);
 const repoFilter = ref('all');
 const tagFilter = ref('all');
 const searchText = ref('');
@@ -255,46 +350,79 @@ const activeId = ref('');
 const flashedId = ref('');
 const expOrig = reactive<Record<string, boolean>>({});
 const expImp = reactive<Record<string, boolean>>({});
+const rawOrig = reactive<Record<string, boolean>>({});
+const rawImp = reactive<Record<string, boolean>>({});
 
 // Soft-removed map: stays visible in DOM until page/list refresh!
 const pendingRemoved = reactive<Record<string, boolean>>({});
 const pendingRemoveCount = computed(() => Object.values(pendingRemoved).filter(Boolean).length);
 
+const activeCount = computed(() => (listMode.value === 'active' ? cases.value.length - pendingRemoveCount.value : props.activeCountProp ?? 0));
+const canceledCount = computed(() =>
+  listMode.value === 'canceled' ? cases.value.length : (props.canceledCountProp ?? 0) + pendingRemoveCount.value,
+);
+
 const confirmDlgRef = ref<HTMLDialogElement | null>(null);
 const confirmTarget = ref<PromptCaseItem | null>(null);
 const removing = ref(false);
-let cleanupConfirm = () => {};
 
-const tags = computed(() => [...new Set(cases.value.map((c) => c.tag).filter(Boolean))]);
+const purgeDlgRef = ref<HTMLDialogElement | null>(null);
+const purgeTarget = ref<PromptCaseItem | null>(null);
+const purging = ref(false);
+
+let cleanupConfirm = () => {};
+let cleanupPurge = () => {};
 
 const filtered = computed(() => {
   const q = searchText.value.trim().toLowerCase();
   return cases.value.filter((c) => {
     if (repoFilter.value !== 'all' && c.repo !== repoFilter.value) return false;
-    if (tagFilter.value !== 'all' && c.tag !== tagFilter.value) return false;
-    if (onlyFavorites.value && !c.favoriteId) return false;
+    if (tagFilter.value !== 'all' && !c.tags.includes(tagFilter.value) && c.tag !== tagFilter.value) return false;
+    if (listMode.value === 'active' && onlyFavorites.value && !c.favoriteId) return false;
     if (q) {
-      const hay = `${c.repo} ${c.tag} ${c.title} ${c.summary} ${c.originalPrompt} ${c.improvedPrompt} ${c.outcome}`.toLowerCase();
+      const hay = `${c.repo} ${c.tags.join(' ')} ${c.tag} ${c.title} ${c.summary} ${c.originalPrompt} ${c.improvedPrompt} ${c.outcome}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   });
 });
 
-async function loadCases() {
+async function loadCases(clearPending = true) {
   loading.value = true;
   try {
-    const res = await api.getPromptCases(props.ownerId);
-    cases.value = res.items;
-    for (const k of Object.keys(pendingRemoved)) delete pendingRemoved[k];
-    activeId.value = cases.value[0]?.id || '';
+    const mode = props.isSelf && !props.trainingMode ? listMode.value : 'active';
+    listMode.value = mode;
+    const prevRemovedItems =
+      !clearPending && mode === 'active'
+        ? cases.value.filter((c) => Boolean(pendingRemoved[c.id]))
+        : [];
+    const res = await api.getPromptCases(props.ownerId, mode);
+    if (clearPending) {
+      for (const k of Object.keys(pendingRemoved)) delete pendingRemoved[k];
+      cases.value = res.items;
+    } else {
+      const existingIds = new Set(res.items.map((x) => x.id));
+      cases.value = [...res.items, ...prevRemovedItems.filter((x) => !existingIds.has(x.id))];
+    }
+    if (!activeId.value || !cases.value.some((x) => x.id === activeId.value)) {
+      activeId.value = cases.value[0]?.id || '';
+    }
   } finally {
     loading.value = false;
   }
 }
 
+function switchListMode(mode: PromptCaseStatus) {
+  if (listMode.value === mode) return;
+  listMode.value = mode;
+  loadCases(true);
+}
+
 function scrollToCase(id: string) {
   activeId.value = id;
+  if (typeof window !== 'undefined' && window.innerWidth <= 960) {
+    navCollapsed.value = true;
+  }
   const el = document.getElementById(`pr-${id}`);
   if (el) {
     el.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -312,8 +440,8 @@ async function doCopy(text: string) {
 
 function openNewCase() {
   emit('open-prompt-case-modal', {
-    tag: '实战精选',
-    repo: props.repos[0]?.id || 'general',
+    tags: [],
+    repo: 'general',
     isoWeek: '',
     anchorId: '',
     time: new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 16).replace('T', ' '),
@@ -323,6 +451,8 @@ function openNewCase() {
     originalPrompt: '',
     outcome: '',
     improvedPrompt: '',
+    attachments: [],
+    hallStatus: 'none',
   });
 }
 
@@ -330,6 +460,7 @@ function editCase(c: PromptCaseItem) {
   emit('open-prompt-case-modal', {
     id: c.id,
     tag: c.tag,
+    tags: [...c.tags],
     repo: c.repo,
     isoWeek: c.isoWeek,
     anchorId: c.anchorId,
@@ -340,6 +471,8 @@ function editCase(c: PromptCaseItem) {
     originalPrompt: c.originalPrompt,
     outcome: c.outcome,
     improvedPrompt: c.improvedPrompt,
+    attachments: [...(c.attachments || [])],
+    hallStatus: c.hallStatus,
   });
 }
 
@@ -357,10 +490,10 @@ async function confirmCancelNow() {
   if (!target) return;
   removing.value = true;
   try {
-    await api.deletePromptCase(target.id);
+    await api.cancelPromptCase(target.id);
     // Keep card visible until page refresh so user can undo accidental clicks!
     pendingRemoved[target.id] = true;
-    emit('toast', '⚠️ 已取消选入（刷新后将消失，刷新前可点击「撤销取消」恢复）');
+    emit('toast', '⚠️ 已取消选入（刷新后将移入「已取消」列表，刷新前可点击「撤销取消」恢复）');
     closeConfirm();
   } catch (err) {
     emit('toast', `取消选入失败：${err instanceof Error ? err.message : String(err)}`);
@@ -369,28 +502,62 @@ async function confirmCancelNow() {
   }
 }
 
-async function undoRemove(c: PromptCaseItem) {
+async function undoCancel(c: PromptCaseItem) {
   try {
-    await api.savePromptCase({
-      id: c.id,
-      curatedBatch: c.curatedBatch || 'user-curated',
-      tag: c.tag,
-      repo: c.repo,
-      isoWeek: c.isoWeek,
-      anchorId: c.anchorId,
-      time: c.time,
-      title: c.title,
-      summary: c.summary,
-      highlights: c.highlights,
-      originalPrompt: c.originalPrompt,
-      corrections: c.corrections,
-      outcome: c.outcome,
-      improvedPrompt: c.improvedPrompt,
-    });
+    await api.restorePromptCase(c.id);
     delete pendingRemoved[c.id];
-    emit('toast', '↩️ 已撤销取消，重新选入优秀提示词');
+    emit('toast', '↩️ 已撤销取消，恢复到优秀提示词列表');
   } catch (err) {
     emit('toast', `恢复失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function restoreCanceled(c: PromptCaseItem) {
+  try {
+    await api.restorePromptCase(c.id);
+    cases.value = cases.value.filter((x) => x.id !== c.id);
+    emit('mutated');
+    emit('toast', `↩️ 已恢复「${c.title}」到优秀提示词列表`);
+  } catch (err) {
+    emit('toast', `恢复失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function askPurgeCase(c: PromptCaseItem) {
+  purgeTarget.value = c;
+  purgeDlgRef.value?.showModal();
+}
+
+function closePurge() {
+  purgeDlgRef.value?.close();
+}
+
+async function confirmPurgeNow() {
+  const target = purgeTarget.value;
+  if (!target) return;
+  purging.value = true;
+  try {
+    await api.purgePromptCase(target.id);
+    cases.value = cases.value.filter((x) => x.id !== target.id);
+    emit('mutated');
+    emit('toast', `🗑️ 已彻底清除「${target.title}」`);
+    closePurge();
+  } catch (err) {
+    emit('toast', `清除失败：${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    purging.value = false;
+  }
+}
+
+async function applyHall(c: PromptCaseItem) {
+  try {
+    const updated = await api.applyPromptToHall(c.id);
+    const idx = cases.value.findIndex((x) => x.id === c.id);
+    if (idx >= 0) cases.value[idx] = updated;
+    emit('mutated');
+    emit('toast', '🏆 已提交上榜申请！等待管理员确认并评星级后即可登上团队黄金榜');
+  } catch (err) {
+    emit('toast', `申请上榜失败：${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -405,8 +572,8 @@ function onFavoriteClick(c: PromptCaseItem) {
     sourceId: c.id,
     repo: c.repo,
     isoWeek: c.isoWeek,
-    category: c.tag || '优秀提示词',
-    tags: [c.repo, c.tag],
+    category: c.tags[0] || c.tag || '优秀提示词',
+    tags: c.tags.length ? [...c.tags] : [c.repo],
     title: c.title,
     promptText: c.originalPrompt,
     improvedText: c.improvedPrompt,
@@ -416,8 +583,22 @@ function onFavoriteClick(c: PromptCaseItem) {
 
 onMounted(() => {
   if (confirmDlgRef.value) cleanupConfirm = attachDialogLightDismissFallback(confirmDlgRef.value);
-  loadCases();
+  if (purgeDlgRef.value) cleanupPurge = attachDialogLightDismissFallback(purgeDlgRef.value);
+  loadCases(true);
 });
-onBeforeUnmount(() => cleanupConfirm());
-watch(() => [props.refreshTick, props.ownerId], loadCases);
+onBeforeUnmount(() => {
+  cleanupConfirm();
+  cleanupPurge();
+});
+watch(() => props.ownerId, () => loadCases(true));
+watch(() => props.refreshTick, () => loadCases(false));
+watch(
+  () => props.trainingMode,
+  (tm) => {
+    if (tm && listMode.value === 'canceled') {
+      listMode.value = 'active';
+      loadCases(true);
+    }
+  },
+);
 </script>

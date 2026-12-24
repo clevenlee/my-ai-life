@@ -227,7 +227,7 @@ function openNewCustom() {
 
 function promoteToPromptCase(item: PromptFavoriteItem) {
   emit('open-prompt-case-modal', {
-    tag: item.category || '实战精选',
+    tags: [],
     repo: item.repo || 'general',
     isoWeek: item.isoWeek || '',
     anchorId: item.sourceType === 'timeline' && item.sourceId ? item.sourceId : '',
@@ -237,7 +237,9 @@ function promoteToPromptCase(item: PromptFavoriteItem) {
     highlights: item.tags.length ? [`标签：${item.tags.join(' / ')}`] : [],
     originalPrompt: item.promptText,
     outcome: item.note || '',
-    improvedPrompt: item.improvedText || item.promptText,
+    // Never auto-copy original prompt when improvedText is empty
+    improvedPrompt: item.improvedText || '',
+    attachments: [],
   });
 }
 

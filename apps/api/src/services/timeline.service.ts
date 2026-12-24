@@ -41,10 +41,10 @@ export function getTimelineByWeek(params: {
     favMap.set(r.source_id, r.id);
   }
 
-  // Curated prompt cases belonging to the viewed owner!
+  // Curated active prompt cases belonging to the viewed owner!
   const promptCaseMap = new Map<string, string>();
   for (const r of db
-    .prepare("SELECT id, anchor_id FROM prompt_cases WHERE owner_user_id = ? AND anchor_id != ''")
+    .prepare("SELECT id, anchor_id FROM prompt_cases WHERE owner_user_id = ? AND anchor_id != '' AND COALESCE(status, 'active') = 'active'")
     .all(params.ownerUserId) as { id: string; anchor_id: string }[]) {
     promptCaseMap.set(r.anchor_id, r.id);
   }

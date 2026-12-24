@@ -37,6 +37,9 @@
         <button class="main-tab" :class="{ active: activeTab === 'prompts' }" @click="activeTab = 'prompts'">
           ✨ 优秀提示词 <span class="tab-pill">{{ overview?.stats.promptCases ?? '-' }}</span>
         </button>
+        <button class="main-tab" :class="{ active: activeTab === 'hall' }" @click="activeTab = 'hall'">
+          🏆 团队黄金榜 <span class="tab-pill gold">{{ overview?.stats.teamHallCount ?? 0 }}</span>
+        </button>
         <button class="main-tab" :class="{ active: activeTab === 'favorites' }" @click="activeTab = 'favorites'">
           ⭐ 我的收藏 <span class="tab-pill gold">{{ overview?.stats.favoriteCount ?? 0 }}</span>
         </button>
@@ -47,6 +50,7 @@
           @click="activeTab = 'admin'"
         >
           🛠️ 管理后台
+          <span v-if="adminPendingCount > 0" class="tab-pill danger">{{ adminPendingCount }}</span>
         </button>
       </nav>
 
@@ -66,7 +70,7 @@
 
     <!-- Shared Viewing Banner -->
     <div
-      v-if="overview && !overview.ownerUser.isSelf && activeTab !== 'favorites' && activeTab !== 'admin'"
+      v-if="overview && !overview.ownerUser.isSelf && activeTab !== 'favorites' && activeTab !== 'hall' && activeTab !== 'admin'"
       style="background:#eff6ff;border-bottom:1px solid #bfdbfe;color:#1e40af;padding:8px 20px;font-size:12.5px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;"
     >
       <span>
@@ -76,7 +80,7 @@
     </div>
 
     <!-- Collapsible Hero -->
-    <section v-if="!heroCollapsed && overview && activeTab !== 'admin'" class="hero-wrap">
+    <section v-if="!heroCollapsed && overview && activeTab !== 'admin' && activeTab !== 'hall'" class="hero-wrap">
       <div class="hero-inner">
         <div class="hero-top">
           <div>
@@ -160,11 +164,24 @@
         :training-mode="trainingMode"
         :repos="overview.repos"
         :refresh-tick="refreshTick"
+        :active-count-prop="overview.stats.promptCases"
+        :canceled-count-prop="overview.stats.canceledPromptCases"
         @open-reader="openReader"
         @open-favorite-modal="openFavModal"
         @open-prompt-case-modal="openPromptCaseModal"
         @remove-favorite="removeFavorite"
         @jump-anchor="jumpToTimeline"
+        @mutated="onPromptCaseSaved"
+        @toast="showToast"
+      />
+
+      <TeamHallView
+        v-if="hallLoaded || activeTab === 'hall'"
+        v-show="activeTab === 'hall'"
+        :refresh-tick="refreshTick"
+        @open-reader="openReader"
+        @open-favorite-modal="openFavModal"
+        @remove-favorite="removeFavorite"
         @toast="showToast"
       />
 
@@ -239,12 +256,12 @@
       @toast="showToast"
     />
 
-    <div v-if="toastMsg" class="toast">{{ toastMsg }}</div>
+    <div ref="toastRef" popover="manual" class="toast" :class="{ visible: Boolean(toastMsg) }">{{ toastMsg }}</div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from 'vue';
+import { computed, onMounted, reactive, ref, watch } from 'vue';
 import type { AuthUser, OverviewResponse } from '@my-ai-life/shared';
 import { api, getStoredToken, setStoredToken } from './api/client';
 import AdminDashboardView from './components/AdminDashboardView.vue';
@@ -257,6 +274,7 @@ import PromptCaseModal, { type PromptCaseDraft } from './components/PromptCaseMo
 import PromptClinicView from './components/PromptClinicView.vue';
 import ReaderDialog from './components/ReaderDialog.vue';
 import ShareModal from './components/ShareModal.vue';
+import TeamHallView from './components/TeamHallView.vue';
 import UploadGuideModal from './components/UploadGuideModal.vue';
 import WechatModal from './components/WechatModal.vue';
 import WorkReviewView from './components/WorkReviewView.vue';
@@ -265,15 +283,20 @@ const authChecked = ref(false);
 const currentUser = ref<AuthUser | null>(null);
 const selectedOwnerId = ref('');
 
-const activeTab = ref<'review' | 'timeline' | 'efficiency' | 'prompts' | 'favorites' | 'admin'>('review');
+const activeTab = ref<'review' | 'timeline' | 'efficiency' | 'prompts' | 'hall' | 'favorites' | 'admin'>('review');
 const effLoaded = ref(false);
 const promptsLoaded = ref(false);
+const hallLoaded = ref(false);
 const favoritesLoaded = ref(false);
 const heroCollapsed = ref(false);
 const trainingMode = ref(false);
 const refreshTick = ref(0);
 const overview = ref<OverviewResponse | null>(null);
+const adminPendingCount = computed(
+  () => (overview.value?.stats.pendingUsersCount ?? 0) + (overview.value?.stats.pendingHallCount ?? 0),
+);
 const toastMsg = ref('');
+const toastRef = ref<HTMLElement | null>(null);
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
 const reader = reactive({ open: false, title: '', content: '' });
@@ -288,14 +311,34 @@ let jumpSeq = 0;
 watch(activeTab, (t) => {
   if (t === 'efficiency') effLoaded.value = true;
   if (t === 'prompts') promptsLoaded.value = true;
+  if (t === 'hall') hallLoaded.value = true;
   if (t === 'favorites') favoritesLoaded.value = true;
 });
 
 function showToast(msg: string) {
   toastMsg.value = msg;
+  try {
+    const el = toastRef.value as (HTMLElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
+    if (el?.showPopover) {
+      try {
+        el.hidePopover?.();
+      } catch {
+        // ignore if not open
+      }
+      el.showPopover();
+    }
+  } catch {
+    // fallback to fixed positioning
+  }
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     toastMsg.value = '';
+    try {
+      const el = toastRef.value as (HTMLElement & { hidePopover?: () => void }) | null;
+      el?.hidePopover?.();
+    } catch {
+      // ignore
+    }
   }, 3600);
 }
 

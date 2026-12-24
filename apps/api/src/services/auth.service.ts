@@ -135,13 +135,12 @@ export function logoutSession(token: string): void {
 }
 
 /**
- * Resolve authenticated user from `Authorization: Bearer <token>` header.
+ * Resolve authenticated user from `Authorization: Bearer <token>` header (or optional query token for media tags).
  */
-export function authenticateRequest(req: IncomingMessage): { token: string; user: AuthUser } | null {
+export function authenticateRequest(req: IncomingMessage, fallbackToken?: string): { token: string; user: AuthUser } | null {
   const authHeader = req.headers.authorization || '';
   const match = authHeader.match(/^Bearer\s+(.+)$/i);
-  if (!match) return null;
-  const token = match[1].trim();
+  const token = (match ? match[1] : fallbackToken || '').trim();
   if (!token) return null;
 
   const db = getDb();
