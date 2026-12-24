@@ -28,21 +28,39 @@
         </div>
       </div>
 
-      <!-- Fixed Multi-Select Scenario Tags -->
+      <!-- Managed Multi-Select Scenario & Platform (Harness) Tags -->
       <div class="field">
         <label>
-          场景分类标签 *（固定多选，至少选 1 项，已选 {{ form.tags.length }} 项）
+          🎯 场景分类标签 *（多选，至少选 1 项；已选 {{ form.tags.length }} 项）
         </label>
         <div class="tag-picker">
           <button
-            v-for="t in SCENARIO_TAGS"
-            :key="t"
+            v-for="t in visibleScenarioTags"
+            :key="t.id"
             type="button"
             class="tag-chip"
-            :class="{ selected: form.tags.includes(t) }"
-            @click="toggleTag(t)"
+            :class="{ selected: form.tags.includes(t.name), disabled: !t.enabled }"
+            @click="toggleTag(t.name)"
           >
-            {{ form.tags.includes(t) ? '✓ ' : '' }}{{ t }}
+            {{ form.tags.includes(t.name) ? '✓ ' : '' }}{{ t.name }}{{ !t.enabled ? ' (已禁用)' : '' }}
+          </button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label>
+          🤖 平台 / Harness 标签（来源为开发记录时自动识别主模型或 Orca，可随时修改）
+        </label>
+        <div class="tag-picker">
+          <button
+            v-for="t in visibleHarnessTags"
+            :key="t.id"
+            type="button"
+            class="tag-chip harness"
+            :class="{ selected: form.tags.includes(t.name), disabled: !t.enabled }"
+            @click="toggleTag(t.name)"
+          >
+            {{ form.tags.includes(t.name) ? '✓ ' : '' }}{{ t.name }}{{ !t.enabled ? ' (已禁用)' : '' }}
           </button>
         </div>
       </div>
@@ -138,13 +156,15 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import {
+  PROMPT_HARNESS_TAGS,
   PROMPT_SCENARIO_TAGS,
   type HallOfFameStatus,
   type ProjectMeta,
   type PromptAttachment,
   type PromptCaseItem,
+  type PromptTagItem,
 } from '@my-ai-life/shared';
 import { api, attachmentAuthUrl } from '../api/client';
 
@@ -166,8 +186,43 @@ export interface PromptCaseDraft {
   hallStatus?: HallOfFameStatus;
 }
 
-const SCENARIO_TAGS = PROMPT_SCENARIO_TAGS;
-const SCENARIO_SET = new Set<string>(PROMPT_SCENARIO_TAGS);
+const fallbackTags: PromptTagItem[] = [
+  ...PROMPT_SCENARIO_TAGS.map((name, i) => ({
+    id: `fb_sc_${i}`,
+    name,
+    groupType: 'scenario' as const,
+    enabled: true,
+    sortOrder: i,
+    createdAt: '',
+    updatedAt: '',
+  })),
+  ...PROMPT_HARNESS_TAGS.map((name, i) => ({
+    id: `fb_hr_${i}`,
+    name,
+    groupType: 'harness' as const,
+    enabled: true,
+    sortOrder: 100 + i,
+    createdAt: '',
+    updatedAt: '',
+  })),
+];
+const allTags = ref<PromptTagItem[]>(fallbackTags);
+
+async function loadPromptTags() {
+  try {
+    const res = await api.getPromptTags(true);
+    if (res.items.length) allTags.value = res.items;
+  } catch {
+    // fallback to built-in defaults
+  }
+}
+
+const visibleScenarioTags = computed(() =>
+  allTags.value.filter((t) => t.groupType === 'scenario' && (t.enabled || form.tags.includes(t.name))),
+);
+const visibleHarnessTags = computed(() =>
+  allTags.value.filter((t) => t.groupType === 'harness' && (t.enabled || form.tags.includes(t.name))),
+);
 
 const props = defineProps<{
   open: boolean;
@@ -223,12 +278,14 @@ watch(
   () => [props.open, props.draft] as const,
   ([isOpen, draft]) => {
     const el = dlgRef.value;
+    if (isOpen) loadPromptTags();
     if (draft) {
       formError.value = '';
       form.id = draft.id;
-      const validTags = (draft.tags || []).filter((t) => SCENARIO_SET.has(t));
-      if (!validTags.length && draft.tag && SCENARIO_SET.has(draft.tag)) validTags.push(draft.tag);
-      form.tags = validTags;
+      const validSet = new Set(allTags.value.map((t) => t.name));
+      const validTags = (draft.tags || []).filter((t) => validSet.has(t));
+      if (!validTags.length && draft.tag && validSet.has(draft.tag)) validTags.push(draft.tag);
+      form.tags = [...new Set(validTags)];
       form.repo = draft.repo || 'general';
       form.isoWeek = draft.isoWeek || '';
       form.anchorId = draft.anchorId || '';

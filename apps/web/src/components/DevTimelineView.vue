@@ -53,6 +53,15 @@
         </label>
         <button class="btn" @click="setAllOrca(true)">展开 Orca</button>
         <button class="btn" @click="setAllOrca(false)">折叠 Orca</button>
+        <button
+          v-if="!trainingMode"
+          class="btn"
+          :class="{ 'btn-primary': selectMode }"
+          title="勾选多条提示词，合并为 1 条提示词组进行优秀提示词选入、收藏或申请上榜"
+          @click="toggleSelectMode"
+        >
+          {{ selectMode ? `☑️ 退出多选 (${selectedIds.length})` : '☑️ 多选合并提示词' }}
+        </button>
         <button v-if="!trainingMode && isSelf" class="btn btn-primary" @click="$emit('open-wechat-modal')">+ 补录微信/人工节点</button>
         <span style="margin-left:auto;font-size:12px;color:var(--subtle);">
           {{ currentWeek }} · 右侧 {{ nodes.length }} 节点
@@ -110,13 +119,21 @@
             <article
               :id="`card-${n.id}`"
               class="card"
-              :class="{ 'minor-card': n.importance === 'minor', flash: flashedId === n.id }"
+              :class="{ 'minor-card': n.importance === 'minor', flash: flashedId === n.id, 'selected-card': isSelected(n.id) }"
             >
               <div
                 class="card-head"
                 :class="n.kind === 'human_external' ? 'wechat' : n.agent === 'codex' ? 'codex' : 'agy'"
               >
                 <div class="card-title-row">
+                  <label
+                    v-if="selectMode && n.kind === 'human_ai'"
+                    class="card-select-chk"
+                    @click.stop
+                  >
+                    <input type="checkbox" :checked="isSelected(n.id)" @change="toggleSelectNode(n.id)" />
+                    <span>选入合并</span>
+                  </label>
                   <span v-if="n.kind === 'human_external'" class="badge b-wechat">💬 微信/人工里程碑</span>
                   <span v-else-if="n.agent === 'codex'" class="badge b-codex">
                     {{ n.mode === 'orca_coordinator' ? '🧠 Codex 协调决策' : n.mode === 'subagent' ? '👥 Codex 子智能体' : '⚡ Codex 直出' }}
@@ -258,6 +275,22 @@
         </template>
       </section>
     </div>
+    <!-- Sticky Floating Batch Merge Dock -->
+    <div v-if="selectMode && selectedIds.length > 0 && !trainingMode" class="batch-dock">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <span style="font-weight:800;font-size:13.5px;">🧩 已勾选 {{ selectedIds.length }} 条提示词</span>
+        <span style="font-size:12px;color:#cbd5e1;">将按时间顺序合成为 1 条提示词组记录（可在弹窗中微调并申请上榜）</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button v-if="isSelf" class="btn btn-primary" @click="mergeSelectedToPromptCase">
+          ✨ 合并选入优秀提示词（1条）
+        </button>
+        <button class="btn btn-fav" @click="mergeSelectedToFavorite">
+          ⭐ 合并收藏（1条）
+        </button>
+        <button class="btn" @click="clearSelection">清空</button>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -266,6 +299,7 @@ import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
 import type { ProjectMeta, TimelineNode, WeekMeta } from '@my-ai-life/shared';
 import { api } from '../api/client';
 import { copyToClipboard, fmtChars } from '../utils/format';
+import { detectHarnessTags, mergeTimelineNodesToGroup } from '../utils/harness';
 import type { FavoriteDraft } from './FavoriteModal.vue';
 import type { PromptCaseDraft } from './PromptCaseModal.vue';
 
@@ -303,6 +337,74 @@ const flashedId = ref('');
 
 const expandedOutputs = reactive<Record<string, boolean>>({});
 const openOrca = reactive<Record<string, boolean>>({});
+const selectMode = ref(false);
+const selectedMap = reactive<Record<string, TimelineNode>>({});
+const selectedIds = computed(() => Object.keys(selectedMap));
+
+function isSelected(id: string): boolean {
+  return Boolean(selectedMap[id]);
+}
+
+function toggleSelectMode() {
+  selectMode.value = !selectMode.value;
+  if (!selectMode.value) clearSelection();
+}
+
+function toggleSelectNode(id: string) {
+  if (selectedMap[id]) {
+    delete selectedMap[id];
+  } else {
+    const found = nodes.value.find((n) => n.id === id);
+    if (found) selectedMap[id] = found;
+  }
+}
+
+function clearSelection() {
+  for (const k of Object.keys(selectedMap)) delete selectedMap[k];
+}
+
+function mergeSelectedToPromptCase() {
+  const list = Object.values(selectedMap);
+  if (!list.length) return;
+  const merged = mergeTimelineNodesToGroup(list);
+  emit('open-prompt-case-modal', {
+    tags: merged.tags,
+    repo: merged.repo,
+    isoWeek: merged.isoWeek,
+    anchorId: merged.anchorId,
+    time: merged.time,
+    title: merged.title,
+    summary: merged.summary,
+    highlights: list.length > 1 ? [`由 ${list.length} 条连续提示词合并组成的实战提示词组`] : [],
+    originalPrompt: merged.originalPrompt,
+    outcome: '',
+    improvedPrompt: '',
+    attachments: [],
+  });
+  clearSelection();
+  selectMode.value = false;
+}
+
+function mergeSelectedToFavorite() {
+  const list = Object.values(selectedMap);
+  if (!list.length) return;
+  const merged = mergeTimelineNodesToGroup(list);
+  emit('open-favorite-modal', {
+    sourceOwnerId: props.ownerId,
+    sourceType: 'custom',
+    sourceId: null,
+    repo: merged.repo,
+    isoWeek: merged.isoWeek || null,
+    category: '提示词组模板',
+    tags: merged.tags,
+    title: merged.title,
+    promptText: merged.originalPrompt,
+    improvedText: '',
+    note: merged.summary,
+  });
+  clearSelection();
+  selectMode.value = false;
+}
 
 const navNodes = computed(() => nodes.value.filter((n) => showMinor.value || n.importance === 'major'));
 const minorHiddenCount = computed(() => nodes.value.length - navNodes.value.length);
@@ -380,9 +482,10 @@ async function doCopy(text: string) {
 }
 
 function onSelectPromptCaseClick(n: TimelineNode) {
+  const harnessTags = detectHarnessTags(n);
   emit('open-prompt-case-modal', {
     id: n.promptCaseId || undefined,
-    tags: n.orcaChildren.length ? ['架构设计和优化', '全栈开发'] : ['功能开发'],
+    tags: [...harnessTags],
     repo: n.repo,
     isoWeek: n.isoWeek,
     anchorId: n.id,

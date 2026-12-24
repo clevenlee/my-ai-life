@@ -179,7 +179,29 @@ export const PROMPT_SCENARIO_TAGS = [
   '视频制作',
 ] as const;
 
+export const PROMPT_HARNESS_TAGS = [
+  'Codex',
+  'Antigravity',
+  'Orca',
+  'Claude Code',
+  'WorkBuddy',
+  'DeepSeek Harness',
+  '豆包工作',
+] as const;
+
 export type PromptScenarioTag = (typeof PROMPT_SCENARIO_TAGS)[number];
+export type PromptHarnessTag = (typeof PROMPT_HARNESS_TAGS)[number];
+export type PromptTagGroup = 'scenario' | 'harness';
+
+export interface PromptTagItem {
+  id: string;
+  name: string;
+  groupType: PromptTagGroup;
+  enabled: boolean;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface PromptAttachment {
   id: string;

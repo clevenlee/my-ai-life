@@ -7,8 +7,13 @@
         </button>
 
         <select v-model="tagFilter" class="ctrl">
-          <option value="all">全部场景分类 (13项)</option>
-          <option v-for="t in SCENARIO_TAGS" :key="t" :value="t">{{ t }}</option>
+          <option value="all">全部标签（场景 / 平台）</option>
+          <optgroup label="🎯 场景分类">
+            <option v-for="t in scenarioTags" :key="t.id" :value="t.name">{{ t.name }}{{ !t.enabled ? ' (已禁用)' : '' }}</option>
+          </optgroup>
+          <optgroup label="🤖 平台 / Harness">
+            <option v-for="t in harnessTags" :key="t.id" :value="t.name">{{ t.name }}{{ !t.enabled ? ' (已禁用)' : '' }}</option>
+          </optgroup>
         </select>
 
         <select v-model="starFilter" class="ctrl">
@@ -174,14 +179,25 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
-import { PROMPT_SCENARIO_TAGS, type PromptCaseItem } from '@my-ai-life/shared';
+import type { PromptCaseItem, PromptTagItem } from '@my-ai-life/shared';
 import { api } from '../api/client';
 import { copyToClipboard, fmtChars } from '../utils/format';
 import AttachmentGallery from './AttachmentGallery.vue';
 import type { FavoriteDraft } from './FavoriteModal.vue';
 import MarkdownBlock from './MarkdownBlock.vue';
 
-const SCENARIO_TAGS = PROMPT_SCENARIO_TAGS;
+const allTags = ref<PromptTagItem[]>([]);
+const scenarioTags = computed(() => allTags.value.filter((t) => t.groupType === 'scenario'));
+const harnessTags = computed(() => allTags.value.filter((t) => t.groupType === 'harness'));
+
+async function loadTags() {
+  try {
+    const res = await api.getPromptTags(true);
+    allTags.value = res.items;
+  } catch {
+    // ignore
+  }
+}
 
 const props = defineProps<{
   refreshTick: number;
@@ -280,6 +296,9 @@ function onFavoriteClick(c: PromptCaseItem) {
   });
 }
 
-onMounted(loadHall);
+onMounted(() => {
+  loadTags();
+  loadHall();
+});
 watch(() => props.refreshTick, loadHall);
 </script>

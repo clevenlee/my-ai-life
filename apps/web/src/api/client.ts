@@ -6,6 +6,8 @@ import type {
   PromptCaseItem,
   PromptCaseStatus,
   PromptFavoriteItem,
+  PromptTagGroup,
+  PromptTagItem,
   SharePeer,
   TimelineNode,
   UserIngestDevice,
@@ -168,6 +170,9 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  getPromptTags: (includeDisabled = true) =>
+    req<{ items: PromptTagItem[] }>(`/api/prompt-tags${includeDisabled ? '' : '?includeDisabled=0'}`),
+
   getTeamHallPrompts: () => req<{ items: PromptCaseItem[] }>('/api/prompts/hall'),
 
   getPromptCases: (ownerId?: string, status: PromptCaseStatus = 'active') => {
@@ -275,6 +280,18 @@ export const api = {
     req<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(userId)}/role`, {
       method: 'POST',
       body: JSON.stringify({ role }),
+    }),
+
+  adminCreatePromptTag: (payload: { name: string; groupType: PromptTagGroup }) =>
+    req<{ item: PromptTagItem }>('/api/admin/prompt-tags', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  adminUpdatePromptTag: (id: string, payload: { name?: string; groupType?: PromptTagGroup; enabled?: boolean }) =>
+    req<{ item: PromptTagItem }>(`/api/admin/prompt-tags/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
     }),
 
   adminReviewPromptHall: (

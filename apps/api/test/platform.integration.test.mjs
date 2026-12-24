@@ -20,12 +20,15 @@ const {
   cancelPromptCase,
   createOrUpdateFavorite,
   createOrUpdatePromptCase,
+  createPromptTag,
   deletePromptCase,
   listFavorites,
   listPromptCases,
+  listPromptTags,
   listTeamHallPromptCases,
   restorePromptCase,
   reviewPromptCaseHall,
+  updatePromptTag,
 } = await import('../src/services/prompts.service.ts');
 const { getAttachmentFile, saveUploadedAttachment } = await import('../src/services/attachment.service.ts');
 const { getIngestWatermark, MachineMismatchError, pushIncrementalIngest } = await import('../src/services/ingest.service.ts');
@@ -80,7 +83,14 @@ test('Full multi-user auth, admin approval, sharing isolation, personal favorite
   assert.equal(listFavorites(aliceLogin.user.id).length, 1);
   assert.equal(listFavorites(aliceLogin.user.id)[0].title, 'Alice Own Prompt');
 
-  // 5b. User self-curation + empty improvedPrompt + fixed multi-select tags + soft-cancel/restore/purge + Team Hall of Fame
+  // 5b. Managed prompt tags (create, rename propagation, disable; harness tags pre-seeded)
+  const initialTags = listPromptTags(true);
+  assert.ok(initialTags.some((t) => t.name === 'Codex' && t.groupType === 'harness'));
+  assert.ok(initialTags.some((t) => t.name === 'Orca' && t.groupType === 'harness'));
+  const customTag = createPromptTag({ name: '需求评审', groupType: 'scenario' });
+  assert.equal(customTag.enabled, true);
+
+  // User self-curation + empty improvedPrompt + fixed multi-select tags + soft-cancel/restore/purge + Team Hall of Fame
   const att = saveUploadedAttachment(adminLogin.user.id, {
     fileName: 'diagram.png',
     mimeType: 'image/png',
@@ -91,7 +101,7 @@ test('Full multi-user auth, admin approval, sharing isolation, personal favorite
 
   const createdCase = createOrUpdatePromptCase(adminLogin.user.id, {
     repo: 'demo-app',
-    tags: ['架构设计和优化', 'Java后端开发'],
+    tags: ['架构设计和优化', 'Orca', '需求评审'],
     anchorId: 'cod:secret-turn-1',
     isoWeek: '2026-W51',
     title: 'Admin 精选分享提示词',
@@ -101,7 +111,12 @@ test('Full multi-user auth, admin approval, sharing isolation, personal favorite
     attachments: [att],
   });
   assert.equal(createdCase.improvedPrompt, '');
-  assert.deepEqual(createdCase.tags, ['架构设计和优化', 'Java后端开发']);
+  assert.deepEqual(createdCase.tags, ['架构设计和优化', 'Orca', '需求评审']);
+  // Rename tag -> propagates to existing prompt_cases; disable tag -> hides from enabled-only list
+  updatePromptTag(customTag.id, { name: '需求与方案评审', enabled: false });
+  assert.equal(listPromptTags(false).some((t) => t.id === customTag.id), false);
+  const afterRename = listPromptCases(adminLogin.user.id, adminLogin.user.id, 'active').find((c) => c.id === createdCase.id);
+  assert.ok(afterRename?.tags.includes('需求与方案评审'));
   assert.equal(createdCase.attachments.length, 1);
   assert.equal(listPromptCases(aliceLogin.user.id, adminLogin.user.id).length, 1);
 

@@ -388,6 +388,27 @@ dialog.native-dialog::backdrop {
 }
 .tag-chip:hover { border-color: #2563eb; color: #1d4ed8; background: #eff6ff; }
 .tag-chip.selected { background: #1d4ed8; color: #fff; border-color: #1d4ed8; box-shadow: 0 1px 4px rgba(29, 78, 216, 0.25); }
+.tag-chip.harness { border-color: #c4b5fd; color: #5b21b6; background: #f5f3ff; }
+.tag-chip.harness:hover { border-color: #7c3aed; background: #ede9fe; }
+.tag-chip.harness.selected { background: #7c3aed; color: #fff; border-color: #7c3aed; }
+.tag-chip.disabled { opacity: 0.6; border-style: dashed; }
+
+/* ===== Multi-Select Prompt Merge Dock ===== */
+.card.selected-card { border-color: #2563eb; box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.22); }
+.card-select-chk {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 700;
+  color: #1d4ed8; background: #fff; border: 1px solid #93c5fd; padding: 2px 8px;
+  border-radius: 6px; cursor: pointer; user-select: none;
+}
+.card-select-chk input { accent-color: #1d4ed8; cursor: pointer; }
+.batch-dock {
+  position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 90;
+  width: min(880px, 94vw);
+  background: rgba(15, 23, 42, 0.96); color: #f8fafc; backdrop-filter: blur(10px);
+  border: 1px solid #334155; border-radius: 14px; padding: 12px 18px;
+  box-shadow: 0 18px 46px rgba(15, 23, 42, 0.35);
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
 
 /* ===== Markdown Renderer ===== */
 .msg-content.md-container { white-space: normal; }

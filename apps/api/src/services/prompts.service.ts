@@ -1,22 +1,136 @@
 import crypto from 'node:crypto';
 import {
-  PROMPT_SCENARIO_TAGS,
   type HallOfFameStatus,
   type PromptAttachment,
   type PromptCaseItem,
   type PromptCaseStatus,
   type PromptCorrection,
   type PromptFavoriteItem,
+  type PromptTagGroup,
+  type PromptTagItem,
 } from '@my-ai-life/shared';
 import { getDb, nowCnStr, parseJsonSafe } from '../db/sqlite.ts';
 
-const VALID_SCENARIO_TAG_SET = new Set<string>(PROMPT_SCENARIO_TAGS);
+export function listPromptTags(includeDisabled = true): PromptTagItem[] {
+  const db = getDb();
+  const sql = includeDisabled
+    ? 'SELECT * FROM prompt_tags ORDER BY CASE group_type WHEN \'scenario\' THEN 0 ELSE 1 END, sort_order ASC, id ASC'
+    : "SELECT * FROM prompt_tags WHERE enabled = 1 ORDER BY CASE group_type WHEN 'scenario' THEN 0 ELSE 1 END, sort_order ASC, id ASC";
+  const rows = db.prepare(sql).all() as Record<string, unknown>[];
+  return rows.map((r) => ({
+    id: String(r.id),
+    name: String(r.name),
+    groupType: (r.group_type === 'harness' ? 'harness' : 'scenario') as PromptTagGroup,
+    enabled: Boolean(r.enabled),
+    sortOrder: Number(r.sort_order || 100),
+    createdAt: String(r.created_at || ''),
+    updatedAt: String(r.updated_at || ''),
+  }));
+}
 
-function normalizeScenarioTags(tags?: string[], fallbackTag?: string): string[] {
+export function createPromptTag(input: { name: string; groupType?: PromptTagGroup }): PromptTagItem {
+  const db = getDb();
+  const name = input.name.trim();
+  if (!name || name.length > 32) throw new Error('标签名称需为 1~32 个字符');
+  const dup = db.prepare('SELECT id FROM prompt_tags WHERE name = ?').get(name) as { id?: string } | undefined;
+  if (dup?.id) throw new Error(`标签「${name}」已存在`);
+
+  const groupType: PromptTagGroup = input.groupType === 'harness' ? 'harness' : 'scenario';
+  const maxSortRow = db
+    .prepare('SELECT MAX(sort_order) as m FROM prompt_tags WHERE group_type = ?')
+    .get(groupType) as { m?: number } | undefined;
+  const sortOrder = maxSortRow?.m != null ? Number(maxSortRow.m) + 1 : groupType === 'harness' ? 120 : 20;
+  const id = `tag_${crypto.randomBytes(5).toString('hex')}`;
+  const ts = nowCnStr();
+
+  db.prepare(
+    `INSERT INTO prompt_tags(id, name, group_type, enabled, sort_order, created_at, updated_at)
+     VALUES (?, ?, ?, 1, ?, ?, ?)`,
+  ).run(id, name, groupType, sortOrder, ts, ts);
+
+  return listPromptTags(true).find((t) => t.id === id)!;
+}
+
+/**
+ * Edit a prompt tag's name, groupType, or enabled flag.
+ * Tags can NEVER be deleted (only disabled) to preserve historical prompt references.
+ */
+export function updatePromptTag(
+  id: string,
+  input: { name?: string; groupType?: PromptTagGroup; enabled?: boolean },
+): PromptTagItem {
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM prompt_tags WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  if (!existing) throw new Error('找不到该标签');
+
+  const oldName = String(existing.name);
+  const nextName = input.name !== undefined ? input.name.trim() : oldName;
+  if (!nextName || nextName.length > 32) throw new Error('标签名称需为 1~32 个字符');
+  if (nextName !== oldName) {
+    const dup = db.prepare('SELECT id FROM prompt_tags WHERE name = ? AND id != ?').get(nextName, id) as
+      | { id?: string }
+      | undefined;
+    if (dup?.id) throw new Error(`标签「${nextName}」已存在`);
+  }
+
+  const nextGroup: PromptTagGroup =
+    input.groupType === 'harness' || input.groupType === 'scenario'
+      ? input.groupType
+      : existing.group_type === 'harness'
+        ? 'harness'
+        : 'scenario';
+  const nextEnabled = input.enabled !== undefined ? (input.enabled ? 1 : 0) : Number(existing.enabled ?? 1);
+  const ts = nowCnStr();
+
+  db.exec('BEGIN TRANSACTION;');
+  try {
+    db.prepare('UPDATE prompt_tags SET name = ?, group_type = ?, enabled = ?, updated_at = ? WHERE id = ?').run(
+      nextName,
+      nextGroup,
+      nextEnabled,
+      ts,
+      id,
+    );
+
+    // Propagate rename to existing prompt_cases so historical references stay consistent
+    if (nextName !== oldName) {
+      const cases = db.prepare('SELECT id, tag, tags_json FROM prompt_cases').all() as {
+        id: string;
+        tag: string;
+        tags_json: string;
+      }[];
+      const upd = db.prepare('UPDATE prompt_cases SET tag = ?, tags_json = ? WHERE id = ?');
+      for (const c of cases) {
+        const arr = parseJsonSafe<string[]>(c.tags_json, []);
+        let changed = false;
+        const nextArr = arr.map((t) => {
+          if (t === oldName) {
+            changed = true;
+            return nextName;
+          }
+          return t;
+        });
+        const nextPrimary = c.tag === oldName ? nextName : c.tag;
+        if (changed || nextPrimary !== c.tag) {
+          upd.run(nextPrimary, JSON.stringify([...new Set(nextArr)]), c.id);
+        }
+      }
+    }
+    db.exec('COMMIT;');
+  } catch (e) {
+    db.exec('ROLLBACK;');
+    throw e;
+  }
+
+  return listPromptTags(true).find((t) => t.id === id)!;
+}
+
+function normalizePromptTags(tags?: string[], fallbackTag?: string): string[] {
+  const validSet = new Set(listPromptTags(true).map((t) => t.name));
   const raw = Array.isArray(tags) ? tags : [];
-  const valid = raw.map((t) => String(t).trim()).filter((t) => VALID_SCENARIO_TAG_SET.has(t));
+  const valid = raw.map((t) => String(t).trim()).filter((t) => validSet.has(t));
   if (valid.length) return [...new Set(valid)];
-  if (fallbackTag && VALID_SCENARIO_TAG_SET.has(fallbackTag.trim())) {
+  if (fallbackTag && validSet.has(fallbackTag.trim())) {
     return [fallbackTag.trim()];
   }
   return [];
@@ -182,7 +296,7 @@ export function createOrUpdatePromptCase(
       .get(ownerUserId, anchorId) as Record<string, unknown> | undefined;
   }
 
-  const normalizedTags = normalizeScenarioTags(input.tags, input.tag);
+  const normalizedTags = normalizePromptTags(input.tags, input.tag);
   const primaryTag = normalizedTags[0] || (input.tag || '').trim() || (existing ? String(existing.tag || '') : '') || '功能开发';
   const tagsToStore = normalizedTags.length
     ? normalizedTags

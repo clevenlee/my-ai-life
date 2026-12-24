@@ -177,6 +177,87 @@
         </div>
       </div>
 
+      <!-- Managed Prompt Tags (Editable & Disable-able, NEVER Deletable) -->
+      <div class="panel" style="border-top:4px solid #2563eb;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+          <div>
+            <h3 style="margin:0;font-size:15.5px;font-weight:800;">🏷️ 提示词标签管理（可新增 / 编辑 / 禁用，不可删除）</h3>
+            <p style="margin:3px 0 0;font-size:12.5px;color:var(--muted);">
+              包含「场景分类」与「平台 / Harness」两类标签。修改名称将自动同步历史提示词；禁用后新选入时不再展示，历史记录保留显示。
+            </p>
+          </div>
+          <form style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;" @submit.prevent="addPromptTag">
+            <input v-model="newTagName" class="ctrl" style="width:170px;" placeholder="新标签名称..." required />
+            <select v-model="newTagGroup" class="ctrl">
+              <option value="scenario">🎯 场景分类</option>
+              <option value="harness">🤖 平台 / Harness</option>
+            </select>
+            <button type="submit" class="btn btn-primary" :disabled="savingTag">+ 新增标签</button>
+          </form>
+        </div>
+
+        <div class="tbl-wrap">
+          <table class="data-tbl">
+            <thead>
+              <tr>
+                <th>标签名称</th>
+                <th>所属分组</th>
+                <th>状态</th>
+                <th>管理操作（仅编辑 / 启停，不可删除）</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="t in promptTags" :key="t.id" :style="!t.enabled ? 'opacity:0.62;background:#f8fafc;' : ''">
+                <td>
+                  <template v-if="editingTagId === t.id">
+                    <input v-model="editingTagName" class="ctrl" style="width:180px;" />
+                  </template>
+                  <template v-else>
+                    <strong>{{ t.name }}</strong>
+                  </template>
+                </td>
+                <td>
+                  <template v-if="editingTagId === t.id">
+                    <select v-model="editingTagGroup" class="ctrl">
+                      <option value="scenario">🎯 场景分类</option>
+                      <option value="harness">🤖 平台 / Harness</option>
+                    </select>
+                  </template>
+                  <template v-else>
+                    <span class="badge" :class="t.groupType === 'harness' ? 'b-agy' : 'b-codex'">
+                      {{ t.groupType === 'harness' ? '🤖 平台 / Harness' : '🎯 场景分类' }}
+                    </span>
+                  </template>
+                </td>
+                <td>
+                  <span class="badge" :class="t.enabled ? 'b-good' : 'b-muted'">
+                    {{ t.enabled ? '已启用' : '已禁用' }}
+                  </span>
+                </td>
+                <td>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <template v-if="editingTagId === t.id">
+                      <button class="btn btn-sm btn-primary" @click="saveEditTag(t.id)">💾 保存</button>
+                      <button class="btn btn-sm" @click="editingTagId = ''">取消</button>
+                    </template>
+                    <template v-else>
+                      <button class="btn btn-sm" @click="startEditTag(t)">✏️ 编辑</button>
+                      <button
+                        class="btn btn-sm"
+                        :class="t.enabled ? 'btn-danger' : 'btn-primary'"
+                        @click="toggleTagEnabled(t)"
+                      >
+                        {{ t.enabled ? '🚫 禁用' : '✅ 启用' }}
+                      </button>
+                    </template>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
       <!-- User Approval & Role Management Table -->
       <div class="panel">
         <h3 style="margin:0 0 10px;font-size:15px;font-weight:800;">👥 用户审批、管理员权限与活跃统计</h3>
@@ -297,7 +378,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
-import type { AdminDashboardResponse, PromptCaseItem, UserRole, UserStatus } from '@my-ai-life/shared';
+import type { AdminDashboardResponse, PromptCaseItem, PromptTagGroup, PromptTagItem, UserRole, UserStatus } from '@my-ai-life/shared';
 import { api } from '../api/client';
 import { copyToClipboard } from '../utils/format';
 import AttachmentGallery from './AttachmentGallery.vue';
@@ -316,6 +397,66 @@ const expandedHall = reactive<Record<string, boolean>>({});
 const fullPreview = reactive<Record<string, boolean>>({});
 const reviewStars = reactive<Record<string, number>>({});
 const reviewNotes = reactive<Record<string, string>>({});
+
+const promptTags = ref<PromptTagItem[]>([]);
+const newTagName = ref('');
+const newTagGroup = ref<PromptTagGroup>('scenario');
+const savingTag = ref(false);
+const editingTagId = ref('');
+const editingTagName = ref('');
+const editingTagGroup = ref<PromptTagGroup>('scenario');
+
+async function loadPromptTags() {
+  try {
+    const res = await api.getPromptTags(true);
+    promptTags.value = res.items;
+  } catch {
+    // ignore
+  }
+}
+
+async function addPromptTag() {
+  if (!newTagName.value.trim()) return;
+  savingTag.value = true;
+  try {
+    await api.adminCreatePromptTag({ name: newTagName.value.trim(), groupType: newTagGroup.value });
+    newTagName.value = '';
+    await loadPromptTags();
+    emit('toast', '✅ 已新增提示词标签');
+  } catch (err) {
+    emit('toast', `新增失败：${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    savingTag.value = false;
+  }
+}
+
+function startEditTag(t: PromptTagItem) {
+  editingTagId.value = t.id;
+  editingTagName.value = t.name;
+  editingTagGroup.value = t.groupType;
+}
+
+async function saveEditTag(id: string) {
+  if (!editingTagName.value.trim()) return;
+  try {
+    await api.adminUpdatePromptTag(id, { name: editingTagName.value.trim(), groupType: editingTagGroup.value });
+    editingTagId.value = '';
+    await loadPromptTags();
+    emit('toast', '✅ 标签已更新（已同步历史提示词）');
+  } catch (err) {
+    emit('toast', `更新失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function toggleTagEnabled(t: PromptTagItem) {
+  try {
+    await api.adminUpdatePromptTag(t.id, { enabled: !t.enabled });
+    await loadPromptTags();
+    emit('toast', t.enabled ? `🚫 已禁用标签「${t.name}」` : `✅ 已重新启用标签「${t.name}」`);
+  } catch (err) {
+    emit('toast', `操作失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
 
 const filteredHallApps = computed(() => {
   const list = dash.value?.hallApplications || [];
@@ -422,5 +563,8 @@ async function runLocalSync(rebuild: boolean) {
   }
 }
 
-onMounted(loadDashboard);
+onMounted(() => {
+  loadDashboard();
+  loadPromptTags();
+});
 </script>

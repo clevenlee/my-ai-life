@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { URL } from 'node:url';
-import type { PromptAttachment, UserRole, UserStatus } from '@my-ai-life/shared';
+import type { PromptAttachment, PromptTagGroup, UserRole, UserStatus } from '@my-ai-life/shared';
 import { ROOT_DIR } from '../db/sqlite.ts';
 import { getAdminDashboard, resetUserPassword, setUserRole, setUserStatus } from '../services/admin.service.ts';
 import { getAttachmentFile, saveUploadedAttachment } from '../services/attachment.service.ts';
@@ -37,13 +37,16 @@ import {
   cancelPromptCase,
   createOrUpdateFavorite,
   createOrUpdatePromptCase,
+  createPromptTag,
   deleteFavorite,
   deletePromptCase,
   listFavorites,
   listPromptCases,
+  listPromptTags,
   listTeamHallPromptCases,
   restorePromptCase,
   reviewPromptCaseHall,
+  updatePromptTag,
 } from '../services/prompts.service.ts';
 import { getWorkReview } from '../services/review.service.ts';
 import { listSharePeers, updateMyShares } from '../services/share.service.ts';
@@ -400,6 +403,13 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       return true;
     }
 
+    // Managed Prompt Tags (all authenticated users can read; admins can create/edit/disable, NEVER delete)
+    if (method === 'GET' && pathname === '/api/prompt-tags') {
+      const includeDisabled = url.searchParams.get('includeDisabled') !== '0';
+      sendJson(res, 200, { items: listPromptTags(includeDisabled) });
+      return true;
+    }
+
     // Team Hall of Fame (ALL authenticated users can view!)
     if (method === 'GET' && pathname === '/api/prompts/hall') {
       recordUsage(user.id, 'team_hall', pathname);
@@ -671,6 +681,30 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         }
         setUserRole(targetId, body.role);
         sendJson(res, 200, { ok: true, id: targetId, role: body.role });
+        return true;
+      }
+
+      if (method === 'POST' && pathname === '/api/admin/prompt-tags') {
+        const body = await readJsonBody<{ name?: string; groupType?: PromptTagGroup }>(req);
+        if (!body.name?.trim()) {
+          sendJson(res, 400, { error: '请填写标签名称' });
+          return true;
+        }
+        const created = createPromptTag({ name: body.name, groupType: body.groupType });
+        sendJson(res, 201, { item: created });
+        return true;
+      }
+
+      const tagPutMatch = pathname.match(/^\/api\/admin\/prompt-tags\/([^/]+)$/);
+      if (method === 'PUT' && tagPutMatch) {
+        const tagId = decodeURIComponent(tagPutMatch[1]);
+        const body = await readJsonBody<{ name?: string; groupType?: PromptTagGroup; enabled?: boolean }>(req);
+        const updated = updatePromptTag(tagId, {
+          name: body.name,
+          groupType: body.groupType,
+          enabled: body.enabled,
+        });
+        sendJson(res, 200, { item: updated });
         return true;
       }
 

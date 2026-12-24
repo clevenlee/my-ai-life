@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { PROMPT_HARNESS_TAGS, PROMPT_SCENARIO_TAGS } from '@my-ai-life/shared';
 import { getAppConfig, ROOT_DIR } from '../config/env.ts';
 import { generateReadablePassword, generateToken, hashPassword } from '../utils/crypto.ts';
 
@@ -229,6 +230,20 @@ function ensureDefaultDevices(db: DatabaseSync): void {
   }
 }
 
+function ensureDefaultPromptTags(db: DatabaseSync): void {
+  const ts = nowCnStr();
+  const ins = db.prepare(
+    `INSERT OR IGNORE INTO prompt_tags(id, name, group_type, enabled, sort_order, created_at, updated_at)
+     VALUES (?, ?, ?, 1, ?, ?, ?)`,
+  );
+  PROMPT_SCENARIO_TAGS.forEach((name, idx) => {
+    ins.run(`tag_sc_${idx + 1}`, name, 'scenario', idx + 1, ts, ts);
+  });
+  PROMPT_HARNESS_TAGS.forEach((name, idx) => {
+    ins.run(`tag_hr_${idx + 1}`, name, 'harness', 100 + idx + 1, ts, ts);
+  });
+}
+
 export function getDb(): DatabaseSync {
   if (dbInstance) return dbInstance;
   const dbPath = getAppConfig().dbPath;
@@ -246,6 +261,7 @@ export function getDb(): DatabaseSync {
 
   ensureAdminUser(db);
   ensureDefaultDevices(db);
+  ensureDefaultPromptTags(db);
   dbInstance = db;
   return db;
 }

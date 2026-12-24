@@ -271,6 +271,18 @@ CREATE TABLE IF NOT EXISTS prompt_attachments (
 );
 CREATE INDEX IF NOT EXISTS idx_prompt_att_owner ON prompt_attachments(owner_user_id, created_at DESC);
 
+-- 14c. Managed Prompt Tags (editable & disable-able, NEVER deletable)
+CREATE TABLE IF NOT EXISTS prompt_tags (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  group_type TEXT NOT NULL DEFAULT 'scenario',  -- 'scenario' | 'harness'
+  enabled INTEGER NOT NULL DEFAULT 1,
+  sort_order INTEGER NOT NULL DEFAULT 100,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_prompt_tags_group ON prompt_tags(group_type, sort_order);
+
 -- 15. Personal-level Prompt Favorites (strictly private per user_id!)
 CREATE TABLE IF NOT EXISTS prompt_favorites (
   id TEXT PRIMARY KEY,
