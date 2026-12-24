@@ -27,6 +27,8 @@
 import { execFileSync, execSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
@@ -1684,6 +1686,52 @@ function computeMachineIdentity() {
   return { host, platform, osUser, fingerprint };
 }
 
+function requestJson(urlObj, { method = 'GET', body = null, timeoutMs = 60_000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const isHttps = urlObj.protocol === 'https:';
+    const lib = isHttps ? https : http;
+    const payloadBuf = body !== null ? Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8') : null;
+    const headers = { Accept: 'application/json' };
+    if (payloadBuf) {
+      headers['Content-Type'] = 'application/json; charset=utf-8';
+      headers['Content-Length'] = String(payloadBuf.byteLength);
+    }
+
+    const req = lib.request(
+      {
+        protocol: urlObj.protocol,
+        hostname: urlObj.hostname,
+        port: urlObj.port || (isHttps ? 443 : 80),
+        path: `${urlObj.pathname}${urlObj.search}`,
+        method,
+        headers,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let data = {};
+          try {
+            data = text ? JSON.parse(text) : {};
+          } catch {
+            data = { error: text.slice(0, 300) || `HTTP ${res.statusCode}` };
+          }
+          resolve({ ok: (res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300, status: res.statusCode || 0, data });
+        });
+      },
+    );
+
+    req.on('timeout', () => {
+      req.destroy(Object.assign(new Error(`连接超时 (${Math.round(timeoutMs / 1000)}s)`), { code: 'ETIMEDOUT' }));
+    });
+    req.on('error', (err) => reject(err));
+    if (payloadBuf) req.write(payloadBuf);
+    req.end();
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -1717,8 +1765,8 @@ async function main() {
 
       console.log(`🔗 正在连接服务器校验设备并获取增量水位线: ${wmUrl.origin} ...`);
       console.log(`💻 本机标识: ${identity.host} (${identity.platform}) · 指纹 ${identity.fingerprint.slice(0, 10)}...`);
-      const wmRes = await fetch(wmUrl.toString());
-      const wmData = await wmRes.json();
+      const wmRes = await requestJson(wmUrl, { method: 'GET', timeoutMs: 15_000 });
+      const wmData = wmRes.data;
       if (!wmRes.ok) {
         if (wmRes.status === 409 || wmData.code === 'MACHINE_MISMATCH') {
           console.error('\n============================================================');
@@ -1945,12 +1993,8 @@ async function main() {
     return;
   }
 
-  const res = await fetch(pushUrl.toString(), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const result = await res.json();
+  const res = await requestJson(pushUrl, { method: 'POST', body: payload, timeoutMs: 120_000 });
+  const result = res.data;
   if (!res.ok) {
     console.error(`❌ 上传失败: ${result.error || res.status}`);
     process.exit(1);
@@ -1959,6 +2003,14 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('❌ 同步异常:', err instanceof Error ? err.message : err);
+  const code = err?.code || err?.cause?.code || '';
+  const causeMsg = err?.cause?.message ? ` (${err.cause.message})` : '';
+  console.error(`❌ 同步异常: ${err instanceof Error ? err.message : err}${causeMsg}${code ? ` [${code}]` : ''}`);
+  if (['ECONNREFUSED', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND'].includes(code)) {
+    console.error('💡 排查建议：');
+    console.error('   1) 请在浏览器打开服务器地址 + /api/health 确认网络可达（如 Tailscale/局域网是否连通）；');
+    console.error('   2) 若刚刚在升级/重启服务端，请等待 3 秒后重试；');
+    console.error('   3) 同局域网可直接把 URL 中的 IP 换成服务端局域网 IP 再试。');
+  }
   process.exit(1);
 });
