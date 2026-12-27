@@ -72,6 +72,66 @@
       </div>
     </div>
 
+    <!-- Private AI Coach Feedback Card (Self or Admin Only) -->
+    <div v-if="canViewCoaching && activeCoaching" class="panel coaching-card">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <h3 style="margin:0;font-size:15.5px;font-weight:800;">🧠 AI 教练点评</h3>
+          <span class="arena-tier-badge sm" :class="`tier-${activeCoaching.tier.toLowerCase()}`">
+            {{ activeCoaching.tier }} 级 · {{ activeCoaching.totalScore.toFixed(1) }} 分
+          </span>
+          <span v-if="activeCoaching.bonusScore > 0" class="badge b-good">
+            ⚡ +{{ activeCoaching.bonusScore.toFixed(1) }} 加分
+          </span>
+          <span class="badge b-codex">{{ coachingPeriodLabel(activeCoaching.periodType) }} · {{ activeCoaching.periodKey }}</span>
+          <span class="badge b-muted">{{ activeCoaching.ruleVersion }}</span>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <select
+            v-if="coachingItems.length > 1"
+            v-model="selectedCoachingId"
+            class="ctrl"
+            style="font-size:12px;"
+          >
+            <option v-for="item in coachingItems" :key="item.id" :value="item.id">
+              {{ coachingPeriodLabel(item.periodType) }} {{ item.periodKey }} ({{ item.totalScore.toFixed(1) }}分 · {{ item.tier }}级)
+            </option>
+          </select>
+          <span style="font-size:11.5px;color:var(--subtle);">仅本人及管理员可见 · {{ activeCoaching.analyzedAt }}</span>
+        </div>
+      </div>
+
+      <div v-if="activeCoaching.dimensions.length" class="arena-dim-grid" style="margin-bottom:12px;">
+        <div
+          v-for="dim in activeCoaching.dimensions"
+          :key="dim.key"
+          class="arena-dim-chip"
+          :class="{ bonus: dim.isBonus }"
+        >
+          <div class="arena-dim-top">
+            <span class="arena-dim-label">
+              <template v-if="dim.isBonus">⚡ </template>{{ dim.label }}
+            </span>
+            <span class="arena-dim-score">
+              {{ dim.isBonus && dim.score > 0 ? `+${dim.score.toFixed(1)}` : dim.score.toFixed(1) }}
+              <span v-if="!dim.isBonus && dim.weight > 0" class="arena-dim-weight">
+                ({{ Math.round(dim.weight * 100) }}%)
+              </span>
+            </span>
+          </div>
+          <div v-if="dim.note" class="arena-dim-note">{{ dim.note }}</div>
+        </div>
+      </div>
+
+      <div v-if="activeCoaching.privateCoaching" class="coaching-body md-container">
+        <MarkdownBlock :content="activeCoaching.privateCoaching" />
+      </div>
+      <div v-else-if="activeCoaching.publicHighlight" class="coaching-body">
+        {{ activeCoaching.publicHighlight }}
+      </div>
+    </div>
+
     <!-- Main Project Summary Table (User's Original Table Format!) -->
     <div class="panel">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;flex-wrap:wrap;">
@@ -147,12 +207,13 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue';
-import type { WorkReviewResponse } from '@my-ai-life/shared';
+import { computed, onMounted, ref, watch } from 'vue';
+import type { ArenaCoachingReport, ArenaPeriodType, WorkReviewResponse } from '@my-ai-life/shared';
 import { api } from '../api/client';
 import { fmtTokM } from '../utils/format';
+import MarkdownBlock from './MarkdownBlock.vue';
 
-const props = defineProps<{ ownerId: string; refreshTick: number }>();
+const props = defineProps<{ ownerId: string; canViewCoaching?: boolean; refreshTick: number }>();
 
 defineEmits<{
   (e: 'jump-repo', payload: { repo: string; week?: string }): void;
@@ -172,6 +233,43 @@ const customStart = ref('2026-12-01');
 const customEnd = ref('2026-12-22');
 const loading = ref(false);
 const review = ref<WorkReviewResponse | null>(null);
+const coachingItems = ref<ArenaCoachingReport[]>([]);
+const selectedCoachingId = ref('');
+
+const activeCoaching = computed<ArenaCoachingReport | null>(() => {
+  if (!coachingItems.value.length) return null;
+  if (selectedCoachingId.value) {
+    const picked = coachingItems.value.find((x) => x.id === selectedCoachingId.value);
+    if (picked) return picked;
+  }
+  return coachingItems.value[0];
+});
+
+function coachingPeriodLabel(pt: ArenaPeriodType): string {
+  if (pt === 'day') return '日评';
+  if (pt === 'week') return '周评';
+  return '月评';
+}
+
+async function loadCoaching() {
+  if (!props.canViewCoaching) {
+    coachingItems.value = [];
+    selectedCoachingId.value = '';
+    return;
+  }
+  try {
+    const res = await api.getMyArenaCoaching({ ownerUserId: props.ownerId });
+    coachingItems.value = res.items;
+    const matchByPeriod =
+      (granularity.value === 'week' || granularity.value === 'month') && periodKey.value
+        ? res.items.find((x) => x.periodType === granularity.value && x.periodKey === periodKey.value)
+        : undefined;
+    selectedCoachingId.value = matchByPeriod?.id || res.items[0]?.id || '';
+  } catch {
+    coachingItems.value = [];
+    selectedCoachingId.value = '';
+  }
+}
 
 async function loadReview() {
   loading.value = true;
@@ -186,6 +284,12 @@ async function loadReview() {
     review.value = data;
     if (granularity.value !== 'custom') {
       periodKey.value = data.periodKey;
+    }
+    if (coachingItems.value.length && (granularity.value === 'week' || granularity.value === 'month')) {
+      const matched = coachingItems.value.find(
+        (x) => x.periodType === granularity.value && x.periodKey === data.periodKey,
+      );
+      if (matched) selectedCoachingId.value = matched.id;
     }
   } finally {
     loading.value = false;
@@ -203,9 +307,16 @@ function selectPeriod(key: string) {
   loadReview();
 }
 
-onMounted(loadReview);
-watch(() => [props.refreshTick, props.ownerId], () => {
-  periodKey.value = '';
+onMounted(() => {
   loadReview();
+  loadCoaching();
 });
+watch(
+  () => [props.refreshTick, props.ownerId, props.canViewCoaching],
+  () => {
+    periodKey.value = '';
+    loadReview();
+    loadCoaching();
+  },
+);
 </script>

@@ -14,6 +14,13 @@ import {
 } from '../services/admin.service.ts';
 import { getAttachmentFile, saveUploadedAttachment } from '../services/attachment.service.ts';
 import {
+  getArenaLeaderboard,
+  getArenaPending,
+  getArenaSourceDigest,
+  getMyArenaCoaching,
+  upsertArenaReports,
+} from '../services/arena.service.ts';
+import {
   authenticateRequest,
   changeOwnPassword,
   getBaseUrl,
@@ -636,6 +643,95 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       const id = decodeURIComponent(pathname.slice('/api/favorites/'.length));
       const ok = deleteFavorite(user.id, id);
       sendJson(res, ok ? 200 : 404, { deleted: ok, id });
+      return true;
+    }
+
+    // =========================================================================
+    // 2b. AI Native Arena & Private Coaching Endpoints
+    // =========================================================================
+    if (method === 'GET' && pathname === '/api/arena/leaderboard') {
+      recordUsage(user.id, 'arena', pathname);
+      sendJson(
+        res,
+        200,
+        getArenaLeaderboard({
+          periodType: url.searchParams.get('period_type') || 'week',
+          periodKey: url.searchParams.get('period_key') || undefined,
+        }),
+      );
+      return true;
+    }
+
+    if (method === 'GET' && pathname === '/api/arena/my-coaching') {
+      recordUsage(user.id, 'arena_coaching', pathname);
+      sendJson(
+        res,
+        200,
+        getMyArenaCoaching({
+          requesterId: user.id,
+          requesterRole: user.role,
+          ownerUserId: url.searchParams.get('owner_user_id') || undefined,
+          periodType: url.searchParams.get('period_type') || undefined,
+          periodKey: url.searchParams.get('period_key') || undefined,
+        }),
+      );
+      return true;
+    }
+
+    if (method === 'GET' && pathname === '/api/arena/pending') {
+      if (user.role !== 'admin') {
+        sendJson(res, 403, { error: '仅管理员可查询待评估队列' });
+        return true;
+      }
+      const lookbackRaw = url.searchParams.get('lookback_days');
+      const forceRaw = url.searchParams.get('force');
+      sendJson(
+        res,
+        200,
+        getArenaPending({
+          periodType: url.searchParams.get('period_type') || 'day',
+          lookbackDays: lookbackRaw ? Number(lookbackRaw) : 7,
+          ruleVersion: url.searchParams.get('rule_version') || 'v1.0',
+          periodKey: url.searchParams.get('period_key') || undefined,
+          force: forceRaw === '1' || forceRaw === 'true',
+        }),
+      );
+      return true;
+    }
+
+    if (method === 'GET' && pathname === '/api/arena/source-digest') {
+      if (user.role !== 'admin') {
+        sendJson(res, 403, { error: '仅管理员可读取原始活动摘要' });
+        return true;
+      }
+      const periodType = url.searchParams.get('period_type') || 'day';
+      const periodKey = url.searchParams.get('period_key') || '';
+      if (!periodKey) {
+        sendJson(res, 400, { error: '请提供 period_key 参数' });
+        return true;
+      }
+      sendJson(
+        res,
+        200,
+        getArenaSourceDigest({
+          periodType,
+          periodKey,
+          userId: url.searchParams.get('user_id') || undefined,
+        }),
+      );
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/arena/reports') {
+      if (user.role !== 'admin') {
+        sendJson(res, 403, { error: '仅管理员可提交评估报告' });
+        return true;
+      }
+      const body = await readJsonBody<{
+        reports?: Record<string, unknown>[];
+        periodSummary?: Record<string, unknown> | null;
+      }>(req);
+      sendJson(res, 200, upsertArenaReports(body));
       return true;
     }
 

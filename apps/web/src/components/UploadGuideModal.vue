@@ -18,7 +18,7 @@
           <div style="font-weight:700;font-size:13.5px;">第一步：下载零依赖跨平台 Node.js 原生增量客户端（支持 macOS / Windows / Linux，需 Node ≥ 22.5）</div>
           <div style="font-size:12px;color:var(--subtle);">内置交互式引导向导：每次运行自动引导确认<strong>时间段（默认上次上传~今天，首次近 1 个月）</strong>、<strong>上传平台</strong>（Codex / Antigravity / Claude Code / Cursor / Trae / WorkBuddy / DeepSeek / 豆包工作 / Orca）与<strong>本地项目/文件夹</strong>，并自动记忆配置；不改选择时一路回车即可确认上传（无人值守可加 <code>--yes</code>）。</div>
         </div>
-        <a href="/api/agent/download" download="my-ai-life-sync-agent.mjs" class="btn btn-sync" style="text-decoration:none;">
+        <a :href="agentDownloadUrl" download="my-ai-life-sync-agent.mjs" class="btn btn-sync" style="text-decoration:none;">
           ⬇️ 下载 my-ai-life-sync-agent.mjs
         </a>
       </div>
@@ -124,8 +124,10 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { AuthUser, UserIngestDevice } from '@my-ai-life/shared';
-import { api } from '../api/client';
+import { api, apiUrl } from '../api/client';
 import { attachDialogLightDismissFallback, copyToClipboard } from '../utils/format';
+
+const agentDownloadUrl = apiUrl('/api/agent/download');
 
 const props = defineProps<{ open: boolean; user: AuthUser }>();
 const emit = defineEmits<{

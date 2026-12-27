@@ -421,3 +421,184 @@ export interface AdminDashboardResponse {
   recentSyncRuns: SyncRunRecord[];
   usageByModule: { module: string; count: number }[];
 }
+
+// ============================================================================
+// AI Native Arena & Coaching Types
+// ============================================================================
+
+export type ArenaPeriodType = 'day' | 'week' | 'month';
+export type ArenaTier = 'S' | 'A' | 'B' | 'C';
+
+export interface ArenaDimensionScore {
+  key: string;
+  label: string;
+  score: number;
+  weight: number;
+  isBonus?: boolean;
+  note?: string;
+}
+
+export interface ArenaPendingItem {
+  periodType: ArenaPeriodType;
+  periodKey: string;
+  userId: string;
+  username: string;
+  displayName: string;
+  turnCount: number;
+  sourceHash: string;
+  reason: 'missing' | 'source_changed' | 'rule_version_changed' | 'forced';
+  existingRuleVersion: string | null;
+  existingSourceHash: string | null;
+}
+
+export interface ArenaPendingResponse {
+  periodType: ArenaPeriodType;
+  lookbackDays: number;
+  ruleVersion: string;
+  force: boolean;
+  items: ArenaPendingItem[];
+}
+
+export interface ArenaSourceDigestTurn {
+  id: string;
+  time: string;
+  endTime: string;
+  repo: string;
+  agent: string;
+  mode: string;
+  durationSec: number;
+  toolCalls: number;
+  workType: string;
+  title: string;
+  promptSummary: string;
+  outcomeSummary: string;
+}
+
+export interface ArenaOffHoursTurn {
+  id: string;
+  time: string;
+  endTime: string;
+  dayOfWeek: number; // 0=Sun .. 6=Sat
+  repo: string;
+  title: string;
+  durationSec: number;
+}
+
+export interface ArenaUserSourceDigest {
+  userId: string;
+  username: string;
+  displayName: string;
+  turnCount: number;
+  sourceHash: string;
+  projects: { repo: string; turns: number; majorTurns: number; activeMin: number }[];
+  workTypes: { name: string; count: number; pct: number }[];
+  majorTurns: ArenaSourceDigestTurn[];
+  offHoursTurns: ArenaOffHoursTurn[];
+  orcaDispatchCount: number;
+  efficiencySummary: {
+    totalActiveMin: number;
+    avgTurnSec: number;
+    majorTurnCount: number;
+    totalToolCalls: number;
+    totalPromptChars: number;
+    totalOutputChars: number;
+    agentBreakdown: { agent: string; turns: number }[];
+    modeBreakdown: { mode: string; turns: number }[];
+  };
+  promptCaseCount: number;
+}
+
+export interface ArenaSourceDigestResponse {
+  periodType: ArenaPeriodType;
+  periodKey: string;
+  startDate: string;
+  endDate: string;
+  users: ArenaUserSourceDigest[];
+}
+
+export interface ArenaReportInput {
+  id?: string;
+  periodType?: ArenaPeriodType;
+  periodKey?: string;
+  userId?: string;
+  ruleVersion?: string;
+  sourceHash?: string;
+  dimensions?: ArenaDimensionScore[];
+  bonusScore?: number;
+  totalScore?: number;
+  tier?: ArenaTier;
+  isStarOfMonth?: boolean | number;
+  publicHighlight?: string;
+  privateCoaching?: string;
+  analyzedAt?: string;
+}
+
+export interface ArenaPeriodSummaryInput {
+  periodType?: ArenaPeriodType;
+  periodKey?: string;
+  ruleVersion?: string;
+  summaryMarkdown?: string;
+  analyzedAt?: string;
+}
+
+export interface ArenaReportsSubmitResponse {
+  ok: boolean;
+  upsertedReports: number;
+  summaryUpdated: boolean;
+}
+
+export interface ArenaLeaderboardEntry {
+  id: string;
+  periodType: ArenaPeriodType;
+  periodKey: string;
+  userId: string;
+  username: string;
+  displayName: string;
+  ruleVersion: string;
+  dimensions: ArenaDimensionScore[];
+  bonusScore: number;
+  totalScore: number;
+  tier: ArenaTier;
+  isStarOfMonth: boolean;
+  publicHighlight: string;
+  analyzedAt: string;
+}
+
+export interface ArenaPeriodSummary {
+  periodType: ArenaPeriodType;
+  periodKey: string;
+  ruleVersion: string;
+  summaryMarkdown: string;
+  analyzedAt: string;
+}
+
+export interface ArenaLeaderboardResponse {
+  periodType: ArenaPeriodType;
+  periodKey: string;
+  availablePeriods: { periodKey: string; count: number }[];
+  periodSummary: ArenaPeriodSummary | null;
+  starsOfMonth: ArenaLeaderboardEntry[];
+  tiers: Record<ArenaTier, ArenaLeaderboardEntry[]>;
+}
+
+export interface ArenaCoachingReport {
+  id: string;
+  periodType: ArenaPeriodType;
+  periodKey: string;
+  userId: string;
+  ruleVersion: string;
+  sourceHash: string;
+  dimensions: ArenaDimensionScore[];
+  bonusScore: number;
+  totalScore: number;
+  tier: ArenaTier;
+  isStarOfMonth: boolean;
+  publicHighlight: string;
+  privateCoaching: string;
+  analyzedAt: string;
+}
+
+export interface ArenaMyCoachingResponse {
+  userId: string;
+  items: ArenaCoachingReport[];
+}

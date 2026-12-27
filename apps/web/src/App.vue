@@ -11,7 +11,7 @@
         <span class="brand-dot"></span>
         <span>My AI Life</span>
         <select
-          v-if="overview?.viewableUsers?.length"
+          v-if="overview?.viewableUsers?.length && !isTeamTab && activeTab !== 'admin'"
           v-model="selectedOwnerId"
           class="ctrl"
           style="font-weight:700;max-width:220px;"
@@ -22,36 +22,53 @@
             {{ u.isSelf ? `👤 我的记录 (${u.turnCount})` : `🤝 ${u.displayName} 分享 (${u.turnCount})` }}
           </option>
         </select>
+        <span v-else-if="isTeamTab" class="brand-sub">🌐 团队空间 · 全员视图</span>
       </div>
 
-      <nav class="main-tabs">
-        <button class="main-tab" :class="{ active: activeTab === 'review' }" @click="activeTab = 'review'">
-          📊 工作复盘
-        </button>
-        <button class="main-tab" :class="{ active: activeTab === 'timeline' }" @click="activeTab = 'timeline'">
-          📋 开发记录 <span class="tab-pill">{{ overview?.stats.humanTurns ?? '-' }}</span>
-        </button>
-        <button class="main-tab" :class="{ active: activeTab === 'efficiency' }" @click="activeTab = 'efficiency'">
-          ⚡ 执行效率 <span class="tab-pill">5段</span>
-        </button>
-        <button class="main-tab" :class="{ active: activeTab === 'prompts' }" @click="activeTab = 'prompts'">
-          ✨ 优秀提示词 <span class="tab-pill">{{ overview?.stats.promptCases ?? '-' }}</span>
-        </button>
-        <button class="main-tab" :class="{ active: activeTab === 'hall' }" @click="activeTab = 'hall'">
-          🏆 团队黄金榜 <span class="tab-pill gold">{{ overview?.stats.teamHallCount ?? 0 }}</span>
-        </button>
-        <button class="main-tab" :class="{ active: activeTab === 'favorites' }" @click="activeTab = 'favorites'">
-          ⭐ 我的收藏 <span class="tab-pill gold">{{ overview?.stats.favoriteCount ?? 0 }}</span>
-        </button>
-        <button
-          v-if="currentUser.role === 'admin' && !trainingMode"
-          class="main-tab"
-          :class="{ active: activeTab === 'admin' }"
-          @click="activeTab = 'admin'"
-        >
-          🛠️ 管理后台
-          <span v-if="adminPendingCount > 0" class="tab-pill danger">{{ adminPendingCount }}</span>
-        </button>
+      <nav class="nav-sections" aria-label="主导航">
+        <div class="nav-section-group">
+          <span class="nav-section-lbl" title="个人空间">个人</span>
+          <div class="main-tabs">
+            <button class="main-tab" :class="{ active: activeTab === 'review' }" @click="activeTab = 'review'">
+              📊 工作复盘
+            </button>
+            <button class="main-tab" :class="{ active: activeTab === 'timeline' }" @click="activeTab = 'timeline'">
+              📋 开发记录 <span class="tab-pill">{{ overview?.stats.humanTurns ?? '-' }}</span>
+            </button>
+            <button class="main-tab" :class="{ active: activeTab === 'efficiency' }" @click="activeTab = 'efficiency'">
+              ⚡ 执行效率 <span class="tab-pill">5段</span>
+            </button>
+            <button class="main-tab" :class="{ active: activeTab === 'prompts' }" @click="activeTab = 'prompts'">
+              ✨ 优秀提示词 <span class="tab-pill">{{ overview?.stats.promptCases ?? '-' }}</span>
+            </button>
+            <button class="main-tab" :class="{ active: activeTab === 'favorites' }" @click="activeTab = 'favorites'">
+              ⭐ 我的收藏 <span class="tab-pill gold">{{ overview?.stats.favoriteCount ?? 0 }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="nav-section-group team-group">
+          <span class="nav-section-lbl team" title="团队空间">团队</span>
+          <div class="main-tabs">
+            <button class="main-tab" :class="{ active: activeTab === 'arena' }" @click="activeTab = 'arena'">
+              ⚔️ AI Native 擂台
+            </button>
+            <button class="main-tab" :class="{ active: activeTab === 'hall' }" @click="activeTab = 'hall'">
+              🏆 提示词黄金榜 <span class="tab-pill gold">{{ overview?.stats.teamHallCount ?? 0 }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div v-if="currentUser.role === 'admin' && !trainingMode" class="main-tabs">
+          <button
+            class="main-tab"
+            :class="{ active: activeTab === 'admin' }"
+            @click="activeTab = 'admin'"
+          >
+            🛠️ 管理后台
+            <span v-if="adminPendingCount > 0" class="tab-pill danger">{{ adminPendingCount }}</span>
+          </button>
+        </div>
       </nav>
 
       <div class="topbar-actions">
@@ -70,7 +87,7 @@
 
     <!-- Shared Viewing Banner -->
     <div
-      v-if="overview && !overview.ownerUser.isSelf && activeTab !== 'favorites' && activeTab !== 'hall' && activeTab !== 'admin'"
+      v-if="overview && !overview.ownerUser.isSelf && !isTeamTab && activeTab !== 'favorites' && activeTab !== 'admin'"
       style="background:#eff6ff;border-bottom:1px solid #bfdbfe;color:#1e40af;padding:8px 20px;font-size:12.5px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;"
     >
       <span>
@@ -80,7 +97,7 @@
     </div>
 
     <!-- Collapsible Hero -->
-    <section v-if="!heroCollapsed && overview && activeTab !== 'admin' && activeTab !== 'hall'" class="hero-wrap">
+    <section v-if="!heroCollapsed && overview && !isTeamTab && activeTab !== 'admin'" class="hero-wrap">
       <div class="hero-inner">
         <div class="hero-top">
           <div>
@@ -127,6 +144,7 @@
       <WorkReviewView
         v-show="activeTab === 'review'"
         :owner-id="selectedOwnerId"
+        :can-view-coaching="overview.ownerUser.isSelf || currentUser.role === 'admin'"
         :refresh-tick="refreshTick"
         @jump-repo="jumpToTimeline"
       />
@@ -173,6 +191,12 @@
         @jump-anchor="jumpToTimeline"
         @mutated="onPromptCaseSaved"
         @toast="showToast"
+      />
+
+      <AiArenaView
+        v-if="arenaLoaded || activeTab === 'arena'"
+        v-show="activeTab === 'arena'"
+        :refresh-tick="refreshTick"
       />
 
       <TeamHallView
@@ -278,14 +302,17 @@ import TeamHallView from './components/TeamHallView.vue';
 import UploadGuideModal from './components/UploadGuideModal.vue';
 import WechatModal from './components/WechatModal.vue';
 import WorkReviewView from './components/WorkReviewView.vue';
+import AiArenaView from './views/AiArenaView.vue';
 
 const authChecked = ref(false);
 const currentUser = ref<AuthUser | null>(null);
 const selectedOwnerId = ref('');
 
-const activeTab = ref<'review' | 'timeline' | 'efficiency' | 'prompts' | 'hall' | 'favorites' | 'admin'>('review');
+const activeTab = ref<'review' | 'timeline' | 'efficiency' | 'prompts' | 'arena' | 'hall' | 'favorites' | 'admin'>('review');
+const isTeamTab = computed(() => activeTab.value === 'arena' || activeTab.value === 'hall');
 const effLoaded = ref(false);
 const promptsLoaded = ref(false);
+const arenaLoaded = ref(false);
 const hallLoaded = ref(false);
 const favoritesLoaded = ref(false);
 const heroCollapsed = ref(false);
@@ -311,6 +338,7 @@ let jumpSeq = 0;
 watch(activeTab, (t) => {
   if (t === 'efficiency') effLoaded.value = true;
   if (t === 'prompts') promptsLoaded.value = true;
+  if (t === 'arena') arenaLoaded.value = true;
   if (t === 'hall') hallLoaded.value = true;
   if (t === 'favorites') favoritesLoaded.value = true;
 });

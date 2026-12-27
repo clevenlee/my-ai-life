@@ -342,3 +342,36 @@ CREATE TABLE IF NOT EXISTS sync_runs (
   sealed_weeks_skipped INTEGER NOT NULL DEFAULT 0,
   message TEXT NOT NULL DEFAULT ''
 );
+
+-- 18. AI Native Arena per-user evaluation reports (dynamic dimensions, private coaching isolated)
+CREATE TABLE IF NOT EXISTS ai_arena_reports (
+  id TEXT PRIMARY KEY,
+  period_type TEXT NOT NULL,
+  period_key TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  rule_version TEXT NOT NULL,
+  source_hash TEXT NOT NULL,
+  dimensions_json TEXT NOT NULL,
+  bonus_score REAL NOT NULL DEFAULT 0,
+  total_score REAL NOT NULL,
+  tier TEXT NOT NULL,
+  is_star_of_month INTEGER NOT NULL DEFAULT 0,
+  public_highlight TEXT NOT NULL DEFAULT '',
+  private_coaching TEXT NOT NULL DEFAULT '',
+  analyzed_at TEXT NOT NULL,
+  UNIQUE(period_type, period_key, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_arena_reports_period
+  ON ai_arena_reports(period_type, period_key, total_score DESC);
+CREATE INDEX IF NOT EXISTS idx_arena_reports_user
+  ON ai_arena_reports(user_id, period_type, period_key DESC);
+
+-- 19. AI Native Arena period-level markdown summary
+CREATE TABLE IF NOT EXISTS ai_arena_period_summaries (
+  period_type TEXT NOT NULL,
+  period_key TEXT NOT NULL,
+  rule_version TEXT NOT NULL,
+  summary_markdown TEXT NOT NULL,
+  analyzed_at TEXT NOT NULL,
+  PRIMARY KEY (period_type, period_key)
+);

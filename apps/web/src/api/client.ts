@@ -2,6 +2,9 @@ import type {
   AdminDashboardResponse,
   AdminPurgeDataResult,
   AdminUserDataSummary,
+  ArenaLeaderboardResponse,
+  ArenaMyCoachingResponse,
+  ArenaPeriodType,
   AuthUser,
   OverviewResponse,
   PromptAttachment,
@@ -19,6 +22,13 @@ import type {
 } from '@my-ai-life/shared';
 
 const TOKEN_KEY = 'mal_session_token';
+const BASE_URL = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
+
+export function apiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const clean = path.replace(/^\/+/, '');
+  return `${BASE_URL}${clean}`;
+}
 
 export function getStoredToken(): string {
   return localStorage.getItem(TOKEN_KEY) || '';
@@ -30,10 +40,11 @@ export function setStoredToken(token: string): void {
 }
 
 export function attachmentAuthUrl(url: string): string {
+  const resolved = /^https?:\/\//i.test(url) ? url : apiUrl(url);
   const token = getStoredToken();
-  if (!token) return url;
-  const sep = url.includes('?') ? '&' : '?';
-  return `${url}${sep}token=${encodeURIComponent(token)}`;
+  if (!token) return resolved;
+  const sep = resolved.includes('?') ? '&' : '?';
+  return `${resolved}${sep}token=${encodeURIComponent(token)}`;
 }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -44,10 +55,11 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   };
   if (token) headers.Authorization = `Bearer ${token}`;
 
-  const res = await fetch(url, { ...init, headers });
+  const resolvedUrl = apiUrl(url);
+  const res = await fetch(resolvedUrl, { ...init, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    if (res.status === 401 && !url.startsWith('/api/auth/login')) {
+    if (res.status === 401 && !url.replace(/^\/+/, '').startsWith('api/auth/login')) {
       setStoredToken('');
     }
     throw new Error((data as { error?: string; message?: string })?.error || (data as { message?: string })?.message || `HTTP ${res.status}`);
@@ -265,6 +277,24 @@ export const api = {
 
   deleteFavorite: (id: string) =>
     req<{ deleted: boolean; id: string }>(`/api/favorites/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // AI Native Arena & Private Coaching
+  getArenaLeaderboard: (params?: { periodType?: ArenaPeriodType; periodKey?: string }) => {
+    const sp = new URLSearchParams();
+    if (params?.periodType) sp.set('period_type', params.periodType);
+    if (params?.periodKey) sp.set('period_key', params.periodKey);
+    const qs = sp.toString();
+    return req<ArenaLeaderboardResponse>(`/api/arena/leaderboard${qs ? `?${qs}` : ''}`);
+  },
+
+  getMyArenaCoaching: (params?: { ownerUserId?: string; periodType?: ArenaPeriodType; periodKey?: string }) => {
+    const sp = new URLSearchParams();
+    if (params?.ownerUserId) sp.set('owner_user_id', params.ownerUserId);
+    if (params?.periodType) sp.set('period_type', params.periodType);
+    if (params?.periodKey) sp.set('period_key', params.periodKey);
+    const qs = sp.toString();
+    return req<ArenaMyCoachingResponse>(`/api/arena/my-coaching${qs ? `?${qs}` : ''}`);
+  },
 
   // Admin-only endpoints
   getAdminDashboard: () => req<AdminDashboardResponse>('/api/admin/dashboard'),

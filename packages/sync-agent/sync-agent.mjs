@@ -22,6 +22,7 @@
  *   node my-ai-life-sync-agent.mjs --url "http://your-server-host:4190/api/ingest/push?token=mal_xxx"
  *   node my-ai-life-sync-agent.mjs                              # Uses saved URL in ~/.my-ai-life-agent.json
  *   node my-ai-life-sync-agent.mjs --since 2026-12-01 --until 2026-12-24
+ *   node my-ai-life-sync-agent.mjs --cwd-prefix /path/to/workspace # Filter sessions by workspace/cwd prefix
  *   node my-ai-life-sync-agent.mjs --rebuild                    # Force re-upload including sealed weeks
  *   node my-ai-life-sync-agent.mjs --dry-run                    # Scan locally without uploading
  */
@@ -184,6 +185,7 @@ function parseArgs(argv) {
     url: '',
     since: '',
     until: '',
+    cwdPrefix: process.env.MY_AI_LIFE_CWD_PREFIX || '',
     rebuild: false,
     dryRun: false,
     yes: false,
@@ -198,6 +200,7 @@ function parseArgs(argv) {
     if (a === '--url' && argv[i + 1]) opts.url = argv[++i];
     else if (a === '--since' && argv[i + 1]) opts.since = argv[++i];
     else if (a === '--until' && argv[i + 1]) opts.until = argv[++i];
+    else if (a === '--cwd-prefix' && argv[i + 1]) opts.cwdPrefix = argv[++i];
     else if (a === '--agents' && argv[i + 1]) opts.includeAgents = argv[++i].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
     else if (a === '--exclude-agents' && argv[i + 1]) opts.excludeAgents = argv[++i].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
     else if (a === '--repos' && argv[i + 1]) opts.includeRepos = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
@@ -397,6 +400,35 @@ function fmtDuration(sec) {
   const h = Math.floor(m / 60);
   const rm = m % 60;
   return rm ? `${h}小时${rm}分` : `${h}小时`;
+}
+
+function normalizeFsPath(rawPath) {
+  let raw = String(rawPath || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('file://')) {
+    try {
+      raw = decodeURIComponent(raw.replace(/^file:\/\//, ''));
+      if (/^\/[A-Za-z]:/.test(raw)) raw = raw.slice(1);
+    } catch {
+      raw = raw.replace(/^file:\/\//, '');
+    }
+  }
+  let norm = raw.replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (norm.length > 1 && norm.endsWith('/')) norm = norm.slice(0, -1);
+  return norm;
+}
+
+function matchesCwdPrefix(rawPath, prefix) {
+  const normPrefix = normalizeFsPath(prefix);
+  if (!normPrefix) return true;
+  const normPath = normalizeFsPath(rawPath);
+  if (!normPath) return false;
+  if (process.platform === 'win32') {
+    const pLow = normPath.toLowerCase();
+    const prefLow = normPrefix.toLowerCase();
+    return pLow === prefLow || pLow.startsWith(`${prefLow}/`);
+  }
+  return normPath === normPrefix || normPath.startsWith(`${normPrefix}/`);
 }
 
 function normalizeRepoName(rawPathOrProject) {
@@ -846,6 +878,7 @@ function collectCodex(dirs, ctx) {
   const codexSub = [];
 
   for (const s of topSessions) {
+    if (!ctx.matchesCwd(s.cwd)) continue;
     if (!ctx.claimSession(s.sessionId, s.uuid)) continue;
     ctx.registerProject(s.repo, s.cwd);
 
@@ -1083,13 +1116,23 @@ function collectAntigravity(roots, ctx) {
           const cid = String(r.conversation_id || '').toLowerCase();
           if (!cid) continue;
           let wsUri = '';
+          let wsUris = [];
           if (r.workspace_uris) {
             try {
               const parsed = JSON.parse(String(r.workspace_uris));
-              if (Array.isArray(parsed) && parsed.length) wsUri = String(parsed[0] || '');
-              else if (typeof parsed === 'string') wsUri = parsed;
+              if (Array.isArray(parsed) && parsed.length) {
+                wsUris = parsed.map((u) => String(u || '')).filter(Boolean);
+                wsUri = wsUris[0] || '';
+              } else if (typeof parsed === 'string') {
+                wsUri = parsed;
+                wsUris = [parsed];
+              }
             } catch {
-              wsUri = String(r.workspace_uris).split(',')[0].trim();
+              wsUris = String(r.workspace_uris)
+                .split(',')
+                .map((u) => u.trim())
+                .filter(Boolean);
+              wsUri = wsUris[0] || '';
             }
           }
           const parentId = r.parent_conversation_id ? String(r.parent_conversation_id).toLowerCase() : '';
@@ -1099,6 +1142,7 @@ function collectAntigravity(roots, ctx) {
             stepCount: Number(r.step_count || 0),
             lastModifiedCn: toCnStr(r.last_modified_time),
             wsUri,
+            wsUris,
             parentId,
           });
           if (parentId) {
@@ -1159,10 +1203,17 @@ function collectAntigravity(roots, ctx) {
       const lastCn = p.lastCn || meta?.lastModifiedCn || '';
       if (lastCn && lastCn < ctx.startCn && (!p.firstCn || p.firstCn < ctx.startCn)) continue;
 
+      const wsCandidates = meta?.wsUris?.length ? meta.wsUris : meta?.wsUri ? [meta.wsUri] : [];
+      let wsUri = wsCandidates[0] || '';
+      if (ctx.cwdPrefix) {
+        const matched = wsCandidates.find((u) => ctx.matchesCwd(u));
+        if (!matched) continue;
+        wsUri = matched;
+      }
+
       const sessionId = `${root.agent}:${cid}`;
       if (!ctx.claimSession(sessionId, cid)) continue;
 
-      const wsUri = meta?.wsUri || '';
       const repo = normalizeRepoName(wsUri);
       ctx.registerProject(repo, wsUri.replace(/^file:\/\//, ''));
 
@@ -1312,6 +1363,7 @@ function collectClaudeCode(dirs, ctx) {
     const endedCn = toCnStr(lastMs || firstMs);
     if (endedCn && endedCn < ctx.startCn && startedCn < ctx.startCn) continue;
 
+    if (!ctx.matchesCwd(cwd)) continue;
     if (!ctx.claimSession(sessionId, rawUuid)) continue;
     const repo = cwd ? normalizeRepoName(cwd) : decodeEncodedProjectDir(path.basename(path.dirname(fp)));
     ctx.registerProject(repo, cwd);
@@ -1427,6 +1479,7 @@ function collectWorkBuddy(dirs, ctx) {
     const endedCn = toCnStr(lastMs || firstMs);
     if (endedCn && endedCn < ctx.startCn && startedCn < ctx.startCn) continue;
 
+    if (!ctx.matchesCwd(cwd)) continue;
     if (!ctx.claimSession(sessionId, rawId)) continue;
     const repo = cwd ? normalizeRepoName(cwd) : decodeEncodedProjectDir(path.basename(path.dirname(fp)));
     ctx.registerProject(repo, cwd);
@@ -1543,6 +1596,7 @@ function collectDeepSeekHarness(dirs, ctx) {
     const normId = rawId.toLowerCase();
     const uuidOnly = (normId.match(UUID_RE)?.[0] || normId).toLowerCase();
     const sessionId = `deepseek-harness:${normId}`;
+    if (!ctx.matchesCwd(cwd)) continue;
     if (!ctx.claimSession(sessionId, uuidOnly)) continue;
 
     const repo = cwd ? normalizeRepoName(cwd) : decodeEncodedProjectDir(path.basename(path.dirname(path.dirname(fp))));
@@ -1659,6 +1713,7 @@ function collectDoubaoWork(dirs, ctx) {
     const startedCn = toCnStr(firstMs);
     const endedCn = toCnStr(lastMs || firstMs);
     if (endedCn && endedCn < ctx.startCn && startedCn < ctx.startCn) continue;
+    if (!ctx.matchesCwd(cwd)) continue;
     if (!ctx.claimSession(sessionId, rawId)) continue;
 
     const repo = cwd ? normalizeRepoName(cwd) : 'doubaowork';
@@ -1805,6 +1860,8 @@ function collectVscdbIde(userDirs, agentName, ctx) {
             continue;
           }
           const cid = String(comp.composerId || row.key.replace(/^composerData:/, '') || shortHash(row.key));
+          const wsPath = comp.workspaceUri || comp.cwd || target.localPath || '';
+          if (!ctx.matchesCwd(wsPath)) continue;
           const sessionId = `${agentName}:${cid}`;
           if (!ctx.claimSession(sessionId, cid)) continue;
 
@@ -1922,6 +1979,7 @@ function collectVscdbIde(userDirs, agentName, ctx) {
           }
 
           for (const b of buckets) {
+            if (!ctx.matchesCwd(target.localPath)) continue;
             const sessionId = `${agentName}:${b.id}`;
             if (!ctx.claimSession(sessionId, b.id)) continue;
             const parsed = extractTurnsFromIdeMessages(b.msgs, toMs(b.ts) || stat.mtimeMs);
@@ -1987,10 +2045,14 @@ function collectOrca(candidates, ctx) {
   try {
     const db = new DatabaseSync(orcaPath, { readOnly: true });
     const runRepoMap = new Map();
+    const runPathMap = new Map();
     for (const r of db.prepare('SELECT id, objective, created_at FROM runs ORDER BY created_at ASC').all()) {
       const obj = String(r.objective || '');
-      const repo = normalizeRepoName(obj.match(/\/[^\s,;)"]+/)?.[0] || 'orca');
+      const runPath = obj.match(/(?:[A-Za-z]:)?\/[^\s,;)"]+/)?.[0] || '';
+      const repo = normalizeRepoName(runPath || 'orca');
       runRepoMap.set(String(r.id), repo);
+      runPathMap.set(String(r.id), runPath);
+      if (!ctx.matchesCwd(runPath)) continue;
       runs.push({
         run_id: String(r.id),
         repo,
@@ -2027,6 +2089,8 @@ function collectOrca(candidates, ctx) {
       const spec = String(d.spec || '').trim();
       const res = String(d.task_result || d.progress_note || '').trim();
       const status = String(d.dispatch_status || d.task_status || 'completed');
+      const runPath = runPathMap.get(String(d.run_id)) || '';
+      if (!ctx.matchesCwd(runPath)) continue;
       const repo = runRepoMap.get(String(d.run_id)) || 'orca';
 
       let verdict = 'agy_fit';
@@ -2094,6 +2158,8 @@ function collectOrca(candidates, ctx) {
           }
           const durSec = Math.max(0, Math.floor((endMs - startMs) / 1000));
           const reqText = String(rec.request || '').trim();
+          const botPath = String(rec.cwd || rec.workspace || rec.workspacePath || '');
+          if (ctx.cwdPrefix && !ctx.matchesCwd(botPath)) continue;
           botRequests.push({
             id: String(b.message_id),
             time: cnStart,
@@ -2125,9 +2191,9 @@ function collectOrca(candidates, ctx) {
 // Auth & Hardware Identity
 // ---------------------------------------------------------------------------
 
-async function resolveIngestUrl(cliUrl) {
+async function resolveIngestUrl(cliUrl, { persist = true } = {}) {
   if (cliUrl) {
-    saveAgentConfig({ ingestUrl: cliUrl });
+    if (persist) saveAgentConfig({ ingestUrl: cliUrl });
     return cliUrl;
   }
   const cfg = loadAgentConfig();
@@ -2137,7 +2203,7 @@ async function resolveIngestUrl(cliUrl) {
     console.error('❌ 未输入授权上传地址，已退出。');
     process.exit(1);
   }
-  saveAgentConfig({ ingestUrl: answer });
+  if (persist) saveAgentConfig({ ingestUrl: answer });
   console.log(`✅ 已保存授权地址至 ${CONFIG_PATH}（下次直接运行 node ${path.basename(process.argv[1])} 即可）`);
   return answer;
 }
@@ -2240,7 +2306,10 @@ async function main() {
   let remoteWm = {};
 
   if (!opts.dryRun || opts.url || fs.existsSync(CONFIG_PATH)) {
-    const pushUrlStr = opts.dryRun && !opts.url && !fs.existsSync(CONFIG_PATH) ? '' : await resolveIngestUrl(opts.url);
+    const pushUrlStr =
+      opts.dryRun && !opts.url && !fs.existsSync(CONFIG_PATH)
+        ? ''
+        : await resolveIngestUrl(opts.url, { persist: !opts.cwdPrefix });
     if (pushUrlStr) {
       pushUrl = new URL(pushUrlStr);
       const token = pushUrl.searchParams.get('token') || '';
@@ -2250,7 +2319,9 @@ async function main() {
         process.exit(1);
       }
 
-      const wmUrl = new URL('/api/ingest/watermark', pushUrl.origin);
+      const wmUrl = new URL(pushUrl.toString());
+      wmUrl.pathname = wmUrl.pathname.replace(/\/api\/ingest\/push\/?$/, '/api/ingest/watermark');
+      wmUrl.search = '';
       wmUrl.searchParams.set('token', token);
       if (machineParam) wmUrl.searchParams.set('machine', machineParam);
       wmUrl.searchParams.set('fingerprint', identity.fingerprint);
@@ -2258,7 +2329,7 @@ async function main() {
       wmUrl.searchParams.set('platform', identity.platform);
       wmUrl.searchParams.set('osUser', identity.osUser);
 
-      console.log(`🔗 正在连接服务器校验设备并获取增量水位线: ${wmUrl.origin} ...`);
+      console.log(`🔗 正在连接服务器校验设备并获取增量水位线: ${wmUrl.origin}${wmUrl.pathname} ...`);
       console.log(`💻 本机标识: ${identity.host} (${identity.platform}) · 指纹 ${identity.fingerprint.slice(0, 10)}...`);
       const wmRes = await requestJson(wmUrl, { method: 'GET', timeoutMs: 15_000 });
       const wmData = wmRes.data;
@@ -2274,7 +2345,8 @@ async function main() {
       }
 
       sealedWeeks = opts.rebuild ? new Set() : new Set(wmData.sealedWeeks || []);
-      remoteWm = opts.rebuild ? {} : wmData.sessionWatermarks || {};
+      // When explicit --since is passed (e.g. backfilling late uploads), bypass session mtime skip so missed earlier turns are scanned and idempotently upserted.
+      remoteWm = opts.rebuild || Boolean(opts.since) ? {} : wmData.sessionWatermarks || {};
       console.log(
         `👤 授权用户: ${wmData.user.displayName} (${wmData.user.username}) | 机器识别码: ${wmData.device?.machineCode || 'default'} | 已封存周: ${sealedWeeks.size} | 已有会话水位: ${Object.keys(remoteWm).length}`,
       );
@@ -2362,12 +2434,17 @@ async function main() {
   }
 
   const seenSessionKeys = new Set();
+  const normalizedCwdPrefix = normalizeFsPath(opts.cwdPrefix);
+  if (normalizedCwdPrefix) {
+    console.log(`📂 工作区路径前缀过滤 (--cwd-prefix): ${normalizedCwdPrefix}`);
+  }
   activeEndCn = untilDate ? `${untilDate} 23:59:59` : '';
   const ctx = {
     since: sinceDate,
     until: untilDate,
     startCn: `${sinceDate} 00:00:00`,
     endCn: activeEndCn,
+    cwdPrefix: normalizedCwdPrefix,
     sealedWeeks,
     remoteWm,
     projectsMap: new Map(),
@@ -2376,6 +2453,9 @@ async function main() {
     newWatermarks: {},
     seenTurnIds: new Set(),
     skippedUnchanged: 0,
+    matchesCwd(rawPath) {
+      return matchesCwdPrefix(rawPath, normalizedCwdPrefix);
+    },
     claimSession(canonicalId, rawKey) {
       const k1 = canonicalId.toLowerCase();
       const k2 = rawKey ? `raw:${rawKey.toLowerCase()}` : '';
@@ -2502,14 +2582,16 @@ async function main() {
   const filteredSwarmSessions = swarmSessions.filter((x) => repoAllowed(x.repo));
   const filteredSingleSessions = singleSessions.filter((x) => repoAllowed(x.repo));
 
-  // Save filter preferences so next run remembers them!
-  saveAgentConfig({
-    filterConfigured: true,
-    filterMode,
-    excludedAgents: [...excludedAgents],
-    excludedRepos: [...excludedRepos],
-    includedRepos: [...includedRepos],
-  });
+  // Save filter preferences so next run remembers them (skip when --cwd-prefix is used to avoid cross-workspace interference)
+  if (!normalizedCwdPrefix) {
+    saveAgentConfig({
+      filterConfigured: true,
+      filterMode,
+      excludedAgents: [...excludedAgents],
+      excludedRepos: [...excludedRepos],
+      includedRepos: [...includedRepos],
+    });
+  }
 
   // Link Orca dispatches to nearest preceding Codex turn
   ctx.turnsToPush.sort((a, b) => a.time.localeCompare(b.time));
@@ -2701,9 +2783,13 @@ async function main() {
     console.error(`❌ 上传失败: ${result.error || res.status}`);
     process.exit(1);
   }
-  saveAgentConfig({ lastUploadedDate: today });
+  if (!normalizedCwdPrefix) {
+    saveAgentConfig({ lastUploadedDate: today });
+  }
   console.log(`✅ ${result.message}`);
-  console.log(`💾 已记住本次上传时间 (${today}) 与平台/项目过滤配置，下次运行直接回车即可继续增量同步。`);
+  if (!normalizedCwdPrefix) {
+    console.log(`💾 已记住本次上传时间 (${today}) 与平台/项目过滤配置，下次运行直接回车即可继续增量同步。`);
+  }
 }
 
 main().catch((err) => {

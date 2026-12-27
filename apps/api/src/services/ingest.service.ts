@@ -322,6 +322,14 @@ export function pushIncrementalIngest(
       (r) => r.id,
     ),
   );
+  const existingOrcaSig = new Map<string, string>();
+  for (const r of db
+    .prepare('SELECT id, run_id, time, title FROM orca_dispatches WHERE owner_user_id = ?')
+    .all(auth.userId) as { id: string; run_id: string; time: string; title: string }[]) {
+    if (r.run_id && r.time) {
+      existingOrcaSig.set(`${r.run_id}\0${r.time}\0${r.title}`, r.id);
+    }
+  }
 
   // Scope IDs by user + machineCode so two machines of the same user NEVER collide on local session IDs!
   const prefix = `${auth.userId}:${auth.machineCode}:`;
@@ -446,7 +454,8 @@ export function pushIncrementalIngest(
         skippedWeeks.add(c.iso_week);
         continue;
       }
-      const cid = scopedId(c.id);
+      const orcaSigKey = c.run_id ? `${c.run_id}\0${c.time}\0${c.title || ''}` : '';
+      const cid = (orcaSigKey && existingOrcaSig.get(orcaSigKey)) || scopedId(c.id);
       const pid = c.parent_turn_id ? scopedId(c.parent_turn_id) : null;
       const isNew = !existingOrcaIds.has(cid);
       upsertOrca.run(
@@ -475,6 +484,7 @@ export function pushIncrementalIngest(
       if (isNew) {
         addedOrca += 1;
         existingOrcaIds.add(cid);
+        if (orcaSigKey) existingOrcaSig.set(orcaSigKey, cid);
       }
     }
 
