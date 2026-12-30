@@ -42,10 +42,16 @@ export function getAppConfig() {
   const localConfigRaw = process.env.LOCAL_SYNC_CONFIG || path.join('config', 'local.json');
   const localConfigPath = path.isAbsolute(localConfigRaw) ? localConfigRaw : path.resolve(ROOT_DIR, localConfigRaw);
 
+  const rawBasePath = (process.env.BASE_PATH || '').trim();
+  const basePath = rawBasePath && rawBasePath !== '/' ? `/${rawBasePath.replace(/^\/+|\/+$/g, '')}` : '';
+  const publicBaseUrl = (process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+
   return {
     rootDir: ROOT_DIR,
     host: process.env.HOST || '0.0.0.0',
     port: Number(process.env.PORT || 4190),
+    basePath,
+    publicBaseUrl,
     dbPath,
     localConfigPath,
     defaultAdminId: process.env.DEFAULT_ADMIN_ID || 'usr_admin',

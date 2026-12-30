@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { AuthUser, UserRole, UserStatus } from '@my-ai-life/shared';
+import { getAppConfig } from '../config/env.ts';
 import { getDb, nowCnStr } from '../db/sqlite.ts';
 import { generateToken, hashPassword, verifyPassword } from '../utils/crypto.ts';
 
@@ -13,9 +14,20 @@ export function getClientIp(req: IncomingMessage): string {
 }
 
 export function getBaseUrl(req: IncomingMessage): string {
-  const host = req.headers.host || '127.0.0.1:4190';
-  const proto = req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
-  return `${proto}://${host}`;
+  const cfg = getAppConfig();
+  if (cfg.publicBaseUrl) return cfg.publicBaseUrl;
+
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1:4190').split(',')[0].trim();
+  const protoHeader = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const proto = protoHeader === 'https' ? 'https' : 'http';
+
+  const rawPrefix = String(
+    req.headers['x-forwarded-prefix'] || req.headers['x-script-name'] || cfg.basePath || '',
+  )
+    .split(',')[0]
+    .trim();
+  const prefix = rawPrefix && rawPrefix !== '/' ? `/${rawPrefix.replace(/^\/+|\/+$/g, '')}` : '';
+  return `${proto}://${host}${prefix}`;
 }
 
 function mapAuthUser(row: Record<string, unknown>, baseUrl: string): AuthUser {

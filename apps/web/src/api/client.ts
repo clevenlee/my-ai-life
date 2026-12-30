@@ -22,12 +22,51 @@ import type {
 } from '@my-ai-life/shared';
 
 const TOKEN_KEY = 'mal_session_token';
-const BASE_URL = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
+
+/**
+ * Automatically detect deployment subpath prefix:
+ * - Uses build-time BASE_URL when explicitly set to an absolute subpath (e.g. `/ai-life/` -> `/ai-life`)
+ * - Falls back to runtime `window.location.pathname` when built with `./` or `/` (e.g. `https://host/ai-life/` -> `/ai-life`)
+ */
+export function detectAppBasePath(): string {
+  const envBase = (import.meta.env.BASE_URL || '').trim();
+  if (envBase && envBase !== '/' && envBase !== './' && envBase.startsWith('/')) {
+    return `/${envBase.replace(/^\/+|\/+$/g, '')}`;
+  }
+  if (typeof window === 'undefined') return '';
+  let p = window.location.pathname || '/';
+  p = p.replace(/\/index\.html$/i, '').replace(/\/+$/, '');
+  return p === '/' ? '' : p;
+}
 
 export function apiUrl(path: string): string {
   if (/^https?:\/\//i.test(path)) return path;
   const clean = path.replace(/^\/+/, '');
-  return `${BASE_URL}${clean}`;
+  const base = detectAppBasePath();
+  if (base) {
+    if (clean === base.slice(1) || clean.startsWith(`${base.slice(1)}/`)) return `/${clean}`;
+    return `${base}/${clean}`;
+  }
+  return `/${clean}`;
+}
+
+/**
+ * Automatically assemble device ingestUrl with the browser's actual origin + detected subpath
+ * (e.g. `https://example.com/ai-life/api/ingest/push?token=...`) even if reverse proxy omits X-Forwarded-Prefix.
+ */
+export function resolvePublicIngestUrl(rawUrl: string): string {
+  if (typeof window === 'undefined' || !rawUrl) return rawUrl;
+  try {
+    const u = new URL(rawUrl, window.location.origin);
+    const base = detectAppBasePath();
+    let pathname = u.pathname;
+    if (base && !pathname.startsWith(`${base}/`) && pathname !== base) {
+      pathname = `${base}${pathname.startsWith('/') ? pathname : `/${pathname}`}`;
+    }
+    return `${window.location.origin}${pathname}${u.search}`;
+  } catch {
+    return rawUrl;
+  }
 }
 
 export function getStoredToken(): string {
@@ -49,11 +88,13 @@ export function attachmentAuthUrl(url: string): string {
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const token = getStoredToken();
+  const base = detectAppBasePath();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...((init?.headers as Record<string, string>) || {}),
   };
   if (token) headers.Authorization = `Bearer ${token}`;
+  if (base) headers['X-Forwarded-Prefix'] = base;
 
   const resolvedUrl = apiUrl(url);
   const res = await fetch(resolvedUrl, { ...init, headers });

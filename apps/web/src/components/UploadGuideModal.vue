@@ -89,8 +89,8 @@
             </div>
 
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-              <input :value="d.ingestUrl" class="ctrl" readonly style="flex:1;min-width:260px;font-family:monospace;font-size:11.5px;background:#f8fafc;" />
-              <button type="button" class="btn btn-sm btn-primary" @click="doCopy(d.ingestUrl, `已复制 ${d.machineCode} 上报 URL`)">📋 复制 URL</button>
+              <input :value="displayUrl(d)" class="ctrl" readonly style="flex:1;min-width:260px;font-family:monospace;font-size:11.5px;background:#f8fafc;" />
+              <button type="button" class="btn btn-sm btn-primary" @click="doCopy(displayUrl(d), `已复制 ${d.machineCode} 上报 URL`)">📋 复制 URL</button>
               <button
                 type="button"
                 class="btn btn-sm"
@@ -124,10 +124,14 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { AuthUser, UserIngestDevice } from '@my-ai-life/shared';
-import { api, apiUrl } from '../api/client';
+import { api, apiUrl, resolvePublicIngestUrl } from '../api/client';
 import { attachDialogLightDismissFallback, copyToClipboard } from '../utils/format';
 
 const agentDownloadUrl = apiUrl('/api/agent/download');
+
+function displayUrl(d: UserIngestDevice): string {
+  return resolvePublicIngestUrl(d.ingestUrl);
+}
 
 const props = defineProps<{ open: boolean; user: AuthUser }>();
 const emit = defineEmits<{
@@ -163,7 +167,7 @@ function applyPresetMonth() {
 }
 
 function buildSyncCommand(d: UserIngestDevice): string {
-  const parts = [`node my-ai-life-sync-agent.mjs --url "${d.ingestUrl}"`];
+  const parts = [`node my-ai-life-sync-agent.mjs --url "${displayUrl(d)}"`];
   if (sinceDate.value) parts.push(`--since ${sinceDate.value}`);
   if (untilDate.value) parts.push(`--until ${untilDate.value}`);
   return parts.join(' ');

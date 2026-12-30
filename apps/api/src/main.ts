@@ -61,7 +61,7 @@ const server = http.createServer(async (req, res) => {
   // Local CORS for dev server convenience
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Ingest-Token');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Ingest-Token, X-Forwarded-Prefix');
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
     res.end();
@@ -69,6 +69,10 @@ const server = http.createServer(async (req, res) => {
   }
 
   const url = new URL(req.url || '/', `http://${req.headers.host || `${HOST}:${PORT}`}`);
+  // Support optional BASE_PATH when reverse proxy forwards full subpath without stripping it
+  if (cfg.basePath && (url.pathname === cfg.basePath || url.pathname.startsWith(`${cfg.basePath}/`))) {
+    url.pathname = url.pathname.slice(cfg.basePath.length) || '/';
+  }
   const handled = await handleApiRequest(req, res, url);
   if (!handled) {
     serveStatic(req, res, url.pathname);
