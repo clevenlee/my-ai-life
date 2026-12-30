@@ -464,6 +464,23 @@ let coachingSeq = 0;
 let coachingAbort: AbortController | null = null;
 let dirty = false;
 
+function clearOwnerReviewData() {
+  review.value = null;
+  coachingItems.value = [];
+  selectedCoachingId.value = '';
+  insightCards.value = [];
+}
+
+function markDirty(clearData = false) {
+  reviewSeq += 1;
+  coachingSeq += 1;
+  reviewAbort?.abort();
+  coachingAbort?.abort();
+  loading.value = false;
+  dirty = true;
+  if (clearData) clearOwnerReviewData();
+}
+
 async function loadCoaching() {
   coachingAbort?.abort();
   const seq = ++coachingSeq;
@@ -500,6 +517,7 @@ async function loadReview() {
   reviewAbort?.abort();
   reviewAbort = new AbortController();
   const seq = ++reviewSeq;
+  dirty = false;
   loading.value = true;
   try {
     const data = await api.getWorkReview(
@@ -514,7 +532,6 @@ async function loadReview() {
     );
     if (seq !== reviewSeq) return;
     review.value = data;
-    dirty = false;
     if (granularity.value !== 'custom') {
       periodKey.value = data.periodKey;
     }
@@ -526,6 +543,7 @@ async function loadReview() {
     }
   } catch (err) {
     if (isAbortError(err) || seq !== reviewSeq) return;
+    dirty = true;
     emit('toast', `加载工作复盘失败：${errMsg(err)}`);
   } finally {
     if (seq === reviewSeq) loading.value = false;
@@ -558,14 +576,16 @@ onBeforeUnmount(() => {
 });
 
 watch(
-  () => [props.refreshTick, props.ownerId, props.canViewCoaching],
-  () => {
+  () => [props.refreshTick, props.ownerId, props.canViewCoaching] as const,
+  ([, newOwner], [, oldOwner]) => {
+    const ownerChanged = newOwner !== oldOwner;
     periodKey.value = '';
+    if (ownerChanged) clearOwnerReviewData();
     if (props.active) {
       loadReview();
       loadCoaching();
     } else {
-      dirty = true;
+      markDirty(ownerChanged);
     }
   },
 );

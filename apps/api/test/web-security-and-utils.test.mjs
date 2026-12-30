@@ -164,8 +164,9 @@ test('format utils: fmtSize, errMsg, and zero-denominator safe percentages', () 
   assert.equal(typeof formatUtils.fmtInt, 'function');
   assert.equal(typeof formatUtils.fmtHoursFromMin, 'function');
 
-  // 0 / 0 must yield 0.0 for BOTH primary and complement (NEVER 100.0!)
+  // 0 / 0 and non-zero / 0 must yield 0.0 for BOTH primary and complement (NEVER 100.0 or Infinity!)
   assert.equal(formatUtils.safePct(0, 0), '0.0');
+  assert.equal(formatUtils.safePct(1, 0), '0.0');
   assert.equal(formatUtils.safeComplementPct(0, 0), '0.0');
   assert.equal(formatUtils.safePct(undefined, undefined), '0.0');
   assert.equal(formatUtils.safeComplementPct(undefined, undefined), '0.0');
@@ -194,12 +195,18 @@ test('attachmentAuthUrl: only attaches token for same-origin /api/attachments/ U
     assert.equal(attachmentAuthUrl('/api/overview'), '/api/overview');
     assert.equal(attachmentAuthUrl('https://app.example.com/public/logo.png'), 'https://app.example.com/public/logo.png');
 
-    // Same-origin /api/attachments/ MUST attach token
+    // Same-origin /api/attachments/ MUST attach token (and place token BEFORE #fragment)
     assert.equal(attachmentAuthUrl('/api/attachments/att_123'), '/api/attachments/att_123?token=tok_secret_abc');
     assert.equal(attachmentAuthUrl('/api/attachments/att_123?v=2'), '/api/attachments/att_123?v=2&token=tok_secret_abc');
+    assert.equal(attachmentAuthUrl('/api/attachments/att_123#page=2'), '/api/attachments/att_123?token=tok_secret_abc#page=2');
+    assert.equal(attachmentAuthUrl('/api/attachments/att_123?v=2#top'), '/api/attachments/att_123?v=2&token=tok_secret_abc#top');
     assert.equal(
       attachmentAuthUrl('https://app.example.com/api/attachments/att_123'),
       'https://app.example.com/api/attachments/att_123?token=tok_secret_abc',
+    );
+    assert.equal(
+      attachmentAuthUrl('https://app.example.com/api/attachments/att_123#sec'),
+      'https://app.example.com/api/attachments/att_123?token=tok_secret_abc#sec',
     );
   });
 
@@ -290,6 +297,99 @@ test('client.ts: getPromptTags caches results and invalidates on admin tag mutat
 
       await api.getPromptTags(true);
       assert.equal(fetchCalls, 3, 'getPromptTags after mutation must refetch');
+    });
+  } finally {
+    invalidatePromptTagsCache();
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('client.ts: stale 401 from an old session token does NOT kick out a newly logged-in session', async () => {
+  const { api, setUnauthorizedHandler, getStoredToken, setStoredToken } = await import('../../web/src/api/client.ts');
+  const prevFetch = globalThis.fetch;
+  let unauthorizedCount = 0;
+
+  try {
+    await withBrowserGlobals({ origin: 'https://app.example.com', pathname: '/', token: 'tok_old_session' }, async () => {
+      setUnauthorizedHandler(() => {
+        unauthorizedCount += 1;
+      });
+
+      let resolveStaleFetch;
+      globalThis.fetch = () =>
+        new Promise((resolve) => {
+          resolveStaleFetch = resolve;
+        });
+
+      // Start request under old session token
+      const staleReq = api.getOverview();
+
+      // User logs in with a brand new session token before the stale request resolves
+      setStoredToken('tok_new_session');
+
+      // Stale request returns 401
+      resolveStaleFetch({
+        ok: false,
+        status: 401,
+        json: async () => ({ error: 'Old session expired' }),
+      });
+
+      await assert.rejects(() => staleReq, /Old session expired/);
+      assert.equal(unauthorizedCount, 0, 'stale 401 must not invoke unauthorizedHandler');
+      assert.equal(getStoredToken(), 'tok_new_session', 'new session token must remain intact');
+    });
+  } finally {
+    setUnauthorizedHandler(null);
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('client.ts: getPromptTags in-flight stale GET cannot pollute cache after invalidatePromptTagsCache()', async () => {
+  const { api, invalidatePromptTagsCache } = await import('../../web/src/api/client.ts');
+  const prevFetch = globalThis.fetch;
+
+  try {
+    await withBrowserGlobals({ origin: 'https://app.example.com', pathname: '/', token: 'tok_admin_999' }, async () => {
+      invalidatePromptTagsCache();
+
+      let resolveStaleGet;
+      let fetchCalls = 0;
+      globalThis.fetch = () => {
+        fetchCalls += 1;
+        if (fetchCalls === 1) {
+          return new Promise((resolve) => {
+            resolveStaleGet = resolve;
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            items: [{ id: 'fresh', name: 'FreshTag', groupType: 'scenario', enabled: true, sortOrder: 1, createdAt: '', updatedAt: '' }],
+          }),
+        });
+      };
+
+      // Start slow GET #1
+      const p1 = api.getPromptTags(true);
+
+      // Before GET #1 resolves, admin mutates tags -> cache invalidated
+      invalidatePromptTagsCache();
+
+      // Now stale GET #1 resolves with old data
+      resolveStaleGet({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          items: [{ id: 'stale', name: 'StaleTag', groupType: 'scenario', enabled: true, sortOrder: 1, createdAt: '', updatedAt: '' }],
+        }),
+      });
+      await p1;
+
+      // Subsequent GET #2 MUST NOT receive stale cached data; it must hit fetch again
+      const res2 = await api.getPromptTags(true);
+      assert.equal(fetchCalls, 2, 'subsequent getPromptTags must refetch instead of returning polluted stale cache');
+      assert.equal(res2.items[0]?.id, 'fresh');
     });
   } finally {
     invalidatePromptTagsCache();

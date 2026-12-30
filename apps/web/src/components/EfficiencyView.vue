@@ -622,18 +622,27 @@ let reqSeq = 0;
 let abortCtrl: AbortController | null = null;
 let dirty = false;
 
+function markDirty(clearData = false) {
+  reqSeq += 1;
+  abortCtrl?.abort();
+  loading.value = false;
+  dirty = true;
+  if (clearData) eff.value = null;
+}
+
 async function loadEff() {
   abortCtrl?.abort();
   abortCtrl = new AbortController();
   const seq = ++reqSeq;
+  dirty = false;
   loading.value = true;
   try {
     const res = await api.getEfficiency(props.ownerId, abortCtrl.signal);
     if (seq !== reqSeq) return;
     eff.value = res;
-    dirty = false;
   } catch (err) {
     if (isAbortError(err) || seq !== reqSeq) return;
+    dirty = true;
     emit('toast', `加载执行效率失败：${errMsg(err)}`);
   } finally {
     if (seq === reqSeq) loading.value = false;
@@ -650,10 +659,12 @@ onBeforeUnmount(() => {
 });
 
 watch(
-  () => [props.refreshTick, props.ownerId],
-  () => {
+  () => [props.refreshTick, props.ownerId] as const,
+  ([, newOwner], [, oldOwner]) => {
+    const ownerChanged = newOwner !== oldOwner;
+    if (ownerChanged) eff.value = null;
     if (props.active) loadEff();
-    else dirty = true;
+    else markDirty(ownerChanged);
   },
 );
 

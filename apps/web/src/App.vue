@@ -138,11 +138,11 @@
       </div>
     </section>
 
-    <!-- Main Views -->
+    <!-- Main Views (all owner-scoped props come from the same committed `overview` snapshot) -->
     <main v-if="overview">
       <WorkReviewView
         v-show="activeTab === 'review'"
-        :owner-id="selectedOwnerId"
+        :owner-id="overview.ownerUser.id"
         :is-self="overview.ownerUser.isSelf"
         :can-view-coaching="overview.ownerUser.isSelf || currentUser.role === 'admin'"
         :refresh-tick="refreshTick"
@@ -156,7 +156,7 @@
       <DevTimelineView
         v-if="timelineLoaded || activeTab === 'timeline'"
         v-show="activeTab === 'timeline'"
-        :owner-id="selectedOwnerId"
+        :owner-id="overview.ownerUser.id"
         :is-self="overview.ownerUser.isSelf"
         :weeks="overview.weeks"
         :repos="overview.repos"
@@ -177,7 +177,7 @@
       <EfficiencyView
         v-if="effLoaded || activeTab === 'efficiency'"
         v-show="activeTab === 'efficiency'"
-        :owner-id="selectedOwnerId"
+        :owner-id="overview.ownerUser.id"
         :refresh-tick="refreshTick"
         :active="activeTab === 'efficiency'"
         @toast="showToast"
@@ -186,7 +186,7 @@
       <PromptClinicView
         v-if="promptsLoaded || activeTab === 'prompts'"
         v-show="activeTab === 'prompts'"
-        :owner-id="selectedOwnerId"
+        :owner-id="overview.ownerUser.id"
         :is-self="overview.ownerUser.isSelf"
         :training-mode="trainingMode"
         :repos="overview.repos"
@@ -302,13 +302,14 @@
       @close="uploadModalOpen = false"
       @toast="showToast"
     />
-
-    <div ref="toastRef" popover="manual" class="toast" :class="{ visible: Boolean(toastMsg) }">{{ toastMsg }}</div>
   </div>
+
+  <!-- Top-level Toast: persists across auth transitions (e.g. 401 session-expired notice) -->
+  <div ref="toastRef" popover="manual" class="toast" :class="{ visible: Boolean(toastMsg) }">{{ toastMsg }}</div>
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { type Component, computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import type { AuthUser, OverviewResponse } from '@my-ai-life/shared';
 import {
   api,
@@ -323,21 +324,31 @@ import type { PromptCaseDraft } from './components/PromptCaseModal.vue';
 import WorkReviewView from './components/WorkReviewView.vue';
 import { errMsg, isAbortError } from './utils/format';
 
-// Non-default views & modals loaded on-demand via Vite code splitting
-const AdminDashboardView = defineAsyncComponent(() => import('./components/AdminDashboardView.vue'));
-const DevTimelineView = defineAsyncComponent(() => import('./components/DevTimelineView.vue'));
-const EfficiencyView = defineAsyncComponent(() => import('./components/EfficiencyView.vue'));
-const PromptClinicView = defineAsyncComponent(() => import('./components/PromptClinicView.vue'));
-const AiArenaView = defineAsyncComponent(() => import('./views/AiArenaView.vue'));
-const TeamHallView = defineAsyncComponent(() => import('./components/TeamHallView.vue'));
-const FavoritesView = defineAsyncComponent(() => import('./components/FavoritesView.vue'));
+function lazyComponent<T extends Component>(loader: () => Promise<T>) {
+  return defineAsyncComponent({
+    loader,
+    onError(_err, retry, fail, attempts) {
+      if (attempts <= 2) retry();
+      else fail();
+    },
+  });
+}
 
-const ReaderDialog = defineAsyncComponent(() => import('./components/ReaderDialog.vue'));
-const FavoriteModal = defineAsyncComponent(() => import('./components/FavoriteModal.vue'));
-const PromptCaseModal = defineAsyncComponent(() => import('./components/PromptCaseModal.vue'));
-const WechatModal = defineAsyncComponent(() => import('./components/WechatModal.vue'));
-const ShareModal = defineAsyncComponent(() => import('./components/ShareModal.vue'));
-const UploadGuideModal = defineAsyncComponent(() => import('./components/UploadGuideModal.vue'));
+// Non-default views & modals loaded on-demand via Vite code splitting
+const AdminDashboardView = lazyComponent(() => import('./components/AdminDashboardView.vue'));
+const DevTimelineView = lazyComponent(() => import('./components/DevTimelineView.vue'));
+const EfficiencyView = lazyComponent(() => import('./components/EfficiencyView.vue'));
+const PromptClinicView = lazyComponent(() => import('./components/PromptClinicView.vue'));
+const AiArenaView = lazyComponent(() => import('./views/AiArenaView.vue'));
+const TeamHallView = lazyComponent(() => import('./components/TeamHallView.vue'));
+const FavoritesView = lazyComponent(() => import('./components/FavoritesView.vue'));
+
+const ReaderDialog = lazyComponent(() => import('./components/ReaderDialog.vue'));
+const FavoriteModal = lazyComponent(() => import('./components/FavoriteModal.vue'));
+const PromptCaseModal = lazyComponent(() => import('./components/PromptCaseModal.vue'));
+const WechatModal = lazyComponent(() => import('./components/WechatModal.vue'));
+const ShareModal = lazyComponent(() => import('./components/ShareModal.vue'));
+const UploadGuideModal = lazyComponent(() => import('./components/UploadGuideModal.vue'));
 
 const authChecked = ref(false);
 const currentUser = ref<AuthUser | null>(null);
@@ -382,6 +393,7 @@ const shareModalOpen = ref(false);
 const uploadModalOpen = ref(false);
 const jumpRequest = ref<{ week?: string; repo?: string; anchorId?: string; seq: number } | null>(null);
 let jumpSeq = 0;
+const removingFavIds = new Set<string>();
 
 watch(activeTab, (t) => {
   if (t === 'timeline') timelineLoaded.value = true;
@@ -422,6 +434,7 @@ function showToast(msg: string) {
 function resetSessionState() {
   overviewAbort?.abort();
   overviewSeq += 1;
+  removingFavIds.clear();
   invalidatePromptTagsCache();
 
   currentUser.value = null;
@@ -491,34 +504,45 @@ async function onAuthenticated(user: AuthUser) {
 }
 
 async function logout() {
+  const logoutToken = getStoredToken();
   try {
     await api.logout();
   } catch {
     // ignore
   }
-  setStoredToken('');
-  resetSessionState();
+  if (!logoutToken || getStoredToken() === logoutToken) {
+    setStoredToken('');
+    resetSessionState();
+  }
 }
 
-async function loadOverview() {
-  if (!currentUser.value) return;
+async function loadOverview(onApplied?: () => void): Promise<boolean> {
+  if (!currentUser.value) return false;
   overviewAbort?.abort();
   overviewAbort = new AbortController();
   const seq = ++overviewSeq;
   const targetOwnerId = selectedOwnerId.value || currentUser.value.id;
   try {
     const res = await api.getOverview(targetOwnerId, overviewAbort.signal);
-    if (seq !== overviewSeq || !currentUser.value) return;
+    if (seq !== overviewSeq || !currentUser.value) return false;
     overview.value = res;
+    selectedOwnerId.value = res.ownerUser.id;
+    onApplied?.();
+    return true;
   } catch (err) {
-    if (isAbortError(err) || seq !== overviewSeq) return;
+    if (isAbortError(err) || seq !== overviewSeq) return false;
     showToast(`加载数据失败：${errMsg(err)}`);
+    return false;
   }
 }
 
 async function onOwnerChanged() {
-  await loadOverview();
-  refreshTick.value += 1;
+  const ok = await loadOverview(() => {
+    refreshTick.value += 1;
+  });
+  if (!ok && overview.value) {
+    selectedOwnerId.value = overview.value.ownerUser.id;
+  }
 }
 
 async function switchToSelf() {
@@ -528,8 +552,9 @@ async function switchToSelf() {
 }
 
 async function onAdminSynced() {
-  await loadOverview();
-  refreshTick.value += 1;
+  await loadOverview(() => {
+    refreshTick.value += 1;
+  });
 }
 
 function toggleTrainingMode() {
@@ -579,36 +604,41 @@ function openUploadModal() {
 }
 
 async function onPromptCaseSaved() {
-  await loadOverview();
-  refreshTick.value += 1;
+  await loadOverview(() => {
+    refreshTick.value += 1;
+  });
 }
 
 function onFavoriteMutated() {
-  // Update favorite count locally instead of triggering full overview + all-tab refresh storm!
-  const isNew = !favModal.draft?.id;
-  if (isNew && overview.value) {
-    overview.value.stats.favoriteCount = (overview.value.stats.favoriteCount || 0) + 1;
-  }
+  // Reconcile authoritative favoriteCount via overview without broadcasting refreshTick to unrelated tabs
   favTick.value += 1;
+  void loadOverview();
 }
 
 async function removeFavorite(favId: string) {
+  if (!favId || removingFavIds.has(favId)) return;
+  removingFavIds.add(favId);
   try {
     await api.deleteFavorite(favId);
-    if (overview.value) {
-      overview.value.stats.favoriteCount = Math.max(0, (overview.value.stats.favoriteCount || 0) - 1);
-    }
     favTick.value += 1;
+    void loadOverview();
     showToast('已取消收藏');
   } catch (err) {
     showToast(`取消收藏失败：${errMsg(err)}`);
+  } finally {
+    removingFavIds.delete(favId);
   }
 }
 
 async function onWechatCreated(payload: { id: string; isoWeek: string }) {
-  await loadOverview();
-  jumpToTimeline({ week: payload.isoWeek, anchorId: payload.id });
-  refreshTick.value += 1;
+  const ok = await loadOverview(() => {
+    jumpToTimeline({ week: payload.isoWeek, anchorId: payload.id });
+    refreshTick.value += 1;
+  });
+  if (!ok) {
+    jumpToTimeline({ week: payload.isoWeek, anchorId: payload.id });
+    refreshTick.value += 1;
+  }
 }
 
 function jumpToTimeline(payload: { week?: string; repo?: string; anchorId?: string }) {

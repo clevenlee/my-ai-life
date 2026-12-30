@@ -194,19 +194,27 @@ let abortCtrl: AbortController | null = null;
 let flashTimer: ReturnType<typeof setTimeout> | null = null;
 let dirty = false;
 
+function markDirty() {
+  reqSeq += 1;
+  abortCtrl?.abort();
+  loading.value = false;
+  dirty = true;
+}
+
 async function loadFavorites() {
   abortCtrl?.abort();
   abortCtrl = new AbortController();
   const seq = ++reqSeq;
+  dirty = false;
   loading.value = true;
   try {
     const res = await api.getFavorites(undefined, abortCtrl.signal);
     if (seq !== reqSeq) return;
     items.value = res.items;
     if (!activeId.value && items.value.length) activeId.value = items.value[0].id;
-    dirty = false;
   } catch (err) {
     if (isAbortError(err) || seq !== reqSeq) return;
+    dirty = true;
     emit('toast', `加载个人收藏失败：${errMsg(err)}`);
   } finally {
     if (seq === reqSeq) loading.value = false;
@@ -294,7 +302,7 @@ watch(
   () => [props.refreshTick, props.favTick],
   () => {
     if (props.active) loadFavorites();
-    else dirty = true;
+    else markDirty();
   },
 );
 

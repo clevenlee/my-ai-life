@@ -113,18 +113,18 @@
               >
                 ⌨️ 复制命令
               </button>
-              <button type="button" class="btn btn-sm" :disabled="busyDeviceId === d.id" @click="rotateDev(d)">🔄 重置 Token</button>
+              <button type="button" class="btn btn-sm" :disabled="Boolean(busyDeviceId)" @click="rotateDev(d)">🔄 重置 Token</button>
               <button
                 v-if="d.boundFingerprint"
                 type="button"
                 class="btn btn-sm"
-                :disabled="busyDeviceId === d.id"
+                :disabled="Boolean(busyDeviceId)"
                 title="更换新电脑时可先解绑原硬件指纹，下次运行自动绑定新电脑"
                 @click="unbindDev(d)"
               >
                 🔓 解绑指纹
               </button>
-              <button v-if="devices.length > 1" type="button" class="btn btn-sm btn-danger" :disabled="busyDeviceId === d.id" @click="removeDev(d)">🗑️ 删除</button>
+              <button v-if="devices.length > 1" type="button" class="btn btn-sm btn-danger" :disabled="Boolean(busyDeviceId)" @click="removeDev(d)">🗑️ 删除</button>
             </div>
           </div>
         </div>

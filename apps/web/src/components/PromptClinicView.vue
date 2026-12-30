@@ -409,6 +409,17 @@ let abortCtrl: AbortController | null = null;
 let dirty = false;
 let dirtyClearPending = true;
 
+function markDirty(clearData = false) {
+  reqSeq += 1;
+  abortCtrl?.abort();
+  loading.value = false;
+  dirty = true;
+  if (clearData) {
+    cases.value = [];
+    activeId.value = '';
+  }
+}
+
 function clearPendingRemoved() {
   for (const k of Object.keys(pendingRemoved)) delete pendingRemoved[k];
 }
@@ -434,6 +445,7 @@ async function loadCases(clearPending = true) {
   const reqOwnerId = props.ownerId;
   const reqMode: PromptCaseStatus = props.isSelf && !props.trainingMode ? listMode.value : 'active';
   listMode.value = reqMode;
+  dirty = false;
   loading.value = true;
   try {
     const prevRemovedItems =
@@ -452,9 +464,9 @@ async function loadCases(clearPending = true) {
     if (!activeId.value || !cases.value.some((x) => x.id === activeId.value)) {
       activeId.value = cases.value[0]?.id || '';
     }
-    dirty = false;
   } catch (err) {
     if (isAbortError(err) || seq !== reqSeq) return;
+    dirty = true;
     emit('toast', `加载优秀提示词失败：${errMsg(err)}`);
   } finally {
     if (seq === reqSeq) loading.value = false;
@@ -691,11 +703,12 @@ watch(
       listMode.value = 'active';
       clearPendingRemoved();
       cases.value = [];
+      activeId.value = '';
     }
     if (props.active) {
       loadCases(ownerChanged);
     } else {
-      dirty = true;
+      markDirty(ownerChanged);
       if (ownerChanged) dirtyClearPending = true;
     }
   },
@@ -719,7 +732,7 @@ watch(
       listMode.value = 'active';
       if (props.active) loadCases(true);
       else {
-        dirty = true;
+        markDirty(true);
         dirtyClearPending = true;
       }
     }

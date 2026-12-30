@@ -817,9 +817,13 @@ async function onUserDataPurged() {
   await loadDashboard();
 }
 
+let tagsSeq = 0;
+
 async function loadPromptTags(forceRefresh = false) {
+  const seq = ++tagsSeq;
   try {
     const res = await api.getPromptTags(true, forceRefresh);
+    if (seq !== tagsSeq) return;
     promptTags.value = res.items;
   } catch {
     // ignore

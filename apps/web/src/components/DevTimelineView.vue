@@ -475,9 +475,25 @@ let dirty = false;
 let lastHandledJumpSeq = 0;
 let sentinelObserver: IntersectionObserver | null = null;
 
+function markDirty(clearData = false) {
+  reqSeq += 1;
+  abortCtrl?.abort();
+  if (searchTimer) {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+  loading.value = false;
+  dirty = true;
+  if (clearData) {
+    nodes.value = [];
+    activeNodeId.value = '';
+  }
+}
+
 function debouncedLoad() {
   if (searchTimer) clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
+    searchTimer = null;
     loadTimeline();
   }, 180);
 }
@@ -487,6 +503,9 @@ async function loadTimeline(resetLimit = true) {
     currentWeek.value = props.defaultWeek || props.weeks[0].isoWeek;
   }
   if (!currentWeek.value) {
+    reqSeq += 1;
+    abortCtrl?.abort();
+    loading.value = false;
     nodes.value = [];
     dirty = false;
     return;
@@ -494,6 +513,7 @@ async function loadTimeline(resetLimit = true) {
   abortCtrl?.abort();
   abortCtrl = new AbortController();
   const seq = ++reqSeq;
+  dirty = false;
   loading.value = true;
   try {
     const res = await api.getTimeline(
@@ -510,9 +530,9 @@ async function loadTimeline(resetLimit = true) {
     if (seq !== reqSeq) return;
     nodes.value = res.nodes;
     if (resetLimit) visibleLimit.value = PAGE_SIZE;
-    dirty = false;
   } catch (err) {
     if (isAbortError(err) || seq !== reqSeq) return;
+    dirty = true;
     emit('toast', `加载开发记录失败：${errMsg(err)}`);
   } finally {
     if (seq === reqSeq) loading.value = false;
@@ -661,50 +681,55 @@ onBeforeUnmount(() => {
 });
 
 watch(
-  () => [props.ownerId, props.defaultWeek, props.refreshTick, props.favTick] as const,
-  ([newOwner, newDefaultWeek, newRefresh, newFav], [oldOwner, oldDefaultWeek, oldRefresh, oldFav]) => {
+  () => [props.ownerId, props.defaultWeek, props.refreshTick, props.favTick, props.active, props.jumpRequest] as const,
+  ([newOwner, newDefaultWeek, newRefresh, newFav, isActive, jumpReq], [oldOwner, oldDefaultWeek, oldRefresh, oldFav]) => {
     const ownerChanged = newOwner !== oldOwner;
-    const onlyFavChanged = !ownerChanged && newDefaultWeek === oldDefaultWeek && newRefresh === oldRefresh && newFav !== oldFav;
+    const defaultWeekChanged = newDefaultWeek !== oldDefaultWeek;
+    const currentWeekInvalid = Boolean(currentWeek.value && !props.weeks.some((w) => w.isoWeek === currentWeek.value));
+    const dataChanged = ownerChanged || defaultWeekChanged || newRefresh !== oldRefresh || newFav !== oldFav;
+    const onlyFavChanged = !ownerChanged && !defaultWeekChanged && newRefresh === oldRefresh && newFav !== oldFav;
+
     if (ownerChanged) {
       clearSelection();
       selectMode.value = false;
-      currentWeek.value = newDefaultWeek || '';
       repoFilter.value = 'all';
-      if (!currentWeek.value) {
-        nodes.value = [];
-        dirty = false;
-        return;
-      }
-    } else if (!currentWeek.value && newDefaultWeek) {
-      currentWeek.value = newDefaultWeek;
+      nodes.value = [];
+      activeNodeId.value = '';
     }
 
-    if (props.jumpRequest && props.jumpRequest.seq !== lastHandledJumpSeq) {
+    if (ownerChanged || defaultWeekChanged || currentWeekInvalid || !currentWeek.value) {
+      const nextWeek = newDefaultWeek || props.weeks[0]?.isoWeek || '';
+      if (nextWeek !== currentWeek.value) {
+        clearSelection();
+        currentWeek.value = nextWeek;
+      }
+    }
+
+    // Always prioritize an unhandled jumpRequest before generic active/dirty refresh to prevent double-fetch!
+    if (isActive && jumpReq && jumpReq.seq !== lastHandledJumpSeq) {
+      handleJumpRequest(jumpReq);
       return;
     }
 
-    if (props.active) {
+    if (!isActive) {
+      if (dataChanged || currentWeekInvalid) {
+        markDirty(ownerChanged);
+      }
+      return;
+    }
+
+    if (!currentWeek.value) {
+      reqSeq += 1;
+      abortCtrl?.abort();
+      loading.value = false;
+      nodes.value = [];
+      dirty = false;
+      return;
+    }
+
+    if (dataChanged || currentWeekInvalid || dirty) {
       loadTimeline(!onlyFavChanged);
-    } else {
-      dirty = true;
     }
-  },
-);
-
-watch(
-  () => props.active,
-  (isActive) => {
-    if (isActive && dirty) {
-      loadTimeline();
-    }
-  },
-);
-
-watch(
-  () => props.jumpRequest,
-  (req) => {
-    if (!req || req.seq === lastHandledJumpSeq) return;
-    handleJumpRequest(req);
   },
 );
 </script>

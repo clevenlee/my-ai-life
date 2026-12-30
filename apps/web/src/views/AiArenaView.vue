@@ -195,10 +195,18 @@ let reqSeq = 0;
 let abortCtrl: AbortController | null = null;
 let dirty = false;
 
+function markDirty() {
+  reqSeq += 1;
+  abortCtrl?.abort();
+  loading.value = false;
+  dirty = true;
+}
+
 async function loadLeaderboard() {
   abortCtrl?.abort();
   abortCtrl = new AbortController();
   const seq = ++reqSeq;
+  dirty = false;
   loading.value = true;
   try {
     const res = await api.getArenaLeaderboard(
@@ -211,9 +219,9 @@ async function loadLeaderboard() {
     if (seq !== reqSeq) return;
     leaderboard.value = res;
     selectedPeriodKey.value = res.periodKey;
-    dirty = false;
   } catch (err) {
     if (isAbortError(err) || seq !== reqSeq) return;
+    dirty = true;
     emit('toast', `加载擂台榜单失败：${errMsg(err)}`);
   } finally {
     if (seq === reqSeq) loading.value = false;
@@ -240,7 +248,7 @@ watch(
   () => props.refreshTick,
   () => {
     if (props.active) loadLeaderboard();
-    else dirty = true;
+    else markDirty();
   },
 );
 

@@ -109,8 +109,8 @@ export function attachmentAuthUrl(url: string): string {
 
   const base = detectAppBasePath();
   const attPrefix = `${base}/api/attachments/`;
+  const token = getStoredToken();
 
-  let target = trimmed;
   if (/^https?:\/\//i.test(trimmed)) {
     if (typeof window === 'undefined') return trimmed;
     try {
@@ -118,23 +118,26 @@ export function attachmentAuthUrl(url: string): string {
       if (parsed.origin !== window.location.origin || !parsed.pathname.startsWith(attPrefix)) {
         return trimmed;
       }
-      target = trimmed;
+      if (!token) return trimmed;
+      parsed.searchParams.set('token', token);
+      return parsed.toString();
     } catch {
       return trimmed;
     }
-  } else {
-    const resolved = apiUrl(trimmed);
-    const pathOnly = resolved.split(/[?#]/, 1)[0];
-    if (!pathOnly.startsWith(attPrefix)) {
-      return trimmed;
-    }
-    target = resolved;
   }
 
-  const token = getStoredToken();
-  if (!token) return target;
-  const sep = target.includes('?') ? '&' : '?';
-  return `${target}${sep}token=${encodeURIComponent(token)}`;
+  const resolved = apiUrl(trimmed);
+  try {
+    const parsed = new URL(resolved, 'https://mal.invalid');
+    if (!parsed.pathname.startsWith(attPrefix)) {
+      return trimmed;
+    }
+    if (!token) return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    parsed.searchParams.set('token', token);
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return trimmed;
+  }
 }
 
 function buildQuery(params?: Record<string, string | number | boolean | undefined | null>): string {
@@ -156,20 +159,25 @@ function jsonInit(method: 'POST' | 'PUT' | 'DELETE', body?: unknown, signal?: Ab
 }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const token = getStoredToken();
+  const reqToken = getStoredToken();
   const base = detectAppBasePath();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...((init?.headers as Record<string, string>) || {}),
   };
-  if (token) headers.Authorization = `Bearer ${token}`;
+  if (reqToken) headers.Authorization = `Bearer ${reqToken}`;
   if (base) headers['X-Forwarded-Prefix'] = base;
 
   const resolvedUrl = apiUrl(url);
   const res = await fetch(resolvedUrl, { ...init, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    if (res.status === 401 && !url.replace(/^\/+/, '').startsWith('api/auth/login')) {
+    if (
+      res.status === 401 &&
+      !url.replace(/^\/+/, '').startsWith('api/auth/login') &&
+      Boolean(reqToken) &&
+      reqToken === getStoredToken()
+    ) {
       setStoredToken('');
       invalidatePromptTagsCache();
       unauthorizedHandler?.();
@@ -278,13 +286,18 @@ export const api = {
       const inflight = promptTagsInflight.get(key);
       if (inflight) return inflight.then((res) => ({ items: [...res.items] }));
     }
-    const p = req<{ items: PromptTagItem[] }>(`/api/prompt-tags${key ? '' : '?includeDisabled=0'}`)
+    let p!: Promise<{ items: PromptTagItem[] }>;
+    p = req<{ items: PromptTagItem[] }>(`/api/prompt-tags${key ? '' : '?includeDisabled=0'}`)
       .then((res) => {
-        promptTagsCache.set(key, { items: [...res.items] });
+        if (promptTagsInflight.get(key) === p) {
+          promptTagsCache.set(key, { items: [...res.items] });
+        }
         return { items: [...res.items] };
       })
       .finally(() => {
-        promptTagsInflight.delete(key);
+        if (promptTagsInflight.get(key) === p) {
+          promptTagsInflight.delete(key);
+        }
       });
     promptTagsInflight.set(key, p);
     return p;

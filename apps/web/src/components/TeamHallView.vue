@@ -252,19 +252,27 @@ let abortCtrl: AbortController | null = null;
 let flashTimer: ReturnType<typeof setTimeout> | null = null;
 let dirty = false;
 
+function markDirty() {
+  reqSeq += 1;
+  abortCtrl?.abort();
+  loading.value = false;
+  dirty = true;
+}
+
 async function loadHall() {
   abortCtrl?.abort();
   abortCtrl = new AbortController();
   const seq = ++reqSeq;
+  dirty = false;
   loading.value = true;
   try {
     const res = await api.getTeamHallPrompts(abortCtrl.signal);
     if (seq !== reqSeq) return;
     cases.value = res.items;
     activeId.value = cases.value[0]?.id || '';
-    dirty = false;
   } catch (err) {
     if (isAbortError(err) || seq !== reqSeq) return;
+    dirty = true;
     emit('toast', `加载团队黄金榜失败：${errMsg(err)}`);
   } finally {
     if (seq === reqSeq) loading.value = false;
@@ -327,7 +335,7 @@ watch(
   () => [props.refreshTick, props.favTick],
   () => {
     if (props.active) loadHall();
-    else dirty = true;
+    else markDirty();
   },
 );
 
