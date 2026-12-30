@@ -26,9 +26,29 @@ function mapDevice(row: Record<string, unknown>, baseUrl: string): UserIngestDev
 
 export function listUserDevices(userId: string, baseUrl: string): UserIngestDevice[] {
   const db = getDb();
-  const rows = db
+  let rows = db
     .prepare('SELECT * FROM user_ingest_devices WHERE user_id = ? ORDER BY created_at ASC')
     .all(userId) as Record<string, unknown>[];
+
+  // Self-heal: guarantee every active user always has at least one default upload device
+  if (rows.length === 0) {
+    const u = db
+      .prepare('SELECT id, ingest_token, created_at FROM users WHERE id = ?')
+      .get(userId) as { id: string; ingest_token?: string; created_at?: string } | undefined;
+    if (u) {
+      const token = u.ingest_token || generateToken('mal_', 20);
+      const devId = `dev_${u.id.replace(/^usr_/, '')}_def`;
+      db.prepare(
+        `INSERT OR IGNORE INTO user_ingest_devices(
+          id, user_id, machine_code, label, ingest_token, status, created_at
+        ) VALUES (?, ?, 'default-machine', '默认主设备', ?, 'active', ?)`,
+      ).run(devId, u.id, token, u.created_at || nowCnStr());
+      rows = db
+        .prepare('SELECT * FROM user_ingest_devices WHERE user_id = ? ORDER BY created_at ASC')
+        .all(userId) as Record<string, unknown>[];
+    }
+  }
+
   return rows.map((r) => mapDevice(r, baseUrl));
 }
 

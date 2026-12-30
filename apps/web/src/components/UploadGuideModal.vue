@@ -23,6 +23,18 @@
         </a>
       </div>
 
+      <!-- Sync Agent Usage & Local Ledger Guide -->
+      <div style="padding:10px 14px;background:#f8fafc;border:1px solid var(--border);border-radius:10px;font-size:12px;line-height:1.65;color:var(--muted);">
+        <div style="font-weight:800;font-size:13px;color:var(--text);margin-bottom:4px;">📖 同步诊断日志与本地防重说明</div>
+        <div>• <strong>实时探测与提取明细</strong>：执行脚本时会自动打印「🔎 本机 Harness 探测结果（识别路径与未命中平台）」与「📊 各 Harness 提取明细（各平台提取轮数与跳过数）」，排查无数据时可先加 <code>--dry-run</code> 本地预览。</div>
+        <div>• <strong>本地已推送账本（<code>~/.my-ai-life-pushed-ledger.json</code>）</strong>：每次推送成功后会在本机记录已推送条目，下次运行自动跳过重复记录；若后台清空后需要强制重传，请加 <code>--force</code>（或 <code>--rebuild</code>）。</div>
+        <div>• <strong>常用参数</strong>：<code>--dry-run</code>（仅扫描不上传） · <code>--force</code>（忽略本地账本强推） · <code>--since YYYY-MM-DD --until YYYY-MM-DD</code>（指定时间段） · <code>--yes</code>（静默沿用上次配置）。</div>
+      </div>
+
+      <div v-if="modalError" class="callout" style="margin:0;padding:8px 12px;background:#fff1f2;border:1px solid #fecdd3;color:#be123c;font-size:12.5px;">
+        ⚠️ {{ modalError }}
+      </div>
+
       <!-- Optional Upload Date Range Picker -->
       <div style="display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap;padding:10px 14px;background:#f0fdfa;border:1px solid #99f6e4;border-radius:10px;">
         <div class="field" style="min-width:155px;">
@@ -49,7 +61,7 @@
         @submit.prevent="addDevice"
       >
         <div class="field" style="flex:1;min-width:190px;">
-          <label>新增机器识别码 *（小写字母/数字/短横线）</label>
+          <label>新增机器识别码 *（2~32位英文/数字/短横线，不含空格）</label>
           <input v-model="newMachineCode" class="ctrl" required placeholder="如：office-mac / home-imac / linux-dev" />
         </div>
         <div class="field" style="flex:1;min-width:190px;">
@@ -143,6 +155,7 @@ const emit = defineEmits<{
 const dlgRef = ref<HTMLDialogElement | null>(null);
 const loading = ref(false);
 const creating = ref(false);
+const modalError = ref('');
 const devices = ref<UserIngestDevice[]>([]);
 const newMachineCode = ref('');
 const newLabel = ref('');
@@ -181,11 +194,13 @@ onBeforeUnmount(() => cleanupFallback());
 
 async function loadDevices() {
   loading.value = true;
+  modalError.value = '';
   try {
     const res = await api.getDevices();
     devices.value = res.devices;
   } catch (err) {
-    emit('toast', `加载设备失败：${err instanceof Error ? err.message : String(err)}`);
+    modalError.value = `加载设备失败：${err instanceof Error ? err.message : String(err)}`;
+    emit('toast', modalError.value);
   } finally {
     loading.value = false;
   }
@@ -207,6 +222,7 @@ watch(
 async function addDevice() {
   if (!newMachineCode.value.trim()) return;
   creating.value = true;
+  modalError.value = '';
   try {
     await api.createDevice({ machineCode: newMachineCode.value, label: newLabel.value });
     newMachineCode.value = '';
@@ -214,7 +230,8 @@ async function addDevice() {
     emit('toast', '✅ 已生成新的专属机器上传码与上报 URL');
     await loadDevices();
   } catch (err) {
-    emit('toast', `创建失败：${err instanceof Error ? err.message : String(err)}`);
+    modalError.value = `创建失败：${err instanceof Error ? err.message : String(err)}`;
+    emit('toast', modalError.value);
   } finally {
     creating.value = false;
   }
