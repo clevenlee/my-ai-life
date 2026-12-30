@@ -5,8 +5,8 @@ apps/web/dist/
 
 # Local Environment & Private Configuration (NEVER commit!)
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.sample
 config/local.json
 config/*.local.json
 

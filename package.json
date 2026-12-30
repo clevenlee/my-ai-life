@@ -12,9 +12,10 @@
     "dev:api": "pnpm --filter @my-ai-life/api dev",
     "dev:web": "pnpm --filter @my-ai-life/web dev",
     "build:web": "pnpm --filter @my-ai-life/web build",
-    "build": "pnpm --filter @my-ai-life/web build",
+    "build": "pnpm run build:web",
     "start": "node apps/api/src/main.ts",
-    "typecheck": "pnpm --filter \"@my-ai-life/*\" run typecheck",
+    "test": "pnpm --filter @my-ai-life/api test",
+    "typecheck": "pnpm --filter \"@my-ai-life/*\" run typecheck && node --check packages/sync-agent/sync-agent.mjs && bash -n start.sh",
     "sync": "node apps/api/src/scripts/local-sync.ts"
   },
   "devDependencies": {

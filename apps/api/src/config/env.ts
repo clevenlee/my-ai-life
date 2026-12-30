@@ -39,8 +39,6 @@ loadDotEnv();
 export function getAppConfig() {
   const dbRaw = process.env.MY_AI_LIFE_DB || path.join('data', 'my-ai-life.sqlite');
   const dbPath = path.isAbsolute(dbRaw) ? dbRaw : path.resolve(ROOT_DIR, dbRaw);
-  const localConfigRaw = process.env.LOCAL_SYNC_CONFIG || path.join('config', 'local.json');
-  const localConfigPath = path.isAbsolute(localConfigRaw) ? localConfigRaw : path.resolve(ROOT_DIR, localConfigRaw);
 
   const rawBasePath = (process.env.BASE_PATH || '').trim();
   const basePath = rawBasePath && rawBasePath !== '/' ? `/${rawBasePath.replace(/^\/+|\/+$/g, '')}` : '';
@@ -53,7 +51,6 @@ export function getAppConfig() {
     basePath,
     publicBaseUrl,
     dbPath,
-    localConfigPath,
     defaultAdminId: process.env.DEFAULT_ADMIN_ID || 'usr_admin',
     defaultAdminUsername: (process.env.DEFAULT_ADMIN_USERNAME || 'admin').trim().toLowerCase(),
     defaultAdminDisplayName: process.env.DEFAULT_ADMIN_DISPLAY_NAME || '管理员',
