@@ -40,10 +40,19 @@ function resolveCorsOrigin(req: http.IncomingMessage): string | null {
 
   // Default when CORS_ORIGINS is not explicitly configured: allow same-origin & local dev ports
   const reqHost = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
+  const validForwardedHost =
+    process.env.TRUST_PROXY === '1' && typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim().toLowerCase()
+      : '';
+  const safeForwardedHost =
+    validForwardedHost && /^(?:\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::\d{1,5})?$/.test(validForwardedHost)
+      ? validForwardedHost
+      : '';
   if (LOCAL_DEV_ORIGIN_RE.test(origin)) return origin;
   try {
     const parsed = new URL(origin);
-    if (reqHost && parsed.host.toLowerCase() === reqHost) {
+    const originHost = parsed.host.toLowerCase();
+    if ((reqHost && originHost === reqHost) || (safeForwardedHost && originHost === safeForwardedHost)) {
       return origin;
     }
   } catch {

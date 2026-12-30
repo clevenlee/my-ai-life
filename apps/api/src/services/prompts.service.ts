@@ -253,13 +253,17 @@ export function listHallApplicationsForAdmin(): PromptCaseItem[] {
   return rows.map((r) => mapPromptCaseRow(r, emptyFav, { stripAnchor: true }));
 }
 
+const SAFE_RELATIVE_ATT_URL_RE = /^\/api\/attachments\/[a-zA-Z0-9_-]{1,128}$/;
+
 /**
  * Verify ownership of every client-supplied attachment ID and reconstruct metadata strictly from SQLite.
- * Prevents foreign attachment IDOR binding and spoofed external URLs.
+ * Prevents foreign attachment IDOR binding and spoofed external URLs, while preserving already-stored
+ * legacy attachments (with safe internal `/api/attachments/<id>` URLs) when editing existing cases.
  */
 function resolveOwnedPromptAttachments(
   ownerUserId: string,
   rawAttachments: PromptAttachment[],
+  existingAttachmentsJson?: string,
 ): PromptAttachment[] {
   const orderedIds: string[] = [];
   const seen = new Set<string>();
@@ -270,6 +274,21 @@ function resolveOwnedPromptAttachments(
     orderedIds.push(id);
   }
   if (!orderedIds.length) return [];
+
+  const existingLegacyById = new Map<string, PromptAttachment>();
+  if (existingAttachmentsJson) {
+    for (const prev of parseJsonSafe<PromptAttachment[]>(existingAttachmentsJson, [])) {
+      if (
+        prev &&
+        typeof prev.id === 'string' &&
+        prev.id.trim() &&
+        typeof prev.url === 'string' &&
+        SAFE_RELATIVE_ATT_URL_RE.test(prev.url.trim())
+      ) {
+        existingLegacyById.set(prev.id.trim(), prev);
+      }
+    }
+  }
 
   const db = getDb();
   const placeholders = orderedIds.map(() => '?').join(', ');
@@ -292,16 +311,22 @@ function resolveOwnedPromptAttachments(
   const verified: PromptAttachment[] = [];
   for (const id of orderedIds) {
     const row = byId.get(id);
-    if (!row) continue;
-    verified.push({
-      id: row.id,
-      name: row.file_name,
-      mimeType: row.mime_type || 'application/octet-stream',
-      size: Number(row.size_bytes || 0),
-      isImage: Boolean(row.is_image),
-      url: `/api/attachments/${row.id}`,
-      uploadedAt: String(row.created_at || ''),
-    });
+    if (row) {
+      verified.push({
+        id: row.id,
+        name: row.file_name,
+        mimeType: row.mime_type || 'application/octet-stream',
+        size: Number(row.size_bytes || 0),
+        isImage: Boolean(row.is_image),
+        url: `/api/attachments/${row.id}`,
+        uploadedAt: String(row.created_at || ''),
+      });
+      continue;
+    }
+    const legacy = existingLegacyById.get(id);
+    if (legacy) {
+      verified.push(legacy);
+    }
   }
   return verified;
 }
@@ -365,12 +390,14 @@ export function createOrUpdatePromptCase(
   const safeOutcome = redactSensitiveText((input.outcome ?? (existing ? String(existing.outcome || '') : '')).trim()).text;
   // NEVER auto-copy originalPrompt when improvedPrompt is left blank!
   const improved = redactSensitiveText((input.improvedPrompt ?? '').trim()).text;
-  const verifiedAttachments =
-    input.attachments !== undefined
-      ? Array.isArray(input.attachments)
-        ? resolveOwnedPromptAttachments(ownerUserId, input.attachments)
-        : []
-      : null;
+  // Only update attachments when an explicit Array is provided (undefined or null preserves existing attachments)
+  const verifiedAttachments = Array.isArray(input.attachments)
+    ? resolveOwnedPromptAttachments(
+        ownerUserId,
+        input.attachments,
+        existing ? String(existing.attachments_json || '[]') : undefined,
+      )
+    : null;
   const targetStatus: 'active' | 'draft' = input.status === 'draft' ? 'draft' : 'active';
 
   if (existing) {

@@ -125,6 +125,25 @@ export function unbindDeviceFingerprint(userId: string, deviceId: string, baseUr
 
 export function deleteUserDevice(userId: string, deviceId: string): boolean {
   const db = getDb();
-  const res = db.prepare('DELETE FROM user_ingest_devices WHERE id = ? AND user_id = ?').run(deviceId, userId);
-  return Number(res.changes) > 0;
+  return runInSavepoint(db, 'delete_user_device', () => {
+    const existing = db
+      .prepare('SELECT id, machine_code, ingest_token FROM user_ingest_devices WHERE id = ? AND user_id = ?')
+      .get(deviceId, userId) as { id: string; machine_code: string; ingest_token: string } | undefined;
+    if (!existing) return false;
+
+    const res = db.prepare('DELETE FROM user_ingest_devices WHERE id = ? AND user_id = ?').run(deviceId, userId);
+    if (Number(res.changes) <= 0) return false;
+
+    const userRow = db
+      .prepare('SELECT ingest_token FROM users WHERE id = ?')
+      .get(userId) as { ingest_token?: string } | undefined;
+    if (
+      String(existing.machine_code || '') === 'default-machine' ||
+      (userRow?.ingest_token && userRow.ingest_token === existing.ingest_token)
+    ) {
+      const rotatedToken = generateToken('mal_', 20);
+      db.prepare('UPDATE users SET ingest_token = ? WHERE id = ?').run(rotatedToken, userId);
+    }
+    return true;
+  });
 }

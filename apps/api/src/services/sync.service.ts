@@ -218,18 +218,26 @@ export function triggerSync(options?: { rebuild?: boolean; timeoutMs?: number })
       }
     });
 
-    const finish = (resObj: Record<string, unknown>) => {
+    const clearKillTimer = () => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+    };
+
+    const finish = (resObj: Record<string, unknown>, deferTempCleanup = false) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeoutTimer);
-      if (killTimer) clearTimeout(killTimer);
       state.running = false;
       state.lastResult = resObj;
-      cleanupTempFile(tmpDumpFile);
+      if (!deferTempCleanup) {
+        cleanupTempFile(tmpDumpFile);
+      }
       resolve(resObj);
     };
 
-    const failRun = (errMsg: string) => {
+    const failRun = (errMsg: string, deferTempCleanup = false) => {
       const finishedCn = nowCnStr();
       const durSec = Math.round(((Date.now() - t0) / 1000) * 100) / 100;
       try {
@@ -242,7 +250,7 @@ export function triggerSync(options?: { rebuild?: boolean; timeoutMs?: number })
       } catch (dbErr) {
         console.warn('[sync] failed to update failed sync_runs record:', dbErr);
       }
-      finish({ status: 'failed', message: errMsg });
+      finish({ status: 'failed', message: errMsg }, deferTempCleanup);
     };
 
     const timeoutTimer = setTimeout(() => {
@@ -252,6 +260,7 @@ export function triggerSync(options?: { rebuild?: boolean; timeoutMs?: number })
       } catch {
         // process may already have exited
       }
+      // Keep SIGKILL fallback timer alive until child actually exits (do NOT clear it inside finish())
       killTimer = setTimeout(() => {
         try {
           child.kill('SIGKILL');
@@ -260,12 +269,20 @@ export function triggerSync(options?: { rebuild?: boolean; timeoutMs?: number })
         }
       }, 3000);
       killTimer.unref();
-      failRun(`采集子进程超时（超过 ${Math.round(timeoutMs / 1000)} 秒）已自动终止`);
+      failRun(`采集子进程超时（超过 ${Math.round(timeoutMs / 1000)} 秒）已自动终止`, true);
     }, timeoutMs);
     timeoutTimer.unref();
 
+    child.on('exit', () => {
+      clearKillTimer();
+    });
+
     child.on('close', (code) => {
-      if (settled) return;
+      clearKillTimer();
+      if (settled) {
+        cleanupTempFile(tmpDumpFile);
+        return;
+      }
       const finishedCn = nowCnStr();
       const durSec = Math.round(((Date.now() - t0) / 1000) * 100) / 100;
 
@@ -331,7 +348,11 @@ export function triggerSync(options?: { rebuild?: boolean; timeoutMs?: number })
     });
 
     child.on('error', (err) => {
-      if (settled) return;
+      clearKillTimer();
+      if (settled) {
+        cleanupTempFile(tmpDumpFile);
+        return;
+      }
       failRun(`无法启动 Node 采集内核：${err.message}`);
     });
   });

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { PromptAttachment, UserRole } from '@my-ai-life/shared';
 import { getAppConfig } from '../config/env.ts';
@@ -18,6 +19,30 @@ const SAFE_DOWNLOAD_MIMES = new Set([
   'application/zip',
   'application/octet-stream',
 ]);
+
+function isPathUnderTempDir(targetPath: string): boolean {
+  const candidates = [path.resolve(targetPath)];
+  try {
+    candidates.push(fs.realpathSync(path.dirname(targetPath)));
+  } catch {
+    // dirname may not exist yet
+  }
+  const tmpRoots = [path.resolve(os.tmpdir())];
+  try {
+    tmpRoots.push(fs.realpathSync(os.tmpdir()));
+  } catch {
+    // ignore
+  }
+  for (const cand of candidates) {
+    for (const root of tmpRoots) {
+      const rel = path.relative(root, cand);
+      if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 export function getUploadsDir(): string {
   const envDir = (process.env.MY_AI_LIFE_UPLOADS_DIR || '').trim();
@@ -196,16 +221,23 @@ function canViewerAccessAttachment(
 
   if (matchedCases.length === 0) return false;
 
-  // (c) Publicly approved Team Hall of Fame active prompt case
-  if (matchedCases.some((c) => (c.status || 'active') === 'active' && c.hall_status === 'approved')) {
+  // (c) Publicly approved Team Hall of Fame active prompt case owned by attachment owner
+  if (
+    matchedCases.some(
+      (c) => c.owner_user_id === ownerUserId && (c.status || 'active') === 'active' && c.hall_status === 'approved',
+    )
+  ) {
     return true;
   }
 
-  // (d) Admin inspecting pending or approved Hall of Fame cases
+  // (d) Admin inspecting pending, approved, or rejected Hall of Fame cases owned by attachment owner
   if (
     viewerRole === 'admin' &&
     matchedCases.some(
-      (c) => (c.status || 'active') === 'active' && (c.hall_status === 'pending' || c.hall_status === 'approved'),
+      (c) =>
+        c.owner_user_id === ownerUserId &&
+        (c.status || 'active') === 'active' &&
+        (c.hall_status === 'pending' || c.hall_status === 'approved' || c.hall_status === 'rejected'),
     )
   ) {
     return true;
@@ -266,10 +298,29 @@ export function getAttachmentFile(
     }
   }
 
+  const safeStorageName = path.basename(row.storage_name);
   const uploadsDir = path.resolve(getUploadsDir());
-  const filePath = path.resolve(uploadsDir, path.basename(row.storage_name));
+  let filePath = path.resolve(uploadsDir, safeStorageName);
   const rel = path.relative(uploadsDir, filePath);
-  if (rel.startsWith('..') || path.isAbsolute(rel) || !fs.existsSync(filePath)) return null;
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
+
+  if (!fs.existsSync(filePath)) {
+    // Read-only fallback to legacy ROOT_DIR/data/uploads for custom non-temp production MY_AI_LIFE_DB paths
+    const explicitUploadsDir = (process.env.MY_AI_LIFE_UPLOADS_DIR || '').trim();
+    const dbPath = getAppConfig().dbPath;
+    const legacyUploadsDir = path.resolve(ROOT_DIR, 'data', 'uploads');
+    if (!explicitUploadsDir && uploadsDir !== legacyUploadsDir && !isPathUnderTempDir(dbPath)) {
+      const legacyPath = path.resolve(legacyUploadsDir, safeStorageName);
+      const legacyRel = path.relative(legacyUploadsDir, legacyPath);
+      if (!legacyRel.startsWith('..') && !path.isAbsolute(legacyRel) && fs.existsSync(legacyPath)) {
+        filePath = legacyPath;
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
 
   const rawMime = (row.mime_type || 'application/octet-stream').trim().toLowerCase();
   const safeIsImage = Boolean(row.is_image) && SAFE_IMAGE_MIMES.has(rawMime);

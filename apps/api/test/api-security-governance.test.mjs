@@ -11,6 +11,17 @@ const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..');
 const VALID_PNG_B64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
+// Top-level isolation defaults so no test in this file can ever pollute REPO_ROOT/data/
+const SUITE_TMP_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-sec-suite-'));
+const DEFAULT_SUITE_CRED_FILE = path.join(SUITE_TMP_ROOT, '.admin-initial-password.txt');
+const DEFAULT_SUITE_UPLOADS_DIR = path.join(SUITE_TMP_ROOT, 'uploads');
+process.env.MY_AI_LIFE_CRED_FILE = DEFAULT_SUITE_CRED_FILE;
+process.env.MY_AI_LIFE_UPLOADS_DIR = DEFAULT_SUITE_UPLOADS_DIR;
+
+test.after(() => {
+  fs.rmSync(SUITE_TMP_ROOT, { recursive: true, force: true });
+});
+
 // Construct synthetic secret fixtures dynamically to avoid triggering secret scanners
 function makeSyntheticOpenAiKey(suffix = 'AbCdEfGhIjKlMnOpQrStUvWxYz123456') {
   return `${'sk'}-${'proj'}-${suffix}`;
@@ -267,7 +278,7 @@ test('2. QS-01 & QS-02: Attachment ownership, IDOR defense, stored XSS defense &
     assert.equal(aliceCase.attachments[0].url, `/api/attachments/${attAlice.id}`);
     assert.equal(aliceCase.attachments[0].name, 'diagram.png');
 
-    // Updating without attachments field preserves existing attachments; explicit [] clears them
+    // Updating without attachments field OR with attachments: null preserves existing attachments; explicit [] clears them
     const aliceUpdateKeep = await apiRequest(srv.baseUrl, `/api/prompts/${aliceCase.id}`, {
       method: 'PUT',
       token: alice.token,
@@ -275,6 +286,51 @@ test('2. QS-01 & QS-02: Attachment ownership, IDOR defense, stored XSS defense &
     });
     assert.equal(aliceUpdateKeep.status, 200);
     assert.equal(aliceUpdateKeep.data.attachments.length, 1, 'Omitting attachments on PUT must preserve existing attachments');
+
+    const aliceUpdateNull = await apiRequest(srv.baseUrl, `/api/prompts/${aliceCase.id}`, {
+      method: 'PUT',
+      token: alice.token,
+      body: { title: 'Alice Valid Case v3', originalPrompt: 'Original prompt text', attachments: null },
+    });
+    assert.equal(aliceUpdateNull.status, 200);
+    assert.equal(aliceUpdateNull.data.attachments.length, 1, 'attachments: null on PUT must preserve existing attachments');
+
+    // Legacy pre-existing attachment (not in prompt_attachments table, safe relative /api/attachments/<id> URL) is preserved on edit
+    const dbAtt = getDb();
+    const legacyAtt = {
+      id: 'att_legacy_seed_01',
+      name: 'legacy-diagram.png',
+      mimeType: 'image/png',
+      size: 123,
+      isImage: true,
+      url: '/api/attachments/att_legacy_seed_01',
+      uploadedAt: '2026-10-01 00:00:00',
+    };
+    dbAtt
+      .prepare('UPDATE prompt_cases SET attachments_json = ? WHERE id = ?')
+      .run(JSON.stringify([attAlice, legacyAtt]), aliceCase.id);
+    const aliceEditWithLegacy = await apiRequest(srv.baseUrl, `/api/prompts/${aliceCase.id}`, {
+      method: 'PUT',
+      token: alice.token,
+      body: {
+        title: 'Alice Valid Case v4',
+        originalPrompt: 'Original prompt text',
+        attachments: [
+          attAlice,
+          { ...legacyAtt, url: 'https://evil.example/tamper' },
+          { id: 'att_brand_new_spoof', name: 'bad.png', mimeType: 'image/png', size: 1, isImage: true, url: 'https://evil.example/bad.png', uploadedAt: '' },
+        ],
+      },
+    });
+    assert.equal(aliceEditWithLegacy.status, 200);
+    assert.equal(aliceEditWithLegacy.data.attachments.length, 2, 'Existing safe legacy attachment must be preserved while new spoof is dropped');
+    assert.equal(
+      aliceEditWithLegacy.data.attachments[1].url,
+      '/api/attachments/att_legacy_seed_01',
+      'Preserved legacy attachment must keep original stored safe relative URL, never client-tampered URL',
+    );
+    // Restore single attAlice before Hall of Fame checks
+    dbAtt.prepare('UPDATE prompt_cases SET attachments_json = ? WHERE id = ?').run(JSON.stringify([attAlice]), aliceCase.id);
 
     // 2f. Business compatibility: Share Alice -> Bob unlocks Bob's access to case attachment; Charlie still blocked
     updateMyShares(alice.user.id, [bob.user.id]);
@@ -292,6 +348,13 @@ test('2. QS-01 & QS-02: Attachment ownership, IDOR defense, stored XSS defense &
     assert.equal(adminPendingDl.status, 200, 'Admin must be able to review pending hall case attachment');
     const charliePendingDl = await apiRequest(srv.baseUrl, `/api/attachments/${attAlice.id}`, { token: charlie.token });
     assert.equal(charliePendingDl.status, 403);
+
+    // Reject Hall application -> Admin must STILL be able to preview rejected hall case attachment for re-review; Charlie 403!
+    reviewPromptCaseHall('Admin', aliceCase.id, { action: 'reject', reviewNote: '请补充验收指标' });
+    const adminRejectedDl = await apiRequest(srv.baseUrl, `/api/attachments/${attAlice.id}`, { token: admin.token });
+    assert.equal(adminRejectedDl.status, 200, 'Admin must be able to preview rejected hall case attachment');
+    const charlieRejectedDl = await apiRequest(srv.baseUrl, `/api/attachments/${attAlice.id}`, { token: charlie.token });
+    assert.equal(charlieRejectedDl.status, 403, 'Non-admin Charlie must NOT view rejected hall case attachment');
 
     // Approve to Team Hall -> Charlie can now view the approved Hall attachment!
     reviewPromptCaseHall('Admin', aliceCase.id, { action: 'approve', stars: 5 });
@@ -351,13 +414,42 @@ test('3. QS-05 & QS-06: Tiered body limits (1MB/16MB/64MB), pre-body ingest toke
     });
     assert.equal(res413.status, 413, `Expected 413 for >1MB login payload, got ${res413.status}`);
 
-    // 3b. Malformed JSON returns 400
+    // 3b. Malformed JSON & non-string scalar fields return 400 (NEVER 500!)
     const badJson = await apiRequest(srv.baseUrl, '/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '{invalid-json',
     });
     assert.equal(badJson.status, 400);
+
+    const arrayJson = await apiRequest(srv.baseUrl, '/api/prompts', {
+      method: 'POST',
+      token: admin.token,
+      headers: { 'Content-Type': 'application/json' },
+      body: '["not-an-object"]',
+    });
+    assert.equal(arrayJson.status, 400, 'Non-object JSON root must return 400');
+
+    const nonStrPrompt = await apiRequest(srv.baseUrl, '/api/prompts', {
+      method: 'POST',
+      token: admin.token,
+      body: { title: 12345, originalPrompt: 'valid prompt' },
+    });
+    assert.equal(nonStrPrompt.status, 400, 'Non-string title must return 400 instead of 500 TypeError');
+
+    const nonStrDevice = await apiRequest(srv.baseUrl, '/api/devices', {
+      method: 'POST',
+      token: admin.token,
+      body: { machineCode: 999 },
+    });
+    assert.equal(nonStrDevice.status, 400, 'Non-string machineCode must return 400 instead of 500');
+
+    const nonStrTag = await apiRequest(srv.baseUrl, '/api/admin/prompt-tags', {
+      method: 'POST',
+      token: admin.token,
+      body: { name: { nested: true } },
+    });
+    assert.equal(nonStrTag.status, 400, 'Non-string tag name must return 400 instead of 500');
 
     // 3c. Malformed percent-encoding URI returns 400
     const badUri = await apiRequest(srv.baseUrl, '/api/attachments/%E0%A4%A', { token: admin.token });
@@ -418,7 +510,8 @@ test('4. QS-07, QS-08 & QS-09: Async login + rate limit, session invalidation, p
     const { handleApiRequest } = await import('../src/routes/api.router.ts');
     const { verifyPasswordAsync, hashPassword } = await import('../src/utils/crypto.ts');
     const { registerUser, loginUser, rotateIngestToken, getBaseUrl } = await import('../src/services/auth.service.ts');
-    const { rotateDeviceToken, listUserDevices } = await import('../src/services/device.service.ts');
+    const { rotateDeviceToken, listUserDevices, deleteUserDevice } = await import('../src/services/device.service.ts');
+    const { getIngestWatermark } = await import('../src/services/ingest.service.ts');
     const { setUserStatus, setUserRole, purgeUserData } = await import('../src/services/admin.service.ts');
 
     resetDbForTests();
@@ -562,6 +655,21 @@ test('4. QS-07, QS-08 & QS-09: Async login + rate limit, session invalidation, p
       userRowAfter.ingest_token,
       rotatedDev.ingestToken,
       'rotateDeviceToken on default-machine must sync users.ingest_token',
+    );
+
+    // P1-04: Deleting default-machine MUST rotate users.ingest_token so deleted token CANNOT resurrect via legacy fallback!
+    const deletedOldToken = rotatedDev.ingestToken;
+    assert.equal(deleteUserDevice(regAlice.id, defDev1.id), true);
+    const userRowAfterDelete = db.prepare('SELECT ingest_token FROM users WHERE id = ?').get(regAlice.id);
+    assert.notEqual(
+      userRowAfterDelete.ingest_token,
+      deletedOldToken,
+      'Deleting default-machine must rotate users.ingest_token',
+    );
+    assert.throws(
+      () => getIngestWatermark(deletedOldToken),
+      /Token|无效/,
+      'Deleted default-machine token must NOT be accepted via legacy fallback',
     );
 
     // 4h. QS-09: purgeUserData(mode='upload') MUST NOT trigger legacy wildcard fallback or wipe efficiency snapshots!
@@ -1160,6 +1268,12 @@ test('5. QS-10 ~ QS-13: Ingest integrity, Overview scoping, Efficiency math, Are
     );
     // Corrupted JSON in corrections_json must stay intact without crashing sanitizeDatabaseSecrets
     db.prepare('UPDATE prompt_cases SET corrections_json = ? WHERE id = ?').run('{broken-json-keep-me', adminCase.id);
+    // P2-04: Cookie redaction must be strictly idempotent across repeated sanitizeDatabaseSecrets calls
+    db.prepare('UPDATE timeline_turns SET prompt = ? WHERE owner_user_id = ? AND repo = ?').run(
+      'Request headers:\nCookie: session_id=superSecretCookieVal999; theme=dark\nSet-Cookie: auth_tok=anotherSecret888',
+      alice.user.id,
+      'repo-b',
+    );
 
     const sanReport = sanitizeDatabaseSecrets(db);
     assert.ok(sanReport.byTable.ai_insight_cards?.updatedRows >= 1, 'sanitizeDatabaseSecrets must scrub ai_insight_cards');
@@ -1186,10 +1300,17 @@ test('5. QS-10 ~ QS-13: Ingest integrity, Overview scoping, Efficiency math, Are
     const corruptedRow = db.prepare('SELECT corrections_json FROM prompt_cases WHERE id = ?').get(adminCase.id);
     assert.equal(corruptedRow.corrections_json, '{broken-json-keep-me', 'Corrupted JSON must be preserved as-is');
 
-    // Second pass is strictly idempotent
+    const cookieTurn = db
+      .prepare("SELECT prompt FROM timeline_turns WHERE owner_user_id = ? AND repo = 'repo-b'")
+      .get(alice.user.id);
+    assert.ok(!String(cookieTurn.prompt).includes('superSecretCookieVal999'));
+    assert.ok(!String(cookieTurn.prompt).includes('anotherSecret888'));
+    assert.ok(String(cookieTurn.prompt).includes('[REDACTED:COOKIE]'));
+
+    // Second pass MUST be strictly idempotent (including Cookie: [REDACTED:COOKIE] rows!)
     const sanReport2 = sanitizeDatabaseSecrets(db);
-    assert.equal(sanReport2.updatedRows, 0);
-    assert.equal(sanReport2.redactedHits, 0);
+    assert.equal(sanReport2.updatedRows, 0, 'Second sanitizeDatabaseSecrets pass must have updatedRows === 0');
+    assert.equal(sanReport2.redactedHits, 0, 'Second sanitizeDatabaseSecrets pass must have redactedHits === 0');
 
     resetDbForTests();
   } finally {

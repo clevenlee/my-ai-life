@@ -1,11 +1,44 @@
 import type { DatabaseSync } from 'node:sqlite';
 import {
   REDACTION_RULES_VERSION,
-  redactSensitiveText,
+  redactSensitiveText as rawRedactSensitiveText,
   type RedactionResult,
 } from '../../../../packages/sync-agent/sync-agent.mjs';
 
-export { REDACTION_RULES_VERSION, redactSensitiveText, type RedactionResult };
+export { REDACTION_RULES_VERSION, type RedactionResult };
+
+const ALREADY_REDACTED_COOKIE_RE = /(?:Set-)?Cookie\s*:\s*\[REDACTED:COOKIE\]/gi;
+
+/**
+ * Idempotent wrapper around sync-agent's `redactSensitiveText`.
+ * Preserves already-redacted `Cookie: [REDACTED:COOKIE]` placeholders verbatim so repeated scans
+ * never collapse whitespace or double-count redacted hits.
+ */
+export function redactSensitiveText(input: string): RedactionResult {
+  if (typeof input !== 'string' || !input) {
+    return rawRedactSensitiveText(input);
+  }
+  if (!input.includes('[REDACTED:COOKIE]')) {
+    return rawRedactSensitiveText(input);
+  }
+  const preserved: string[] = [];
+  const masked = input.replace(ALREADY_REDACTED_COOKIE_RE, (match) => {
+    const idx = preserved.length;
+    preserved.push(match);
+    return `\u0000MAL_REDACTED_COOKIE_${idx}\u0000`;
+  });
+  if (preserved.length === 0) {
+    return rawRedactSensitiveText(input);
+  }
+  const res = rawRedactSensitiveText(masked);
+  const restored = res.text.replace(/\u0000MAL_REDACTED_COOKIE_(\d+)\u0000/g, (_m, idxStr) => {
+    return preserved[Number(idxStr)] ?? '';
+  });
+  return {
+    ...res,
+    text: restored,
+  };
+}
 
 export const DB_SANITIZE_SCHEMA_VERSION = `${REDACTION_RULES_VERSION}+tables-v2`;
 
