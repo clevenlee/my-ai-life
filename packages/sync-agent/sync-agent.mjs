@@ -23,7 +23,8 @@
  *   node my-ai-life-sync-agent.mjs                              # Uses saved URL in ~/.my-ai-life-agent.json
  *   node my-ai-life-sync-agent.mjs --since 2026-12-01 --until 2026-12-24
  *   node my-ai-life-sync-agent.mjs --cwd-prefix /path/to/workspace # Filter sessions by workspace/cwd prefix
- *   node my-ai-life-sync-agent.mjs --rebuild                    # Force re-upload including sealed weeks
+ *   node my-ai-life-sync-agent.mjs --force                      # Bypass local pushed ledger and force re-push
+ *   node my-ai-life-sync-agent.mjs --rebuild                    # Force re-upload including sealed weeks & local ledger
  *   node my-ai-life-sync-agent.mjs --dry-run                    # Scan locally without uploading
  */
 
@@ -40,6 +41,7 @@ import zlib from 'node:zlib';
 
 const HOME = os.homedir();
 const CONFIG_PATH = path.join(HOME, '.my-ai-life-agent.json');
+const PUSHED_LEDGER_PATH = path.join(HOME, '.my-ai-life-pushed-ledger.json');
 const MACHINE_ID_FILE = path.join(HOME, '.my-ai-life-machine-id');
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
@@ -187,6 +189,7 @@ function parseArgs(argv) {
     until: '',
     cwdPrefix: process.env.MY_AI_LIFE_CWD_PREFIX || '',
     rebuild: false,
+    force: false,
     dryRun: false,
     yes: false,
     reconfig: false,
@@ -205,12 +208,67 @@ function parseArgs(argv) {
     else if (a === '--exclude-agents' && argv[i + 1]) opts.excludeAgents = argv[++i].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
     else if (a === '--repos' && argv[i + 1]) opts.includeRepos = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
     else if (a === '--exclude-repos' && argv[i + 1]) opts.excludeRepos = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
-    else if (a === '--rebuild') opts.rebuild = true;
+    else if (a === '--rebuild') {
+      opts.rebuild = true;
+      opts.force = true;
+    } else if (a === '--force' || a === '-f') opts.force = true;
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--yes' || a === '-y') opts.yes = true;
     else if (a === '--config' || a === '-i') opts.reconfig = true;
   }
   return opts;
+}
+
+function loadPushedLedgerStore() {
+  if (!fs.existsSync(PUSHED_LEDGER_PATH)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(PUSHED_LEDGER_PATH, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function getLocalPushedLedger(ledgerKey) {
+  const store = loadPushedLedgerStore();
+  const entry = store[ledgerKey] || {};
+  return {
+    turnIds: new Set(Array.isArray(entry.turnIds) ? entry.turnIds : []),
+    orcaIds: new Set(Array.isArray(entry.orcaIds) ? entry.orcaIds : []),
+    sessions: entry.sessions && typeof entry.sessions === 'object' ? entry.sessions : {},
+    lastPushAt: entry.lastPushAt || '',
+  };
+}
+
+function updateLocalPushedLedger(ledgerKey, { turns = [], orcaDispatches = [], sessionWatermarks = {} }) {
+  const store = loadPushedLedgerStore();
+  const prev = store[ledgerKey] || {};
+  const turnIds = new Set(Array.isArray(prev.turnIds) ? prev.turnIds : []);
+  const orcaIds = new Set(Array.isArray(prev.orcaIds) ? prev.orcaIds : []);
+  const sessions = prev.sessions && typeof prev.sessions === 'object' ? { ...prev.sessions } : {};
+
+  for (const t of turns) if (t?.id) turnIds.add(String(t.id));
+  for (const o of orcaDispatches) if (o?.id) orcaIds.add(String(o.id));
+  const nowStr = toCnStr(Date.now());
+  for (const [sid, sw] of Object.entries(sessionWatermarks || {})) {
+    sessions[sid] = {
+      nativeMtime: Number(sw?.native_mtime || 0),
+      messageCount: Number(sw?.message_count || 0),
+      pushedAt: nowStr,
+    };
+  }
+
+  store[ledgerKey] = {
+    turnIds: [...turnIds],
+    orcaIds: [...orcaIds],
+    sessions,
+    lastPushAt: nowStr,
+  };
+  try {
+    fs.writeFileSync(PUSHED_LEDGER_PATH, JSON.stringify(store, null, 2), { mode: 0o600 });
+  } catch {
+    // ignore
+  }
 }
 
 function todayCnDate() {
@@ -2304,12 +2362,10 @@ async function main() {
   let pushUrl = null;
   let sealedWeeks = new Set();
   let remoteWm = {};
+  let resolvedMachineCode = 'default';
 
-  if (!opts.dryRun || opts.url || fs.existsSync(CONFIG_PATH)) {
-    const pushUrlStr =
-      opts.dryRun && !opts.url && !fs.existsSync(CONFIG_PATH)
-        ? ''
-        : await resolveIngestUrl(opts.url, { persist: !opts.cwdPrefix });
+  if (!opts.dryRun || opts.url) {
+    const pushUrlStr = await resolveIngestUrl(opts.url, { persist: !opts.cwdPrefix });
     if (pushUrlStr) {
       pushUrl = new URL(pushUrlStr);
       const token = pushUrl.searchParams.get('token') || '';
@@ -2345,19 +2401,61 @@ async function main() {
       }
 
       sealedWeeks = opts.rebuild ? new Set() : new Set(wmData.sealedWeeks || []);
-      // When explicit --since is passed (e.g. backfilling late uploads), bypass session mtime skip so missed earlier turns are scanned and idempotently upserted.
-      remoteWm = opts.rebuild || Boolean(opts.since) ? {} : wmData.sessionWatermarks || {};
+      // When explicit --since or --force is passed, bypass session mtime skip so missed turns can be scanned
+      // (local pushed ledger still filters already-pushed turns unless --force / --rebuild is set).
+      remoteWm = opts.rebuild || opts.force || Boolean(opts.since) ? {} : wmData.sessionWatermarks || {};
+      resolvedMachineCode = wmData.device?.machineCode || machineParam || 'default';
       console.log(
-        `👤 授权用户: ${wmData.user.displayName} (${wmData.user.username}) | 机器识别码: ${wmData.device?.machineCode || 'default'} | 已封存周: ${sealedWeeks.size} | 已有会话水位: ${Object.keys(remoteWm).length}`,
+        `👤 授权用户: ${wmData.user.displayName} (${wmData.user.username}) | 机器识别码: ${resolvedMachineCode} | 已封存周: ${sealedWeeks.size} | 已有会话水位: ${Object.keys(remoteWm).length}`,
       );
     }
   } else {
     console.log(`🧪 本地离线 --dry-run 扫描模式 (${identity.host} · ${identity.platform})`);
   }
 
+  const ledgerKey = pushUrl ? `${pushUrl.origin}${pushUrl.pathname}|${resolvedMachineCode}` : `local-dry-run|${identity.host}`;
+  const localLedger = opts.force || opts.rebuild
+    ? { turnIds: new Set(), orcaIds: new Set(), sessions: {}, lastPushAt: '' }
+    : getLocalPushedLedger(ledgerKey);
+  if (opts.force || opts.rebuild) {
+    console.log('⚡ 已开启强制重推模式（--force / --rebuild），将忽略本地已推送记录重新扫描上传。');
+  } else if (localLedger.turnIds.size > 0 || localLedger.orcaIds.size > 0) {
+    console.log(
+      `📒 本地已推送账本 (${PUSHED_LEDGER_PATH})：已记录 ${localLedger.turnIds.size} 轮对话 / ${localLedger.orcaIds.size} 条 Orca（重复项自动跳过，强推请加 --force）`,
+    );
+  }
+
   const dirs = resolvePlatformDirs();
   const savedCfg = loadAgentConfig();
   const today = todayCnDate();
+
+  // Always print Harness detection summary so troubleshooting missing data is instant!
+  const allPlatforms = [
+    { value: 'codex', label: 'Codex', detected: dirs.codexSessionsDirs.length > 0, hint: dirs.codexSessionsDirs[0] || '' },
+    { value: 'antigravity', label: 'Antigravity / CLI', detected: dirs.antigravityRoots.length > 0, hint: dirs.antigravityRoots[0]?.dir || '' },
+    { value: 'claude', label: 'Claude Code', detected: dirs.claudeProjectsDirs.length > 0, hint: dirs.claudeProjectsDirs[0] || '' },
+    { value: 'cursor', label: 'Cursor', detected: dirs.cursorUserDirs.length > 0, hint: dirs.cursorUserDirs[0] || '' },
+    { value: 'trae', label: 'Trae / Trae CN', detected: dirs.traeUserDirs.length > 0, hint: dirs.traeUserDirs[0] || '' },
+    { value: 'workbuddy', label: 'WorkBuddy', detected: dirs.workbuddyProjectsDirs.length > 0, hint: dirs.workbuddyProjectsDirs[0] || '' },
+    { value: 'deepseek-harness', label: 'DeepSeek Harness', detected: dirs.dshSessionsDirs.length > 0, hint: dirs.dshSessionsDirs[0] || '' },
+    { value: 'doubaowork', label: '豆包工作', detected: dirs.doubaoDirs.length > 0, hint: dirs.doubaoDirs[0] || '' },
+    { value: 'orca', label: 'Orca (含 Bot 编排)', detected: dirs.orcaDbCandidates.length > 0, hint: dirs.orcaDbCandidates[0] || '' },
+  ];
+  const detectedPlatforms = allPlatforms.filter((p) => p.detected);
+  const undetectedPlatforms = allPlatforms.filter((p) => !p.detected);
+
+  console.log(`\n🔎 本机 Harness 探测结果（已识别 ${detectedPlatforms.length}/${allPlatforms.length} 个平台）：`);
+  if (detectedPlatforms.length === 0) {
+    console.log('   ⚠️ 未在默认路径检测到任何受支持的 AI 工具数据目录！');
+    console.log('   💡 可通过环境变量指定自定义目录：CODEX_HOME / ANTIGRAVITY_HOME / CLAUDE_CONFIG_DIR / CURSOR_USER_DIR / TRAE_USER_DIR / WORKBUDDY_HOME / DSH_HOME / DOUBAOWORK_DIR / ORCA_DB_PATH');
+  } else {
+    for (const p of detectedPlatforms) {
+      console.log(`   ✅ ${p.label.padEnd(20)} → ${p.hint}`);
+    }
+    if (undetectedPlatforms.length > 0) {
+      console.log(`   ⚪ 未检测到目录: ${undetectedPlatforms.map((p) => p.label).join('、')}`);
+    }
+  }
 
   // -------------------------------------------------------------------------
   // Interactive Step 1: Time Range (default: lastUploadedDate ~ today, or last 30 days ~ today)
@@ -2392,18 +2490,6 @@ async function main() {
   // -------------------------------------------------------------------------
   // Interactive Step 2: Platform (Harness) Selection
   // -------------------------------------------------------------------------
-  const detectedPlatforms = [
-    { value: 'codex', label: 'Codex', detected: dirs.codexSessionsDirs.length > 0, hint: dirs.codexSessionsDirs[0] || '' },
-    { value: 'antigravity', label: 'Antigravity / CLI', detected: dirs.antigravityRoots.length > 0, hint: dirs.antigravityRoots[0]?.dir || '' },
-    { value: 'claude', label: 'Claude Code', detected: dirs.claudeProjectsDirs.length > 0, hint: dirs.claudeProjectsDirs[0] || '' },
-    { value: 'cursor', label: 'Cursor', detected: dirs.cursorUserDirs.length > 0, hint: dirs.cursorUserDirs[0] || '' },
-    { value: 'trae', label: 'Trae / Trae CN', detected: dirs.traeUserDirs.length > 0, hint: dirs.traeUserDirs[0] || '' },
-    { value: 'workbuddy', label: 'WorkBuddy', detected: dirs.workbuddyProjectsDirs.length > 0, hint: dirs.workbuddyProjectsDirs[0] || '' },
-    { value: 'deepseek-harness', label: 'DeepSeek Harness', detected: dirs.dshSessionsDirs.length > 0, hint: dirs.dshSessionsDirs[0] || '' },
-    { value: 'doubaowork', label: '豆包工作', detected: dirs.doubaoDirs.length > 0, hint: dirs.doubaoDirs[0] || '' },
-    { value: 'orca', label: 'Orca (含 Bot 编排)', detected: dirs.orcaDbCandidates.length > 0, hint: dirs.orcaDbCandidates[0] || '' },
-  ].filter((p) => p.detected);
-
   let excludedAgents = new Set(Array.isArray(savedCfg.excludedAgents) ? savedCfg.excludedAgents : []);
   if (opts.includeAgents) {
     const inc = new Set(opts.includeAgents);
@@ -2465,7 +2551,7 @@ async function main() {
       return true;
     },
     isUnchanged(sessionId, msgCount, nativeMtime) {
-      const prev = remoteWm[sessionId];
+      const prev = remoteWm[sessionId] || (!opts.force && !opts.rebuild && !opts.since ? localLedger.sessions[sessionId] : null);
       if (!prev) return false;
       if (nativeMtime > 0 && Number(prev.nativeMtime || 0) >= nativeMtime) return true;
       if (nativeMtime === 0 && Number(prev.messageCount || 0) >= msgCount) return true;
@@ -2484,21 +2570,67 @@ async function main() {
   console.log(
     `\n🔍 正在扫描已选平台原生日志（时间范围：${sinceDate} ~ ${untilDate}）...`,
   );
+  const harnessStats = [];
+  const runHarness = (label, fn) => {
+    const beforeTurns = ctx.turnsToPush.length;
+    const beforeSkipped = ctx.skippedUnchanged;
+    const result = fn();
+    harnessStats.push({
+      label,
+      turns: ctx.turnsToPush.length - beforeTurns,
+      skippedSessions: ctx.skippedUnchanged - beforeSkipped,
+    });
+    return result;
+  };
+
   const { codexDirect, codexSub } = selectedAgents.has('codex')
-    ? collectCodex(dirs.codexSessionsDirs, ctx)
+    ? runHarness('Codex', () => collectCodex(dirs.codexSessionsDirs, ctx))
     : { codexDirect: [], codexSub: [] };
   const { swarmSessions, singleSessions } = selectedAgents.has('antigravity')
-    ? collectAntigravity(dirs.antigravityRoots, ctx)
+    ? runHarness('Antigravity / CLI', () => collectAntigravity(dirs.antigravityRoots, ctx))
     : { swarmSessions: [], singleSessions: [] };
-  if (selectedAgents.has('claude')) collectClaudeCode(dirs.claudeProjectsDirs, ctx);
-  if (selectedAgents.has('workbuddy')) collectWorkBuddy(dirs.workbuddyProjectsDirs, ctx);
-  if (selectedAgents.has('deepseek-harness')) collectDeepSeekHarness(dirs.dshSessionsDirs, ctx);
-  if (selectedAgents.has('doubaowork')) collectDoubaoWork(dirs.doubaoDirs, ctx);
-  if (selectedAgents.has('cursor')) collectVscdbIde(dirs.cursorUserDirs, 'cursor', ctx);
-  if (selectedAgents.has('trae')) collectVscdbIde(dirs.traeUserDirs, 'trae', ctx);
+  if (selectedAgents.has('claude')) runHarness('Claude Code', () => collectClaudeCode(dirs.claudeProjectsDirs, ctx));
+  if (selectedAgents.has('workbuddy')) runHarness('WorkBuddy', () => collectWorkBuddy(dirs.workbuddyProjectsDirs, ctx));
+  if (selectedAgents.has('deepseek-harness')) runHarness('DeepSeek Harness', () => collectDeepSeekHarness(dirs.dshSessionsDirs, ctx));
+  if (selectedAgents.has('doubaowork')) runHarness('豆包工作', () => collectDoubaoWork(dirs.doubaoDirs, ctx));
+  if (selectedAgents.has('cursor')) runHarness('Cursor', () => collectVscdbIde(dirs.cursorUserDirs, 'cursor', ctx));
+  if (selectedAgents.has('trae')) runHarness('Trae / Trae CN', () => collectVscdbIde(dirs.traeUserDirs, 'trae', ctx));
   const orca = selectedAgents.has('orca')
     ? collectOrca(dirs.orcaDbCandidates, ctx)
     : { runs: [], dispatches: [], botRequests: [] };
+
+  // Print per-harness extraction breakdown immediately so colleagues can see exact counts!
+  console.log(`\n📊 各 Harness 提取明细（${sinceDate} ~ ${untilDate}）：`);
+  for (const st of harnessStats) {
+    const note = st.turns === 0 && st.skippedSessions === 0 ? '（该时间段内无匹配对话）' : '';
+    console.log(
+      `   • ${st.label.padEnd(20)}: 提取 ${String(st.turns).padStart(4)} 轮对话 | 跳过未变更会话 ${st.skippedSessions} 个${note}`,
+    );
+  }
+  if (selectedAgents.has('orca')) {
+    console.log(
+      `   • ${'Orca (含 Bot 编排)'.padEnd(18)}: 提取 ${String(orca.dispatches.length).padStart(4)} 条派单 · ${orca.botRequests.length} 条 Bot 请求`,
+    );
+  }
+
+  // Deduplicate against local pushed ledger (unless --force / --rebuild)
+  let skippedLocalTurns = 0;
+  let skippedLocalOrca = 0;
+  if (!opts.force && !opts.rebuild) {
+    const beforeT = ctx.turnsToPush.length;
+    ctx.turnsToPush = ctx.turnsToPush.filter((t) => !localLedger.turnIds.has(t.id));
+    skippedLocalTurns = beforeT - ctx.turnsToPush.length;
+
+    const beforeO = orca.dispatches.length;
+    orca.dispatches = orca.dispatches.filter((d) => !localLedger.orcaIds.has(d.id));
+    skippedLocalOrca = beforeO - orca.dispatches.length;
+
+    if (skippedLocalTurns > 0 || skippedLocalOrca > 0) {
+      console.log(
+        `   📒 本地账本去重：已跳过此前推送过的 ${skippedLocalTurns} 轮对话 / ${skippedLocalOrca} 条 Orca（强推请加 --force）`,
+      );
+    }
+  }
 
   // -------------------------------------------------------------------------
   // Interactive Step 3: Local Project / Folder Selection
@@ -2761,11 +2893,24 @@ async function main() {
     .map(([k, v]) => `${k}:${v}`)
     .join(', ');
   console.log(
-    `\n📦 扫描完成（${sinceDate} ~ ${untilDate}）：项目 ${payload.projects.length} 个 | 待上传对话 ${ctx.turnsToPush.length} 轮 (${agentSummary || '无新增'}) | Orca ${orca.dispatches.length} 条 | Bot ${orca.botRequests.length} 条 | 跳过未变更会话 ${ctx.skippedUnchanged} 个`,
+    `\n📦 汇总结果（${sinceDate} ~ ${untilDate}）：项目 ${payload.projects.length} 个 | 待上传新对话 ${ctx.turnsToPush.length} 轮 (${agentSummary || '无新增'}) | Orca ${orca.dispatches.length} 条 | Bot ${orca.botRequests.length} 条 | 跳过未变更会话 ${ctx.skippedUnchanged} 个`,
   );
 
   if (opts.dryRun || !pushUrl) {
     console.log('🧪 --dry-run 模式，未实际发送请求。');
+    return;
+  }
+
+  if (
+    !opts.force &&
+    !opts.rebuild &&
+    ctx.turnsToPush.length === 0 &&
+    orca.dispatches.length === 0 &&
+    orca.botRequests.length === 0
+  ) {
+    console.log(
+      '✨ 所选范围内没有新的未推送数据，已跳过上传。如需扩大时间范围可加 --since YYYY-MM-DD，如需强制重新推送已推记录请加 --force。',
+    );
     return;
   }
 
@@ -2783,10 +2928,16 @@ async function main() {
     console.error(`❌ 上传失败: ${result.error || res.status}`);
     process.exit(1);
   }
+  updateLocalPushedLedger(ledgerKey, {
+    turns: payload.turns,
+    orcaDispatches: payload.orca_dispatches,
+    sessionWatermarks: payload.session_watermarks,
+  });
   if (!normalizedCwdPrefix) {
     saveAgentConfig({ lastUploadedDate: today });
   }
   console.log(`✅ ${result.message}`);
+  console.log(`📒 已更新本地推送账本（本次记录 ${payload.turns.length} 轮对话 / ${payload.orca_dispatches.length} 条 Orca，下次自动跳过；强推请加 --force）。`);
   if (!normalizedCwdPrefix) {
     console.log(`💾 已记住本次上传时间 (${today}) 与平台/项目过滤配置，下次运行直接回车即可继续增量同步。`);
   }
