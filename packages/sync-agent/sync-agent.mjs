@@ -760,6 +760,54 @@ function readPossiblyZstdText(fp) {
   return fs.readFileSync(fp, 'utf8');
 }
 
+function statAndSortFilesByMtimeDesc(files) {
+  const out = [];
+  for (const fp of files) {
+    try {
+      const stat = fs.statSync(fp);
+      out.push({ fp, stat, mtime: Math.floor(stat.mtimeMs / 1000) });
+    } catch {
+      // ignore vanished or unreadable file
+    }
+  }
+  out.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+  return out;
+}
+
+const DIR_REALPATH_CACHE = new Map();
+const CLAIM_FILE_KEY_CACHE = new Map();
+
+function normalizeClaimFileKey(filePath) {
+  const raw = String(filePath || '').trim();
+  if (!raw) return '';
+  const cached = CLAIM_FILE_KEY_CACHE.get(raw);
+  if (cached !== undefined) return cached;
+  let norm = normalizeFsPath(raw);
+  if (!norm) return '';
+  try {
+    const dir = path.dirname(norm);
+    const base = path.basename(norm);
+    let realDir = DIR_REALPATH_CACHE.get(dir);
+    if (realDir === undefined) {
+      try {
+        realDir = normalizeFsPath(fs.realpathSync(dir));
+      } catch {
+        realDir = dir;
+      }
+      DIR_REALPATH_CACHE.set(dir, realDir);
+    }
+    norm = realDir === '/' ? `/${base}` : `${realDir}/${base}`;
+  } catch {
+    // keep normalized path
+  }
+  if (process.platform === 'darwin' || process.platform === 'win32') {
+    norm = norm.toLowerCase();
+  }
+  const key = `file:${norm}`;
+  CLAIM_FILE_KEY_CACHE.set(raw, key);
+  return key;
+}
+
 function shortHash(str) {
   return crypto.createHash('sha1').update(String(str)).digest('hex').slice(0, 8);
 }
@@ -768,7 +816,7 @@ function shortHash(str) {
 // Comprehensive Privacy, Secret & PII Redaction Engine (Client + Server Shared)
 // ---------------------------------------------------------------------------
 
-export const REDACTION_RULES_VERSION = 'v1.0.1';
+export const REDACTION_RULES_VERSION = 'v1.0.2';
 
 function passesLuhnCheck(digits) {
   if (!/^\d{16,19}$/.test(digits)) return false;
@@ -841,8 +889,11 @@ function shouldSkipKvCandidate(keyName, rawVal, isQuoted) {
   return false;
 }
 
+const CN_KV_KEY_PATTERN =
+  '(?:初始密码|登录密码|数据库密码|管理员密码|新密码|原密码|密码|口令|密钥|秘钥|私钥|访问令牌)';
+
 const KV_KEY_PATTERN =
-  '(?:[A-Za-z0-9_.-]{0,40}?(?:password|passwd|pwd|passphrase|secret|secret[_-]?key|api[_-]?key|apikey|access[_-]?key[_-]?secret|secret[_-]?access[_-]?key|private[_-]?key|client[_-]?secret|app[_-]?secret|jwt[_-]?secret|signing[_-]?secret|webhook[_-]?secret|encryption[_-]?key|master[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|ingest[_-]?token|session[_-]?token|bot[_-]?token)|初始密码|登录密码|数据库密码|管理员密码|新密码|原密码|密码|口令|密钥|秘钥|私钥|访问令牌)';
+  `(?:[A-Za-z0-9_.-]{0,40}?(?:password|passwd|pwd|passphrase|secret|secret[_-]?key|api[_-]?key|apikey|access[_-]?key[_-]?secret|secret[_-]?access[_-]?key|private[_-]?key|client[_-]?secret|app[_-]?secret|jwt[_-]?secret|signing[_-]?secret|webhook[_-]?secret|encryption[_-]?key|master[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|ingest[_-]?token|session[_-]?token|bot[_-]?token)|${CN_KV_KEY_PATTERN})`;
 
 const QUOTED_KV_RE = new RegExp(
   `((?:^|[^A-Za-z0-9_])["']?(${KV_KEY_PATTERN})["']?\\s*(?:[:=：]|=>)\\s*)(["'\`])(?!\\[REDACTED)([^"'\\r\\n\`]{3,256})\\3`,
@@ -852,6 +903,18 @@ const QUOTED_KV_RE = new RegExp(
 const UNQUOTED_KV_RE = new RegExp(
   `((?:^|[\\s,;({\\[，。；：、！？（）【】《》])(${KV_KEY_PATTERN})(?:\\s*(?:[:=：])|\\s+(?:是|为)\\s+)\\s*)(?!["'\`\\[\\{]|\\[REDACTED)([^\\s"',;)}\\]，。；、！？（）【】\\r\\n]{3,180})`,
   'gim',
+);
+
+// Chinese natural-language secrets without space before 是/为 (e.g. `密码是 Secret9`, `秘钥为Secret9`, `口令是"Secret9"`)
+// Unquoted branch requires ASCII credential token to avoid corrupting Chinese prose (`密码是必填项`, `密码为空`, `密钥为只读`)
+const CN_QUOTED_KV_RE = new RegExp(
+  `((${CN_KV_KEY_PATTERN})\\s*(?:是|为)\\s*)(["'\`])(?!\\[REDACTED)([^"'\\r\\n\`]{3,256})\\3`,
+  'gm',
+);
+
+const CN_UNQUOTED_KV_RE = new RegExp(
+  `((${CN_KV_KEY_PATTERN})\\s*(?:是|为)\\s*)(?!["'\`\\[\\{]|\\[REDACTED)([A-Za-z0-9._~+/=!@#$%^&*:\\-]{3,180})(?=$|[\\s,;)}\\]，。；：、！？（）【】《》\\u4e00-\\u9fff])`,
+  'gm',
 );
 
 function safeSliceAfterRedaction(text, maxLen) {
@@ -1109,13 +1172,29 @@ export function redactSensitiveText(input) {
     return `${prefix}${quote}[REDACTED:CREDENTIAL]${quote}`;
   });
 
-  // 8b. Unquoted values: `.env` `DB_PASSWORD=xxx`, YAML `password: xxx`, Chinese `密码：Abc12345` / `密码是 123456`
+  // 8b. Unquoted values: `.env` `DB_PASSWORD=xxx`, YAML `password: xxx`, Chinese `密码：Abc12345`
   UNQUOTED_KV_RE.lastIndex = 0;
   s = s.replace(UNQUOTED_KV_RE, (full, prefix, keyName, val) => {
     if (shouldSkipKvCandidate(keyName, val, false)) return full;
     hit('CREDENTIAL');
     return `${prefix}[REDACTED:CREDENTIAL]`;
   });
+
+  // 8c. Chinese natural-language `密码是 Secret9` / `秘钥为 Secret9` / `口令是"Secret9"`
+  if (s.includes('是') || s.includes('为')) {
+    CN_QUOTED_KV_RE.lastIndex = 0;
+    s = s.replace(CN_QUOTED_KV_RE, (full, prefix, keyName, quote, val) => {
+      if (shouldSkipKvCandidate(keyName, val, true)) return full;
+      hit('CREDENTIAL');
+      return `${prefix}${quote}[REDACTED:CREDENTIAL]${quote}`;
+    });
+    CN_UNQUOTED_KV_RE.lastIndex = 0;
+    s = s.replace(CN_UNQUOTED_KV_RE, (full, prefix, keyName, val) => {
+      if (shouldSkipKvCandidate(keyName, val, false)) return full;
+      hit('CREDENTIAL');
+      return `${prefix}[REDACTED:CREDENTIAL]`;
+    });
+  }
 
   // 9. Personal Identifiable Information (PII) & Infrastructure Hosts
   // 9a. Chinese 18-digit Resident ID Card
@@ -1497,6 +1576,7 @@ function parseCodexSessionFile(fp) {
 
   if (!sessionUuid) sessionUuid = shortHash(fp);
   return {
+    fp,
     uuid: sessionUuid,
     sessionId: `codex:${sessionUuid}`,
     parentUuid: parentThreadId,
@@ -1548,7 +1628,7 @@ function collectCodex(dirs, ctx) {
 
   for (const s of topSessions) {
     if (!ctx.matchesCwd(s.cwd)) continue;
-    if (!ctx.claimSession(s.sessionId, s.uuid)) continue;
+    if (!ctx.claimSession(s.sessionId, s.uuid, s.fp)) continue;
     ctx.registerProject(s.repo, s.cwd);
 
     const children = childrenByParent.get(s.uuid) || [];
@@ -1872,7 +1952,7 @@ function collectAntigravity(roots, ctx) {
       }
 
       const sessionId = `${root.agent}:${cid}`;
-      if (!ctx.claimSession(sessionId, cid)) continue;
+      if (!ctx.claimSession(sessionId, cid, transcriptByCid.get(cid) || '')) continue;
 
       const repo = normalizeRepoName(wsUri);
       ctx.registerProject(repo, normalizeFsPath(wsUri));
@@ -1890,10 +1970,14 @@ function collectAntigravity(roots, ctx) {
         const orchMin = Math.round((p.orchMin + workers.reduce((a, w) => a + w.orchMin, 0)) * 10) / 10;
         const workMin = Math.round((p.workMin + workers.reduce((a, w) => a + w.workMin, 0)) * 10) / 10;
 
+        const rawLabel = meta?.title || makeTitle(p.firstPrompt || cid.slice(0, 8));
+        const redLabel = redactSensitiveText(rawLabel);
+        totalRedactedHits += redLabel.count;
+
         const rec = {
           id: cid.slice(0, 8),
           repo,
-          label: meta?.title || makeTitle(p.firstPrompt || cid.slice(0, 8)),
+          label: redLabel.text,
           date: (p.firstCn || lastCn).slice(0, 10),
           worker_count: workers.length,
           board_wakes: p.boardWakes,
@@ -1946,19 +2030,13 @@ function collectClaudeCode(dirs, ctx) {
   const files = [];
   for (const d of dirs) walkFiles(d, (_, name) => name.endsWith('.jsonl'), files);
 
-  for (const fp of files) {
-    let stat;
-    try {
-      stat = fs.statSync(fp);
-    } catch {
-      continue;
-    }
-    const mtime = Math.floor(stat.mtimeMs / 1000);
+  for (const { fp, mtime } of statAndSortFilesByMtimeDesc(files)) {
     const rawUuid = (path.basename(fp, '.jsonl').match(UUID_RE)?.[0] || path.basename(fp, '.jsonl')).toLowerCase();
     const sessionId = `claude:${rawUuid}`;
 
+    if (ctx.isSessionClaimed(sessionId, rawUuid, fp)) continue;
     if (ctx.canSkipByMtimeBeforeRead(sessionId, mtime, rawUuid)) {
-      ctx.claimSession(sessionId, rawUuid);
+      ctx.claimSession(sessionId, rawUuid, fp);
       ctx.skippedUnchanged += 1;
       continue;
     }
@@ -2023,7 +2101,7 @@ function collectClaudeCode(dirs, ctx) {
     if (endedCn && endedCn < ctx.startCn && startedCn < ctx.startCn) continue;
 
     if (!ctx.matchesCwd(cwd)) continue;
-    if (!ctx.claimSession(sessionId, rawUuid)) continue;
+    if (!ctx.claimSession(sessionId, rawUuid, fp)) continue;
     const repo = cwd ? normalizeRepoName(cwd) : decodeEncodedProjectDir(path.basename(path.dirname(fp)));
     ctx.registerProject(repo, cwd);
 
@@ -2054,19 +2132,13 @@ function collectWorkBuddy(dirs, ctx) {
   const files = [];
   for (const d of dirs) walkFiles(d, (_, name) => name.endsWith('.jsonl'), files);
 
-  for (const fp of files) {
-    let stat;
-    try {
-      stat = fs.statSync(fp);
-    } catch {
-      continue;
-    }
-    const mtime = Math.floor(stat.mtimeMs / 1000);
+  for (const { fp, mtime } of statAndSortFilesByMtimeDesc(files)) {
     const rawId = (path.basename(fp, '.jsonl').match(UUID_RE)?.[0] || path.basename(fp, '.jsonl')).toLowerCase();
     const sessionId = `workbuddy:${rawId}`;
 
+    if (ctx.isSessionClaimed(sessionId, rawId, fp)) continue;
     if (ctx.canSkipByMtimeBeforeRead(sessionId, mtime)) {
-      ctx.claimSession(sessionId, rawId);
+      ctx.claimSession(sessionId, rawId, fp);
       ctx.skippedUnchanged += 1;
       continue;
     }
@@ -2136,7 +2208,7 @@ function collectWorkBuddy(dirs, ctx) {
     if (endedCn && endedCn < ctx.startCn && startedCn < ctx.startCn) continue;
 
     if (!ctx.matchesCwd(cwd)) continue;
-    if (!ctx.claimSession(sessionId, rawId)) continue;
+    if (!ctx.claimSession(sessionId, rawId, fp)) continue;
     const repo = cwd ? normalizeRepoName(cwd) : decodeEncodedProjectDir(path.basename(path.dirname(fp)));
     ctx.registerProject(repo, cwd);
 
@@ -2173,19 +2245,15 @@ function collectDeepSeekHarness(dirs, ctx) {
     );
   }
 
-  for (const fp of files) {
-    let stat;
-    try {
-      stat = fs.statSync(fp);
-    } catch {
-      continue;
-    }
-    const mtime = Math.floor(stat.mtimeMs / 1000);
+  for (const { fp, mtime } of statAndSortFilesByMtimeDesc(files)) {
     const dirId = path.basename(path.dirname(fp)).toLowerCase();
-    const candidateUuid = (dirId.match(UUID_RE)?.[0] || dirId).toLowerCase();
+    const candidateUuid = (dirId.match(UUID_RE)?.[0] || '').toLowerCase();
     const candidateSessionId = `deepseek-harness:${dirId}`;
-    if (ctx.canSkipByMtimeBeforeRead(candidateSessionId, mtime)) {
-      ctx.claimSession(candidateSessionId, candidateUuid);
+    const altSessionId = candidateUuid && candidateUuid !== dirId ? `deepseek-harness:${candidateUuid}` : '';
+    const extraCandidateIds = altSessionId ? [altSessionId] : [];
+    if (ctx.isSessionClaimed(candidateSessionId, candidateUuid || dirId, fp, extraCandidateIds)) continue;
+    if (ctx.canSkipByMtimeBeforeRead(candidateSessionId, mtime, altSessionId)) {
+      ctx.claimSession(candidateSessionId, candidateUuid || dirId, fp, extraCandidateIds);
       ctx.skippedUnchanged += 1;
       continue;
     }
@@ -2252,8 +2320,9 @@ function collectDeepSeekHarness(dirs, ctx) {
     const normId = rawId.toLowerCase();
     const uuidOnly = (normId.match(UUID_RE)?.[0] || normId).toLowerCase();
     const sessionId = `deepseek-harness:${normId}`;
+    const extraIds = [...new Set([candidateSessionId, altSessionId].filter((x) => x && x !== sessionId))];
     if (!ctx.matchesCwd(cwd)) continue;
-    if (!ctx.claimSession(sessionId, uuidOnly)) continue;
+    if (!ctx.claimSession(sessionId, uuidOnly, fp, extraIds)) continue;
 
     const repo = cwd ? normalizeRepoName(cwd) : decodeEncodedProjectDir(path.basename(path.dirname(path.dirname(fp))));
     ctx.registerProject(repo, cwd);
@@ -2295,20 +2364,15 @@ function collectDoubaoWork(dirs, ctx) {
     );
   }
 
-  for (const fp of files) {
-    let stat;
-    try {
-      stat = fs.statSync(fp);
-    } catch {
-      continue;
-    }
+  for (const { fp, stat, mtime } of statAndSortFilesByMtimeDesc(files)) {
     if (stat.size === 0 || stat.size > 50 * 1024 * 1024) continue;
-    const mtime = Math.floor(stat.mtimeMs / 1000);
     const rawId = shortHash(fp);
+    const fileUuid = (fp.match(UUID_RE)?.[0] || '').toLowerCase();
     const sessionId = `doubaowork:${rawId}`;
 
+    if (ctx.isSessionClaimed(sessionId, fileUuid || rawId, fp)) continue;
     if (ctx.canSkipByMtimeBeforeRead(sessionId, mtime)) {
-      ctx.claimSession(sessionId, rawId);
+      ctx.claimSession(sessionId, fileUuid || rawId, fp);
       ctx.skippedUnchanged += 1;
       continue;
     }
@@ -2375,7 +2439,7 @@ function collectDoubaoWork(dirs, ctx) {
     const endedCn = toCnStr(lastMs || firstMs);
     if (endedCn && endedCn < ctx.startCn && startedCn < ctx.startCn) continue;
     if (!ctx.matchesCwd(cwd)) continue;
-    if (!ctx.claimSession(sessionId, rawId)) continue;
+    if (!ctx.claimSession(sessionId, fileUuid || rawId, fp)) continue;
 
     const repo = cwd ? normalizeRepoName(cwd) : 'doubaowork';
     ctx.registerProject(repo, cwd);
@@ -2691,11 +2755,14 @@ function collectOrca(candidates, ctx) {
       runRepoMap.set(String(r.id), repo);
       runPathMap.set(String(r.id), runPath);
       if (!ctx.matchesCwd(runPath)) continue;
+      ctx.registerProject(repo, normalizeFsPath(runPath));
+      const redObj = redactSensitiveText(obj);
+      totalRedactedHits += redObj.count;
       runs.push({
         run_id: String(r.id),
         repo,
         created_cn: toCnStr(r.created_at),
-        objective: obj,
+        objective: redObj.text,
       });
     }
 
@@ -2734,6 +2801,7 @@ function collectOrca(candidates, ctx) {
       const runPath = runPathMap.get(String(d.run_id)) || '';
       if (!ctx.matchesCwd(runPath)) continue;
       const repo = runRepoMap.get(String(d.run_id)) || 'orca';
+      ctx.registerProject(repo, normalizeFsPath(runPath));
 
       let verdict = 'agy_fit';
       let verdictLabel = '适合派给 Agy 施工（高 ROI）';
@@ -2804,7 +2872,10 @@ function collectOrca(candidates, ctx) {
           const reqText = safeSliceAfterRedaction(reqRed.text, 220);
           const botPath = String(rec.cwd || rec.workspace || rec.workspacePath || '');
           if (ctx.cwdPrefix && !ctx.matchesCwd(botPath)) continue;
+          const botRepo = botPath ? normalizeRepoName(botPath) : '';
+          if (botRepo) ctx.registerProject(botRepo, normalizeFsPath(botPath));
           botRequests.push({
+            _repo: botRepo,
             id: String(b.message_id),
             time: cnStart,
             from_bot: String(rec.fromBotName || b.from_bot_id || 'bot'),
@@ -2912,11 +2983,15 @@ function collectAgentsViewFallback(candidates, ctx, nativeContentSigs) {
       if (!rawId) continue;
 
       const agent = normalizeAvAgent(s.agent);
-      const uuidMatch = (rawId.match(UUID_RE) || String(s.file_path || '').match(UUID_RE))?.[0]?.toLowerCase() || '';
-      const canonicalId = uuidMatch ? `${agent}:${uuidMatch}` : `${agent}:${rawId.toLowerCase()}`;
+      const strippedId = rawId
+        .toLowerCase()
+        .replace(/^(?:dsh|deepseek-harness|deepseek-harness-desktop|claude|workbuddy|doubaowork|codex|cursor|trae|antigravity|antigravity-cli):+/, '');
+      const filePath = String(s.file_path || '').trim();
+      const uuidMatch = (strippedId.match(UUID_RE) || filePath.match(UUID_RE))?.[0]?.toLowerCase() || '';
+      const canonicalId = uuidMatch ? `${agent}:${uuidMatch}` : `${agent}:${strippedId || rawId.toLowerCase()}`;
 
-      // Layer 1 Dedup: skip entire session if native scanner already claimed this UUID/session!
-      if (!ctx.claimSession(canonicalId, uuidMatch || rawId)) {
+      // Layer 1 Dedup: skip entire session if native scanner already claimed this UUID/session/file_path!
+      if (!ctx.claimSession(canonicalId, uuidMatch || strippedId || rawId, filePath)) {
         skippedDupSessions += 1;
         continue;
       }
@@ -3354,19 +3429,31 @@ async function main() {
     matchesCwd(rawPath) {
       return matchesCwdPrefix(rawPath, normalizedCwdPrefix);
     },
-    isSessionClaimed(canonicalId, rawKey) {
-      const k1 = String(canonicalId || '').toLowerCase();
+    isSessionClaimed(canonicalId, rawKey = '', filePath = '', extraIds = []) {
+      const k1 = canonicalId ? String(canonicalId).toLowerCase() : '';
       const rawNorm = String(rawKey || '').trim().toLowerCase();
       const k2 = STRICT_UUID_RE.test(rawNorm) ? `raw:${rawNorm}` : '';
-      return seenSessionKeys.has(k1) || Boolean(k2 && seenSessionKeys.has(k2));
+      const k3 = filePath ? normalizeClaimFileKey(filePath) : '';
+      if ((k1 && seenSessionKeys.has(k1)) || (k2 && seenSessionKeys.has(k2)) || (k3 && seenSessionKeys.has(k3))) {
+        return true;
+      }
+      for (const eid of extraIds || []) {
+        if (eid && seenSessionKeys.has(String(eid).toLowerCase())) return true;
+      }
+      return false;
     },
-    claimSession(canonicalId, rawKey) {
-      const k1 = String(canonicalId || '').toLowerCase();
+    claimSession(canonicalId, rawKey = '', filePath = '', extraIds = []) {
+      if (this.isSessionClaimed(canonicalId, rawKey, filePath, extraIds)) return false;
+      const k1 = canonicalId ? String(canonicalId).toLowerCase() : '';
       const rawNorm = String(rawKey || '').trim().toLowerCase();
       const k2 = STRICT_UUID_RE.test(rawNorm) ? `raw:${rawNorm}` : '';
-      if (seenSessionKeys.has(k1) || (k2 && seenSessionKeys.has(k2))) return false;
-      seenSessionKeys.add(k1);
+      const k3 = filePath ? normalizeClaimFileKey(filePath) : '';
+      if (k1) seenSessionKeys.add(k1);
       if (k2) seenSessionKeys.add(k2);
+      if (k3) seenSessionKeys.add(k3);
+      for (const eid of extraIds || []) {
+        if (eid) seenSessionKeys.add(String(eid).toLowerCase());
+      }
       return true;
     },
     canSkipByMtimeBeforeRead(sessionId, nativeMtime, altSessionId = '') {
@@ -3559,13 +3646,19 @@ async function main() {
         includedRepos = new Set(picked);
       } else {
         filterMode = 'exclude';
-        excludedRepos = new Set(discoveredRepos.map((r) => r.value).filter((v) => !allowedRepos.has(v)));
+        for (const r of discoveredRepos) {
+          if (allowedRepos.has(r.value)) excludedRepos.delete(r.value);
+          else excludedRepos.add(r.value);
+        }
       }
     }
   }
 
-  // Apply project filter across turns, projects, Orca dispatches, watermarks & efficiency records
-  const repoAllowed = (repo) => !discoveredRepos.length || allowedRepos.has(repo);
+  // Apply project filter strictly regardless of whether discoveredRepos is empty (e.g. mtime short-circuit)
+  const repoAllowed = (repo) => {
+    if (filterMode === 'include') return includedRepos.has(repo);
+    return !excludedRepos.has(repo);
+  };
   ctx.turnsToPush = ctx.turnsToPush.filter((t) => repoAllowed(t.repo));
   for (const r of [...ctx.projectsMap.keys()]) {
     if (!repoAllowed(r)) ctx.projectsMap.delete(r);
@@ -3574,6 +3667,10 @@ async function main() {
     if (!repoAllowed(wm.repo)) delete ctx.newWatermarks[sid];
   }
   orca.dispatches = orca.dispatches.filter((d) => repoAllowed(d.repo));
+  orca.runs = orca.runs.filter((r) => repoAllowed(r.repo));
+  orca.botRequests = orca.botRequests.filter((b) =>
+    b._repo ? repoAllowed(b._repo) : filterMode === 'include' ? repoAllowed('orca') : !excludedRepos.has('orca'),
+  );
   const filteredCodexDirect = codexDirect.filter((x) => repoAllowed(x.repo));
   const filteredCodexSub = codexSub.filter((x) => repoAllowed(x.repo));
   const filteredSwarmSessions = swarmSessions.filter((x) => repoAllowed(x.repo));
@@ -3772,6 +3869,25 @@ async function main() {
     avg_duration_sec: Math.round(b.duration_sec / Math.max(1, b.count)),
   }));
 
+  // Only seal a historical ISO week when this run covers the complete Mon~Sun span without partial CLI scope filters
+  const hasPartialScopeFilter = Boolean(
+    normalizedCwdPrefix ||
+      opts.includeRepos ||
+      opts.excludeRepos ||
+      opts.includeAgents ||
+      opts.excludeAgents ||
+      opts.agentsViewOnly,
+  );
+  const curWk = currentIsoWeek();
+  const payloadWeeks = [...ctx.weeksMap.values()].map((w) => ({
+    ...w,
+    sealed:
+      w.iso_week < curWk &&
+      !hasPartialScopeFilter &&
+      Boolean(sinceDate && sinceDate <= w.monday) &&
+      (!untilDate || untilDate >= w.sunday),
+  }));
+
   const payload = {
     sourceHost: identity.host,
     machineFingerprint: identity.fingerprint,
@@ -3779,7 +3895,7 @@ async function main() {
     osUser: identity.osUser,
     mode: opts.rebuild || opts.force ? 'rebuild' : 'incremental',
     projects: [...ctx.projectsMap.values()],
-    weeks: [...ctx.weeksMap.values()],
+    weeks: payloadWeeks,
     turns: ctx.turnsToPush,
     orca_dispatches: orca.dispatches,
     session_watermarks: ctx.newWatermarks,
@@ -3831,7 +3947,7 @@ async function main() {
         avg_duration_sec: Math.round(botDurationSum / Math.max(1, orca.botRequests.length)),
         max_depth: botMaxDepth,
         by_pair: botByPairSummary,
-        requests: orca.botRequests.slice(-50),
+        requests: orca.botRequests.slice(-50).map(({ _repo, ...rest }) => rest),
       },
     },
   };
@@ -3901,13 +4017,20 @@ async function main() {
     orcaDispatches: payload.orca_dispatches,
     sessionWatermarks: payload.session_watermarks,
   });
+  let rememberedDate = today;
   if (!normalizedCwdPrefix) {
-    saveAgentConfig({ lastUploadedDate: today });
+    const uploadedThrough = untilDate && untilDate < today ? untilDate : today;
+    const nextLastUploadedDate =
+      hasLastDate && savedCfg.lastUploadedDate > uploadedThrough
+        ? savedCfg.lastUploadedDate
+        : uploadedThrough;
+    rememberedDate = nextLastUploadedDate;
+    saveAgentConfig({ lastUploadedDate: nextLastUploadedDate });
   }
   console.log(`✅ ${result.message}`);
   console.log(`📒 已更新本地推送账本（本次记录 ${payload.turns.length} 轮对话 / ${payload.orca_dispatches.length} 条 Orca，下次自动跳过；强推请加 --force）。`);
   if (!normalizedCwdPrefix) {
-    console.log(`💾 已记住本次上传时间 (${today}) 与平台/项目过滤配置，下次运行直接回车即可继续增量同步。`);
+    console.log(`💾 已记住本次上传时间 (${rememberedDate}) 与平台/项目过滤配置，下次运行直接回车即可继续增量同步。`);
   }
 }
 

@@ -40,13 +40,24 @@ function makeIsolatedEnv(tmpDir, overrides = {}) {
   };
 }
 
-test('1. QS-14: redactSensitiveText handles non-strings, truncated PEM private keys & long collector boundaries', async () => {
-  const { redactSensitiveText } = await import(pathToFileURL(SYNC_AGENT_PATH).href);
+test('1. QS-14 & P1-05: redactSensitiveText handles non-strings, truncated PEM, Chinese prose secrets & efficiency snapshot redaction', async () => {
+  const { REDACTION_RULES_VERSION, redactSensitiveText } = await import(pathToFileURL(SYNC_AGENT_PATH).href);
+  assert.equal(REDACTION_RULES_VERSION, 'v1.0.2', 'REDACTION_RULES_VERSION must be bumped to v1.0.2');
 
   // Non-string input must return empty string, never echo raw number/object
   assert.deepEqual(redactSensitiveText(123), { text: '', count: 0, categories: [] });
   assert.deepEqual(redactSensitiveText(null), { text: '', count: 0, categories: [] });
   assert.deepEqual(redactSensitiveText(undefined), { text: '', count: 0, categories: [] });
+
+  // Chinese natural-language secrets without space before 是/为 + zero false positives on normal prose
+  const cnSample = '测试账号密码是 Secret9，生产秘钥为 Secret9，口令是"Secret9"，以及规则说明：密码是必填项，密码为空，密钥为只读。';
+  const cnRed = redactSensitiveText(cnSample);
+  assert.ok(cnRed.count >= 3, `Expected >=3 Chinese prose redactions, got ${cnRed.count}: ${cnRed.text}`);
+  assert.ok(!cnRed.text.includes('Secret9'), `Secret9 leaked in: ${cnRed.text}`);
+  assert.ok(cnRed.text.includes('密码是必填项'), `Normal Chinese prose corrupted: ${cnRed.text}`);
+  assert.ok(cnRed.text.includes('密码为空'), `Normal Chinese prose corrupted: ${cnRed.text}`);
+  assert.ok(cnRed.text.includes('密钥为只读'), `Normal Chinese prose corrupted: ${cnRed.text}`);
+  assert.equal(redactSensitiveText(cnRed.text).count, 0, 'Chinese prose redaction must be strictly idempotent');
 
   // Truncated PEM private key (missing END marker) constructed dynamically
   const pemBegin = `${'-----BEGIN RSA '}${'PRIVATE KEY-----'}`;
@@ -62,7 +73,7 @@ test('1. QS-14: redactSensitiveText handles non-strings, truncated PEM private k
   assert.equal(r2.count, 0);
   assert.equal(r2.text, r1.text);
 
-  // Long prompt (>6000 chars) & output (>14000 chars) with PEM key crossing truncation boundary
+  // Long prompt (>6000 chars) & output (>14000 chars) + efficiency snapshots (Antigravity label & Orca objective)
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-trunc-pem-'));
   try {
     const claudeDir = path.join(tmpDir, 'claude_cfg', 'projects', 'sec-repo');
@@ -80,21 +91,121 @@ test('1. QS-14: redactSensitiveText handles non-strings, truncated PEM private k
       ].join('\n'),
     );
 
+    // Antigravity session with secret in conversation_summaries.title (becomes sessions[].label)
+    const agyHome = path.join(tmpDir, 'agy_home');
+    const agyCid = '11111111-bbbb-4ccc-8ddd-000000000011';
+    const agyTranscript = path.join(agyHome, 'brain', agyCid, '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(agyTranscript), { recursive: true });
+    fs.writeFileSync(
+      agyTranscript,
+      [
+        JSON.stringify({ type: 'USER_INPUT', created_at: `${today}T01:10:00Z`, content: 'Inspect Antigravity label redaction' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: `${today}T01:11:00Z`,
+          response: 'Done',
+          input_tokens: 1000,
+          output_tokens: 500,
+          tool_calls: [{ name: 'swarm' }, { name: 'swarm' }, { name: 'swarm' }],
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: `${today}T01:12:00Z`,
+          response: 'Done2',
+          input_tokens: 1000,
+          output_tokens: 500,
+          tool_calls: [{ name: 'swarm' }],
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: `${today}T01:13:00Z`,
+          response: 'Done3',
+          input_tokens: 1000,
+          output_tokens: 500,
+          tool_calls: [{ name: 'swarm' }],
+        }),
+      ].join('\n'),
+    );
+    const agyDb = new DatabaseSync(path.join(agyHome, 'conversation_summaries.db'));
+    agyDb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        step_count INTEGER,
+        last_modified_time TEXT,
+        workspace_uris TEXT,
+        parent_conversation_id TEXT
+      );
+    `);
+    const labelTok = `${'sk'}-${'proj'}-AgyLabelSecretLeak1234567890`;
+    agyDb.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)').run(
+      agyCid,
+      `Debug key ${labelTok} for sec-repo`,
+      4,
+      `${today}T01:13:00Z`,
+      JSON.stringify(['file:///ws/sec-repo']),
+      null,
+    );
+    agyDb.close();
+
+    // Orca DB with secret in runs.objective
+    const orcaDbPath = path.join(tmpDir, 'orca_sec.db');
+    const odb = new DatabaseSync(orcaDbPath);
+    odb.exec(`
+      CREATE TABLE runs (id TEXT PRIMARY KEY, objective TEXT, created_at TEXT);
+      CREATE TABLE tasks (id TEXT PRIMARY KEY, task_title TEXT, display_name TEXT, spec TEXT, status TEXT, result TEXT, created_at TEXT, completed_at TEXT, run_id TEXT);
+      CREATE TABLE dispatch_contexts (id TEXT PRIMARY KEY, task_id TEXT, assignee_handle TEXT, status TEXT, dispatched_at TEXT, completed_at TEXT, progress_note TEXT);
+    `);
+    const objTok = `${'gh'}${'p'}_OrcaObjectiveSecretLeak1234567890`;
+    odb.prepare('INSERT INTO runs VALUES (?, ?, ?)').run(
+      'run_sec',
+      `Deploy /ws/sec-repo with token ${objTok}`,
+      `${today}T01:20:00Z`,
+    );
+    odb.close();
+
     const dumpFile = path.join(tmpDir, 'dump.json');
     await execFileAsync(
       process.execPath,
-      [SYNC_AGENT_PATH, '--dry-run', '--yes', '--agents', 'claude', '--since', today, '--until', today, '--dump-json', dumpFile],
-      { env: makeIsolatedEnv(tmpDir, { CLAUDE_CONFIG_DIR: path.join(tmpDir, 'claude_cfg') }) },
+      [
+        SYNC_AGENT_PATH,
+        '--dry-run',
+        '--yes',
+        '--agents',
+        'claude,antigravity,orca',
+        '--since',
+        today,
+        '--until',
+        today,
+        '--dump-json',
+        dumpFile,
+      ],
+      {
+        env: makeIsolatedEnv(tmpDir, {
+          CLAUDE_CONFIG_DIR: path.join(tmpDir, 'claude_cfg'),
+          ANTIGRAVITY_HOME: agyHome,
+          ORCA_DB_PATH: orcaDbPath,
+        }),
+      },
     );
 
     const payload = JSON.parse(fs.readFileSync(dumpFile, 'utf8'));
-    assert.equal(payload.turns.length, 1);
-    const turn = payload.turns[0];
-    assert.ok(!turn.prompt.includes('MIIEpAIBAAKCAQEA'), 'Prompt truncated PEM body must never leak');
-    assert.ok(!turn.prompt.includes(pemBegin), 'Prompt truncated PEM header must never leak');
-    assert.ok(!turn.output.includes('MIIEpAIBAAKCAQEA'), 'Output truncated PEM body must never leak');
-    assert.ok(!turn.output.includes(pemBegin), 'Output truncated PEM header must never leak');
-    assert.ok(turn.redacted_count >= 2, `Expected >=2 redactions, got ${turn.redacted_count}`);
+    const claudeTurn = payload.turns.find((t) => t.agent === 'claude');
+    assert.ok(claudeTurn);
+    assert.ok(!claudeTurn.prompt.includes('MIIEpAIBAAKCAQEA'), 'Prompt truncated PEM body must never leak');
+    assert.ok(!claudeTurn.prompt.includes(pemBegin), 'Prompt truncated PEM header must never leak');
+    assert.ok(!claudeTurn.output.includes('MIIEpAIBAAKCAQEA'), 'Output truncated PEM body must never leak');
+    assert.ok(!claudeTurn.output.includes(pemBegin), 'Output truncated PEM header must never leak');
+    assert.ok(claudeTurn.redacted_count >= 2, `Expected >=2 redactions, got ${claudeTurn.redacted_count}`);
+
+    // Efficiency snapshot labels & objectives must be redacted
+    const agySessions = payload.efficiency.antigravity_swarm.sessions;
+    assert.equal(agySessions.length, 1);
+    assert.ok(!agySessions[0].label.includes(labelTok), `Antigravity sessions[].label leaked secret: ${agySessions[0].label}`);
+
+    const orcaRuns = payload.efficiency.orca_cross_harness.runs;
+    assert.equal(orcaRuns.length, 1);
+    assert.ok(!orcaRuns[0].objective.includes(objTok), `Orca runs[].objective leaked secret: ${orcaRuns[0].objective}`);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -425,9 +536,10 @@ test('4. GC-17 & QS-14: DoubaoWork tolerates corrupt JSONL lines; Cursor empty s
   }
 });
 
-test('5. GC-23 & QS-14: --until truncated sessions never advance watermark to lock out future turns; Orca parent window respects 4h cap', async () => {
+test('5. GC-23, QS-14 & P1-04: --until preserves lastUploadedDate & avoids premature week sealing; Orca parent window respects 4h cap', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-watermark-orca-'));
   const savedWatermarks = {};
+  const sealedWeeksSet = new Set();
   const pushedTurnBatches = [];
 
   const server = http.createServer((req, res) => {
@@ -440,7 +552,7 @@ test('5. GC-23 & QS-14: --until truncated sessions never advance watermark to lo
         res.end(JSON.stringify({
           user: { displayName: 'WmTest', username: 'wmtest' },
           device: { machineCode: 'wm-m1' },
-          sealedWeeks: [],
+          sealedWeeks: [...sealedWeeksSet],
           sessionWatermarks: savedWatermarks,
         }));
         return;
@@ -448,6 +560,9 @@ test('5. GC-23 & QS-14: --until truncated sessions never advance watermark to lo
       if (u.pathname === '/api/ingest/push') {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         pushedTurnBatches.push(body);
+        for (const w of body.weeks || []) {
+          if (w?.sealed && w?.iso_week) sealedWeeksSet.add(w.iso_week);
+        }
         for (const [sid, wm] of Object.entries(body.session_watermarks || {})) {
           savedWatermarks[sid] = {
             nativeMtime: Number(wm.native_mtime || 0),
@@ -467,7 +582,8 @@ test('5. GC-23 & QS-14: --until truncated sessions never advance watermark to lo
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const port = server.address().port;
     const day1 = cnDateOffset(2);
-    const day2 = cnDateOffset(0);
+    const yesterday = cnDateOffset(1);
+    const today = cnDateOffset(0);
     const claudeDir = path.join(tmpDir, 'claude_cfg', 'projects', 'wm-repo');
     fs.mkdirSync(claudeDir, { recursive: true });
     const uuid = '55555555-aaaa-4bbb-8ccc-000000000005';
@@ -476,8 +592,8 @@ test('5. GC-23 & QS-14: --until truncated sessions never advance watermark to lo
       [
         JSON.stringify({ type: 'user', cwd: '/ws/wm-repo', timestamp: `${day1}T02:00:00Z`, message: { content: 'Day 1 prompt before until cutoff' } }),
         JSON.stringify({ type: 'assistant', timestamp: `${day1}T02:01:00Z`, message: { content: [{ type: 'text', text: 'Day 1 reply' }] } }),
-        JSON.stringify({ type: 'user', cwd: '/ws/wm-repo', timestamp: `${day2}T02:00:00Z`, message: { content: 'Day 2 future prompt after until cutoff' } }),
-        JSON.stringify({ type: 'assistant', timestamp: `${day2}T02:01:00Z`, message: { content: [{ type: 'text', text: 'Day 2 reply' }] } }),
+        JSON.stringify({ type: 'user', cwd: '/ws/wm-repo', timestamp: `${yesterday}T02:00:00Z`, message: { content: 'Yesterday prompt between day1 and today' } }),
+        JSON.stringify({ type: 'assistant', timestamp: `${yesterday}T02:01:00Z`, message: { content: [{ type: 'text', text: 'Yesterday reply' }] } }),
       ].join('\n'),
     );
 
@@ -485,7 +601,7 @@ test('5. GC-23 & QS-14: --until truncated sessions never advance watermark to lo
     const env = makeIsolatedEnv(tmpDir, { HOME: fakeHome, CLAUDE_CONFIG_DIR: path.join(tmpDir, 'claude_cfg') });
     const pushUrl = `http://127.0.0.1:${port}/api/ingest/push?token=${'mal'}_wm_tok_123456`;
 
-    // Run 1: --until day1 drops Day 2 turn -> must NOT record full native_mtime watermark!
+    // Run 1: --until day1 drops yesterday's turn -> must NOT advance watermark AND must save lastUploadedDate = day1 (NOT today!)
     await execFileAsync(
       process.execPath,
       [SYNC_AGENT_PATH, '--url', pushUrl, '--agents', 'claude', '--since', day1, '--until', day1, '--yes'],
@@ -499,22 +615,61 @@ test('5. GC-23 & QS-14: --until truncated sessions never advance watermark to lo
       undefined,
       'Truncated session under --until must NOT advance session_watermarks to full native_mtime',
     );
+    const savedAfterRun1 = JSON.parse(fs.readFileSync(path.join(fakeHome, '.my-ai-life-agent.json'), 'utf8'));
+    assert.equal(savedAfterRun1.lastUploadedDate, day1, 'Historical --until run must save lastUploadedDate=untilDate, not today');
 
-    // Run 2: Incremental run without --until (uses saved lastUploadedDate? set lastUploadedDate back to day1 to simulate normal next run)
-    const cfgPath = path.join(fakeHome, '.my-ai-life-agent.json');
-    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    cfg.lastUploadedDate = day1;
-    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
-
+    // Run 2: Genuine consecutive CLI call with NO manual config edits and NO --since/--until -> must capture yesterday's turn!
     await execFileAsync(
       process.execPath,
       [SYNC_AGENT_PATH, '--agents', 'claude', '--yes'],
       { env },
     );
-    assert.equal(pushedTurnBatches.length, 2, 'Second run without --until must capture Day 2 turn');
+    assert.equal(pushedTurnBatches.length, 2, 'Second run without --until must automatically capture yesterday turn');
     assert.equal(pushedTurnBatches[1].turns.length, 1);
-    assert.ok(pushedTurnBatches[1].turns[0].prompt.includes('Day 2'), 'Day 2 turn must NOT be permanently skipped');
+    assert.ok(pushedTurnBatches[1].turns[0].prompt.includes('Yesterday'), 'Yesterday turn must NOT be permanently skipped');
     assert.ok(pushedTurnBatches[1].session_watermarks[`claude:${uuid}`], 'Complete session run SHOULD now record watermark');
+
+    // 5a-2. Historical week segmented backfill (prev Monday -> prev Tuesday) with stateful server sealedWeeks
+    const todayUtc = new Date(`${today}T00:00:00Z`);
+    const wd = (todayUtc.getUTCDay() + 6) % 7; // 0=Mon..6=Sun
+    const prevMonDate = new Date(todayUtc.getTime() - (wd + 7) * 86400_000).toISOString().slice(0, 10);
+    const prevTueDate = new Date(todayUtc.getTime() - (wd + 6) * 86400_000).toISOString().slice(0, 10);
+    const histUuid = '55555556-aaaa-4bbb-8ccc-000000000099';
+    fs.writeFileSync(
+      path.join(claudeDir, `${histUuid}.jsonl`),
+      [
+        JSON.stringify({ type: 'user', cwd: '/ws/wm-repo', timestamp: `${prevMonDate}T02:00:00Z`, message: { content: 'Historical week Monday prompt' } }),
+        JSON.stringify({ type: 'assistant', timestamp: `${prevMonDate}T02:01:00Z`, message: { content: [{ type: 'text', text: 'Monday reply' }] } }),
+        JSON.stringify({ type: 'user', cwd: '/ws/wm-repo', timestamp: `${prevTueDate}T02:00:00Z`, message: { content: 'Historical week Tuesday prompt' } }),
+        JSON.stringify({ type: 'assistant', timestamp: `${prevTueDate}T02:01:00Z`, message: { content: [{ type: 'text', text: 'Tuesday reply' }] } }),
+      ].join('\n'),
+    );
+
+    // Push Monday only with --until prevMonDate -> week must NOT be marked sealed!
+    await execFileAsync(
+      process.execPath,
+      [SYNC_AGENT_PATH, '--url', pushUrl, '--agents', 'claude', '--since', prevMonDate, '--until', prevMonDate, '--yes'],
+      { env },
+    );
+    assert.equal(pushedTurnBatches.length, 3);
+    assert.equal(pushedTurnBatches[2].turns.length, 1);
+    assert.ok(pushedTurnBatches[2].turns[0].prompt.includes('Monday'));
+    assert.equal(
+      pushedTurnBatches[2].weeks.every((w) => w.sealed === false),
+      true,
+      'Partial historical week run (--until Monday) must NOT seal the entire week',
+    );
+    assert.equal(sealedWeeksSet.size, 0, 'Server must NOT seal historical week after partial Monday-only push');
+
+    // Push Tuesday in the same historical week -> must succeed (not blocked by sealedWeeks)!
+    await execFileAsync(
+      process.execPath,
+      [SYNC_AGENT_PATH, '--url', pushUrl, '--agents', 'claude', '--since', prevMonDate, '--until', prevTueDate, '--yes'],
+      { env },
+    );
+    assert.equal(pushedTurnBatches.length, 4);
+    assert.equal(pushedTurnBatches[3].turns.length, 1);
+    assert.ok(pushedTurnBatches[3].turns[0].prompt.includes('Tuesday'), 'Tuesday turn in same historical week must not be blocked by premature sealing');
 
     // 5b. Orca parent turn matching 4-hour window
     const codexDir = path.join(tmpDir, 'codex_home', 'sessions', '2026');
@@ -523,9 +678,9 @@ test('5. GC-23 & QS-14: --until truncated sessions never advance watermark to lo
     fs.writeFileSync(
       path.join(codexDir, `rollout-${codexUuid}.jsonl`),
       [
-        JSON.stringify({ type: 'session_meta', timestamp: `${day2}T00:00:00Z`, payload: { id: codexUuid, cwd: '/ws/orca-demo' } }),
-        JSON.stringify({ type: 'event_msg', timestamp: `${day2}T00:00:00Z`, payload: { type: 'user_message', message: 'Coordinate Orca workers for orca-demo' } }),
-        JSON.stringify({ type: 'event_msg', timestamp: `${day2}T00:05:00Z`, payload: { type: 'agent_message', message: 'Dispatching task.' } }),
+        JSON.stringify({ type: 'session_meta', timestamp: `${today}T00:00:00Z`, payload: { id: codexUuid, cwd: '/ws/orca-demo' } }),
+        JSON.stringify({ type: 'event_msg', timestamp: `${today}T00:00:00Z`, payload: { type: 'user_message', message: 'Coordinate Orca workers for orca-demo' } }),
+        JSON.stringify({ type: 'event_msg', timestamp: `${today}T00:05:00Z`, payload: { type: 'agent_message', message: 'Dispatching task.' } }),
       ].join('\n'),
     );
 
@@ -536,27 +691,27 @@ test('5. GC-23 & QS-14: --until truncated sessions never advance watermark to lo
       CREATE TABLE tasks (id TEXT PRIMARY KEY, task_title TEXT, display_name TEXT, spec TEXT, status TEXT, result TEXT, created_at TEXT, completed_at TEXT, run_id TEXT);
       CREATE TABLE dispatch_contexts (id TEXT PRIMARY KEY, task_id TEXT, assignee_handle TEXT, status TEXT, dispatched_at TEXT, completed_at TEXT, progress_note TEXT);
     `);
-    odb.prepare('INSERT INTO runs VALUES (?, ?, ?)').run('run1', 'Work on /ws/orca-demo', `${day2}T00:00:00Z`);
+    odb.prepare('INSERT INTO runs VALUES (?, ?, ?)').run('run1', 'Work on /ws/orca-demo', `${today}T00:00:00Z`);
     // Near dispatch: +1.5h after Codex turn (01:30Z vs 00:00Z) -> SHOULD link
     odb.prepare('INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-      't_near', 'Near task', 'Near', 'Do work', 'completed', 'Done', `${day2}T01:30:00Z`, `${day2}T02:00:00Z`, 'run1',
+      't_near', 'Near task', 'Near', 'Do work', 'completed', 'Done', `${today}T01:30:00Z`, `${today}T02:00:00Z`, 'run1',
     );
     odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?, ?, ?)').run(
-      'dc_near', 't_near', 'antigravity', 'completed', `${day2}T01:30:00Z`, `${day2}T02:00:00Z`, 'ok',
+      'dc_near', 't_near', 'antigravity', 'completed', `${today}T01:30:00Z`, `${today}T02:00:00Z`, 'ok',
     );
     // Far dispatch: +7h after Codex turn (07:00Z vs 00:00Z) -> MUST NOT link
     odb.prepare('INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-      't_far', 'Far task', 'Far', 'Later unrelated work', 'completed', 'Done', `${day2}T07:00:00Z`, `${day2}T07:30:00Z`, 'run1',
+      't_far', 'Far task', 'Far', 'Later unrelated work', 'completed', 'Done', `${today}T07:00:00Z`, `${today}T07:30:00Z`, 'run1',
     );
     odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?, ?, ?)').run(
-      'dc_far', 't_far', 'antigravity', 'completed', `${day2}T07:00:00Z`, `${day2}T07:30:00Z`, 'ok',
+      'dc_far', 't_far', 'antigravity', 'completed', `${today}T07:00:00Z`, `${today}T07:30:00Z`, 'ok',
     );
     odb.close();
 
     const orcaDump = path.join(tmpDir, 'orca-dump.json');
     await execFileAsync(
       process.execPath,
-      [SYNC_AGENT_PATH, '--dry-run', '--yes', '--agents', 'codex,orca', '--since', day2, '--until', day2, '--dump-json', orcaDump],
+      [SYNC_AGENT_PATH, '--dry-run', '--yes', '--agents', 'codex,orca', '--since', today, '--until', today, '--dump-json', orcaDump],
       {
         env: makeIsolatedEnv(tmpDir, {
           CODEX_HOME: path.join(tmpDir, 'codex_home'),
@@ -575,7 +730,7 @@ test('5. GC-23 & QS-14: --until truncated sessions never advance watermark to lo
   }
 });
 
-test('6. PF-07: 4 pure-file collectors short-circuit before disk read by stat.mtime while Codex efficiency snapshot stays intact', async () => {
+test('6. PF-07 & P1-01/02/03: mtime short-circuit + AgentsView dedup + newer same-UUID wins over old empty shell + --exclude-repos strictly enforced', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-pf07-mtime-'));
   let remoteWatermarks = {};
   const server = http.createServer((req, res) => {
@@ -600,7 +755,6 @@ test('6. PF-07: 4 pure-file collectors short-circuit before disk read by stat.mt
     const today = cnDateOffset(0);
 
     // Put intentionally unparseable content in the 4 pure-file collectors:
-    // If the collector reads/parses the file, turns.length === 0 so it exits BEFORE skippedUnchanged += 1.
     // ONLY a true pre-read stat.mtime short-circuit increments skippedUnchanged for all 4!
     const claudeUuid = '77777777-aaaa-4bbb-8ccc-000000000001';
     const claudeFp = path.join(tmpDir, 'claude_cfg', 'projects', 'p1', `${claudeUuid}.jsonl`);
@@ -612,14 +766,36 @@ test('6. PF-07: 4 pure-file collectors short-circuit before disk read by stat.mt
     fs.mkdirSync(path.dirname(wbFp), { recursive: true });
     fs.writeFileSync(wbFp, 'UNREADABLE_IF_PARSED_WORKBUDDY');
 
-    const dshUuid = '77777777-aaaa-4bbb-8ccc-000000000003';
-    const dshFp = path.join(tmpDir, 'dsh_home', 'sessions', 'p1', dshUuid, 'session.jsonl');
+    // Non-UUID DeepSeek session ID to test AgentsView `dsh:ses_...` double-prefix dedup (P1-03)
+    const dshDirId = 'ses_01prefixed_short';
+    const dshFp = path.join(tmpDir, 'dsh_home', 'sessions', 'p1', dshDirId, 'session.jsonl');
     fs.mkdirSync(path.dirname(dshFp), { recursive: true });
     fs.writeFileSync(dshFp, 'UNREADABLE_IF_PARSED_DSH');
 
     const dbwFp = path.join(tmpDir, 'dbw_dir', 'chat_history.jsonl');
     fs.mkdirSync(path.dirname(dbwFp), { recursive: true });
     fs.writeFileSync(dbwFp, 'UNREADABLE_IF_PARSED_DBW');
+
+    // P1-02: Duplicate same-UUID Claude files across two directories:
+    //   dir_a has an OLD empty shell matching remoteWatermarks (mtime = now - 60s)
+    //   dir_z has a NEWER valid session (mtime = now - 10s, newer than watermark!)
+    const dupUuid = '77777777-aaaa-4bbb-8ccc-000000000099';
+    const oldEmptyFp = path.join(tmpDir, 'claude_cfg', 'projects', 'a_old_shell', `${dupUuid}.jsonl`);
+    const newValidFp = path.join(tmpDir, 'claude_cfg', 'projects', 'z_new_valid', `${dupUuid}.jsonl`);
+    fs.mkdirSync(path.dirname(oldEmptyFp), { recursive: true });
+    fs.mkdirSync(path.dirname(newValidFp), { recursive: true });
+    fs.writeFileSync(oldEmptyFp, '');
+    fs.writeFileSync(
+      newValidFp,
+      [
+        JSON.stringify({ type: 'user', cwd: '/ws/fresh-repo', timestamp: `${today}T03:00:00Z`, message: { content: 'Newer valid same-UUID turn must survive old shell' } }),
+        JSON.stringify({ type: 'assistant', timestamp: `${today}T03:01:00Z`, message: { content: [{ type: 'text', text: 'Survived!' }] } }),
+      ].join('\n'),
+    );
+    const oldTimeSec = Math.floor(Date.now() / 1000) - 60;
+    const newTimeSec = oldTimeSec + 20;
+    fs.utimesSync(oldEmptyFp, oldTimeSec, oldTimeSec);
+    fs.utimesSync(newValidFp, newTimeSec, newTimeSec);
 
     // Also create a valid unchanged Codex session to verify Codex efficiency snapshot is NOT lost!
     const codexUuid = '77777777-aaaa-4bbb-8ccc-000000000005';
@@ -634,14 +810,43 @@ test('6. PF-07: 4 pure-file collectors short-circuit before disk read by stat.mt
       ].join('\n'),
     );
 
+    // P1-03: Synthetic AgentsView DB containing:
+    //   1) Claude session with same UUID
+    //   2) DoubaoWork session with DIFFERENT ID pointing to same file_path
+    //   3) DeepSeek session with prefixed ID `dsh:ses_01prefixed_short`
+    const avDbPath = path.join(tmpDir, 'agentsview.db');
+    const avDb = new DatabaseSync(avDbPath);
+    avDb.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, agent TEXT, project TEXT, file_path TEXT,
+        cwd TEXT, start_cwd TEXT, started_at TEXT, ended_at TEXT,
+        message_count INTEGER, file_mtime INTEGER, deleted_at TEXT, parent_session_id TEXT
+      );
+      CREATE TABLE messages (
+        session_id TEXT, ordinal INTEGER, role TEXT, content TEXT,
+        dialogue_text TEXT, timestamp TEXT, is_system INTEGER, has_tool_use INTEGER
+      );
+    `);
+    const insSess = avDb.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    const insMsg = avDb.prepare('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+    // Notice file_mtime is 0 (or newer) in AV so ONLY Layer-1 claimSession dedup blocks these!
+    insSess.run(claudeUuid, 'claude', 'p1', claudeFp, '/ws/p1', '/ws/p1', `${today}T01:00:00Z`, `${today}T01:05:00Z`, 99, 0, '', '');
+    insMsg.run(claudeUuid, 1, 'user', 'Duplicate Claude turn from AgentsView', 'Duplicate Claude turn from AgentsView', `${today}T01:00:00Z`, 0, 0);
+    insSess.run('dbw_external_av_id_123', 'doubaowork', 'dbw', dbwFp, '/ws/dbw', '/ws/dbw', `${today}T01:00:00Z`, `${today}T01:05:00Z`, 99, 0, '', '');
+    insMsg.run('dbw_external_av_id_123', 1, 'user', 'Duplicate DoubaoWork turn from AgentsView', 'Duplicate DoubaoWork turn from AgentsView', `${today}T01:00:00Z`, 0, 0);
+    insSess.run(`dsh:${dshDirId}`, 'deepseek-harness', 'p1', '/other/moved/path/session.jsonl', '/ws/p1', '/ws/p1', `${today}T01:00:00Z`, `${today}T01:05:00Z`, 99, 0, '', '');
+    insMsg.run(`dsh:${dshDirId}`, 1, 'user', 'Duplicate prefixed DSH turn from AgentsView', 'Duplicate prefixed DSH turn from AgentsView', `${today}T01:00:00Z`, 0, 0);
+    avDb.close();
+
     // Compute shortHash(dbwFp) the same way sync-agent does (sha1 hex slice 0..8)
     const { createHash } = await import('node:crypto');
     const dbwId = createHash('sha1').update(String(dbwFp)).digest('hex').slice(0, 8);
 
     remoteWatermarks = {
       [`claude:${claudeUuid}`]: { nativeMtime: Math.floor(fs.statSync(claudeFp).mtimeMs / 1000), messageCount: 2 },
+      [`claude:${dupUuid}`]: { nativeMtime: oldTimeSec, messageCount: 0 },
       [`workbuddy:${wbUuid}`]: { nativeMtime: Math.floor(fs.statSync(wbFp).mtimeMs / 1000), messageCount: 2 },
-      [`deepseek-harness:${dshUuid}`]: { nativeMtime: Math.floor(fs.statSync(dshFp).mtimeMs / 1000), messageCount: 2 },
+      [`deepseek-harness:${dshDirId}`]: { nativeMtime: Math.floor(fs.statSync(dshFp).mtimeMs / 1000), messageCount: 2 },
       [`doubaowork:${dbwId}`]: { nativeMtime: Math.floor(fs.statSync(dbwFp).mtimeMs / 1000), messageCount: 2 },
       [`codex:${codexUuid}`]: { nativeMtime: Math.floor(fs.statSync(codexFp).mtimeMs / 1000), messageCount: 2 },
     };
@@ -654,7 +859,7 @@ test('6. PF-07: 4 pure-file collectors short-circuit before disk read by stat.mt
         '--url',
         `http://127.0.0.1:${port}/api/ingest/push?token=${'mal'}_pf07_tok_123456`,
         '--agents',
-        'claude,workbuddy,deepseek-harness,doubaowork,codex',
+        'claude,workbuddy,deepseek-harness,doubaowork,codex,agentsview',
         '--yes',
         '--dry-run',
         '--dump-json',
@@ -667,18 +872,67 @@ test('6. PF-07: 4 pure-file collectors short-circuit before disk read by stat.mt
           DSH_HOME: path.join(tmpDir, 'dsh_home'),
           DOUBAOWORK_DIR: path.join(tmpDir, 'dbw_dir'),
           CODEX_HOME: path.join(tmpDir, 'codex_home'),
+          AGENTSVIEW_DB_PATH: avDbPath,
         }),
       },
     );
 
     const payload = JSON.parse(fs.readFileSync(dumpFile, 'utf8'));
     assert.ok(stdout.includes('跳过未变更会话 5 个'), `Expected all 5 unchanged sessions (4 pre-read + 1 codex) skipped, stdout:\n${stdout}`);
-    assert.equal(payload.turns.length, 0, 'No new turns expected for unchanged sessions');
+    assert.equal(payload.turns.length, 1, `Expected ONLY the 1 newer valid same-UUID turn (0 AgentsView duplicates), got: ${JSON.stringify(payload.turns.map((t) => t.prompt))}`);
+    assert.ok(payload.turns[0].prompt.includes('Newer valid same-UUID turn'), 'Newer valid same-UUID session must NOT be swallowed by older empty shell');
     assert.equal(
       payload.efficiency.codex_direct_vs_subagent.direct.session_count,
       1,
       'Codex efficiency snapshot MUST still be populated even when Codex session is unchanged!',
     );
+
+    // P1-01: When all file collectors short-circuit (discoveredRepos from file collectors is empty),
+    // --exclude-repos MUST STILL strictly filter Orca private dispatches, runs, and projects!
+    const orcaPrivPath = path.join(tmpDir, 'orca_priv.db');
+    const opdb = new DatabaseSync(orcaPrivPath);
+    opdb.exec(`
+      CREATE TABLE runs (id TEXT PRIMARY KEY, objective TEXT, created_at TEXT);
+      CREATE TABLE tasks (id TEXT PRIMARY KEY, task_title TEXT, display_name TEXT, spec TEXT, status TEXT, result TEXT, created_at TEXT, completed_at TEXT, run_id TEXT);
+      CREATE TABLE dispatch_contexts (id TEXT PRIMARY KEY, task_id TEXT, assignee_handle TEXT, status TEXT, dispatched_at TEXT, completed_at TEXT, progress_note TEXT);
+    `);
+    opdb.prepare('INSERT INTO runs VALUES (?, ?, ?)').run('r_priv', 'Secret work in /ws/private-secret-repo', `${today}T02:00:00Z`);
+    opdb.prepare('INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      't_priv', 'Private task', 'Private', 'Confidential spec', 'completed', 'Done', `${today}T02:05:00Z`, `${today}T02:25:00Z`, 'r_priv',
+    );
+    opdb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      'dc_priv', 't_priv', 'antigravity', 'completed', `${today}T02:05:00Z`, `${today}T02:25:00Z`, 'ok',
+    );
+    opdb.close();
+
+    const exclDump = path.join(tmpDir, 'pf07-exclude-dump.json');
+    await execFileAsync(
+      process.execPath,
+      [
+        SYNC_AGENT_PATH,
+        '--url',
+        `http://127.0.0.1:${port}/api/ingest/push?token=${'mal'}_pf07_tok_123456`,
+        '--agents',
+        'claude,orca',
+        '--exclude-repos',
+        'private-secret-repo,fresh-repo',
+        '--yes',
+        '--dry-run',
+        '--dump-json',
+        exclDump,
+      ],
+      {
+        env: makeIsolatedEnv(tmpDir, {
+          CLAUDE_CONFIG_DIR: path.join(tmpDir, 'claude_cfg'),
+          ORCA_DB_PATH: orcaPrivPath,
+        }),
+      },
+    );
+    const exclPayload = JSON.parse(fs.readFileSync(exclDump, 'utf8'));
+    assert.equal(exclPayload.orca_dispatches.length, 0, '--exclude-repos must block private Orca dispatches even when file collectors short-circuit');
+    assert.equal(exclPayload.efficiency.orca_cross_harness.runs.length, 0, '--exclude-repos must block private Orca runs');
+    assert.equal(exclPayload.projects.some((p) => p.id === 'private-secret-repo'), false, '--exclude-repos must block private repo from projects');
+    assert.equal(exclPayload.turns.length, 0, '--exclude-repos must block fresh-repo turns');
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
