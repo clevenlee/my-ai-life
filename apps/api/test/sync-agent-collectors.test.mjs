@@ -148,7 +148,44 @@ test('1. QS-14 & P1-05: redactSensitiveText handles non-strings, truncated PEM, 
     );
     agyDb.close();
 
-    // Orca DB with secret in runs.objective
+    // Antigravity session 2 WITHOUT conversation_summaries.db entry (fallback label from long firstPrompt with secret near char 52)
+    const agyCid2 = '11111122-bbbb-4ccc-8ddd-000000000022';
+    const agyTranscript2 = path.join(agyHome, 'brain', agyCid2, '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(agyTranscript2), { recursive: true });
+    const fallbackSecret = 'SuperSecretPass998877';
+    const fallbackPrompt = `排查数据库连接异常，请查看配置链接 postgres://admin:${fallbackSecret}@10.20.30.40:5432/prod 并修复超时`;
+    fs.writeFileSync(
+      agyTranscript2,
+      [
+        JSON.stringify({ type: 'USER_INPUT', created_at: `${today}T01:15:00Z`, content: fallbackPrompt }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: `${today}T01:16:00Z`,
+          response: 'Fixed',
+          input_tokens: 1000,
+          output_tokens: 500,
+          tool_calls: [{ name: 'swarm' }],
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: `${today}T01:17:00Z`,
+          response: 'Fixed2',
+          input_tokens: 1000,
+          output_tokens: 500,
+          tool_calls: [{ name: 'swarm' }],
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: `${today}T01:18:00Z`,
+          response: 'Fixed3',
+          input_tokens: 1000,
+          output_tokens: 500,
+          tool_calls: [{ name: 'swarm' }],
+        }),
+      ].join('\n'),
+    );
+
+    // Orca DB with secret in runs.objective + URL + Chinese punctuation around repo path (R3)
     const orcaDbPath = path.join(tmpDir, 'orca_sec.db');
     const odb = new DatabaseSync(orcaDbPath);
     odb.exec(`
@@ -159,8 +196,19 @@ test('1. QS-14 & P1-05: redactSensitiveText handles non-strings, truncated PEM, 
     const objTok = `${'gh'}${'p'}_OrcaObjectiveSecretLeak1234567890`;
     odb.prepare('INSERT INTO runs VALUES (?, ?, ?)').run(
       'run_sec',
-      `Deploy /ws/sec-repo with token ${objTok}`,
+      `Deploy https://ops:UrlSecretPass88@prod.internal/hook?token=${objTok} for /ws/sec-repo，并核对日志`,
       `${today}T01:20:00Z`,
+    );
+    odb.prepare('INSERT INTO runs VALUES (?, ?, ?)').run(
+      'run_priv_cn',
+      `检查 https://ops:PrivUrlPass99@prod.internal/v1 并修复 /ws/orca-priv-cn，不要修改其他仓库`,
+      `${today}T01:21:00Z`,
+    );
+    odb.prepare('INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      't_priv_cn', 'Priv CN Task', 'Priv CN', 'Fix issue', 'completed', 'Done', `${today}T01:22:00Z`, `${today}T01:40:00Z`, 'run_priv_cn',
+    );
+    odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      'dc_priv_cn', 't_priv_cn', 'antigravity', 'completed', `${today}T01:22:00Z`, `${today}T01:40:00Z`, 'ok',
     );
     odb.close();
 
@@ -173,6 +221,8 @@ test('1. QS-14 & P1-05: redactSensitiveText handles non-strings, truncated PEM, 
         '--yes',
         '--agents',
         'claude,antigravity,orca',
+        '--exclude-repos',
+        'orca-priv-cn',
         '--since',
         today,
         '--until',
@@ -198,14 +248,25 @@ test('1. QS-14 & P1-05: redactSensitiveText handles non-strings, truncated PEM, 
     assert.ok(!claudeTurn.output.includes(pemBegin), 'Output truncated PEM header must never leak');
     assert.ok(claudeTurn.redacted_count >= 2, `Expected >=2 redactions, got ${claudeTurn.redacted_count}`);
 
-    // Efficiency snapshot labels & objectives must be redacted
+    // Efficiency snapshot labels (both summary title & fallback firstPrompt R2) & objectives (R3) must be redacted
     const agySessions = payload.efficiency.antigravity_swarm.sessions;
-    assert.equal(agySessions.length, 1);
-    assert.ok(!agySessions[0].label.includes(labelTok), `Antigravity sessions[].label leaked secret: ${agySessions[0].label}`);
+    assert.equal(agySessions.length, 2);
+    const agyWithMeta = agySessions.find((s) => s.id === agyCid.slice(0, 8));
+    const agyFallback = agySessions.find((s) => s.id === agyCid2.slice(0, 8));
+    assert.ok(agyWithMeta && !agyWithMeta.label.includes(labelTok), `Antigravity sessions[].label leaked secret: ${agyWithMeta?.label}`);
+    assert.ok(agyFallback && !agyFallback.label.includes('SuperSecret'), `Antigravity fallback label leaked truncated secret before makeTitle: ${agyFallback?.label}`);
 
+    // R3: Orca objective URL credentials never leak into runs or projects.local_path, and Chinese punctuation repo is excluded cleanly
     const orcaRuns = payload.efficiency.orca_cross_harness.runs;
-    assert.equal(orcaRuns.length, 1);
+    assert.equal(orcaRuns.length, 1, 'orca-priv-cn run with Chinese punctuation must be excluded by --exclude-repos');
+    assert.equal(orcaRuns[0].repo, 'sec-repo', 'Orca run repo must normalize cleanly despite URL & Chinese punctuation');
     assert.ok(!orcaRuns[0].objective.includes(objTok), `Orca runs[].objective leaked secret: ${orcaRuns[0].objective}`);
+    assert.ok(!orcaRuns[0].objective.includes('UrlSecretPass88'), `Orca runs[].objective leaked URL password: ${orcaRuns[0].objective}`);
+    assert.equal(payload.orca_dispatches.length, 0, 'orca-priv-cn dispatch must be excluded by --exclude-repos');
+    for (const p of payload.projects) {
+      assert.ok(!String(p.local_path || '').includes('UrlSecretPass88'), `projects.local_path leaked secret: ${p.local_path}`);
+      assert.ok(!String(p.local_path || '').includes(objTok), `projects.local_path leaked token: ${p.local_path}`);
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -671,6 +732,40 @@ test('5. GC-23, QS-14 & P1-04: --until preserves lastUploadedDate & avoids prema
     assert.equal(pushedTurnBatches[3].turns.length, 1);
     assert.ok(pushedTurnBatches[3].turns[0].prompt.includes('Tuesday'), 'Tuesday turn in same historical week must not be blocked by premature sealing');
 
+    // R1: Even with a full date range covering the whole historical week (prevMon ~ today) and NO CLI --exclude-repos flag,
+    // if saved ~/.my-ai-life-agent.json has excludedRepos, the historical week MUST STILL have sealed === false!
+    const savedCfgPath = path.join(fakeHome, '.my-ai-life-agent.json');
+    const savedCfgObj = JSON.parse(fs.readFileSync(savedCfgPath, 'utf8'));
+    savedCfgObj.excludedRepos = ['some-private-repo'];
+    fs.writeFileSync(savedCfgPath, JSON.stringify(savedCfgObj, null, 2));
+    const histDump = path.join(tmpDir, 'r1-saved-filter-dump.json');
+    await execFileAsync(
+      process.execPath,
+      [SYNC_AGENT_PATH, '--dry-run', '--yes', '--force', '--since', prevMonDate, '--until', today, '--dump-json', histDump],
+      { env },
+    );
+    const histPayload = JSON.parse(fs.readFileSync(histDump, 'utf8'));
+    assert.ok(histPayload.weeks.length > 0, 'Expected at least 1 week in historical dump');
+    const prevWeekEntry = histPayload.weeks.find((w) => w.monday === prevMonDate);
+    assert.ok(prevWeekEntry, 'Expected historical previous week entry in payload.weeks');
+    assert.equal(prevWeekEntry.sealed, false, 'R1: saved excludedRepos must prevent historical week from being marked sealed=true');
+
+    // Conversely, clearing saved filters and covering the full historical week SHOULD mark sealed === true
+    savedCfgObj.excludedRepos = [];
+    savedCfgObj.excludedAgents = [];
+    savedCfgObj.filterMode = 'exclude';
+    fs.writeFileSync(savedCfgPath, JSON.stringify(savedCfgObj, null, 2));
+    const fullHistDump = path.join(tmpDir, 'r1-unfiltered-full-dump.json');
+    await execFileAsync(
+      process.execPath,
+      [SYNC_AGENT_PATH, '--dry-run', '--yes', '--force', '--since', prevMonDate, '--until', today, '--dump-json', fullHistDump],
+      { env },
+    );
+    const fullHistPayload = JSON.parse(fs.readFileSync(fullHistDump, 'utf8'));
+    const fullPrevWeekEntry = fullHistPayload.weeks.find((w) => w.monday === prevMonDate);
+    assert.ok(fullPrevWeekEntry, 'Expected historical previous week entry in unfiltered dump');
+    assert.equal(fullPrevWeekEntry.sealed, true, 'Full unfiltered run covering complete historical week should mark sealed=true');
+
     // 5b. Orca parent turn matching 4-hour window
     const codexDir = path.join(tmpDir, 'codex_home', 'sessions', '2026');
     fs.mkdirSync(codexDir, { recursive: true });
@@ -933,6 +1028,75 @@ test('6. PF-07 & P1-01/02/03: mtime short-circuit + AgentsView dedup + newer sam
     assert.equal(exclPayload.efficiency.orca_cross_harness.runs.length, 0, '--exclude-repos must block private Orca runs');
     assert.equal(exclPayload.projects.some((p) => p.id === 'private-secret-repo'), false, '--exclude-repos must block private repo from projects');
     assert.equal(exclPayload.turns.length, 0, '--exclude-repos must block fresh-repo turns');
+
+    // R4 & R5:
+    //  - R4: Two independent Cursor sessions in AgentsView sharing the SAME `state.vscdb` file_path must BOTH be backfilled!
+    //  - R5: Two independent DoubaoWork session files under a parent directory whose name contains a UUID must BOTH be collected!
+    const r45AvPath = path.join(tmpDir, 'r45_agentsview.db');
+    const r45Db = new DatabaseSync(r45AvPath);
+    r45Db.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, agent TEXT, project TEXT, file_path TEXT,
+        cwd TEXT, start_cwd TEXT, started_at TEXT, ended_at TEXT,
+        message_count INTEGER, file_mtime INTEGER, deleted_at TEXT, parent_session_id TEXT
+      );
+      CREATE TABLE messages (
+        session_id TEXT, ordinal INTEGER, role TEXT, content TEXT,
+        dialogue_text TEXT, timestamp TEXT, is_system INTEGER, has_tool_use INTEGER
+      );
+    `);
+    const sharedVscdb = path.join(tmpDir, 'shared_cursor', 'state.vscdb');
+    fs.mkdirSync(path.dirname(sharedVscdb), { recursive: true });
+    fs.writeFileSync(sharedVscdb, '');
+    const curUuid1 = '88888881-aaaa-4bbb-8ccc-000000000001';
+    const curUuid2 = '88888882-aaaa-4bbb-8ccc-000000000002';
+    const r45InsSess = r45Db.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    const r45InsMsg = r45Db.prepare('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+    r45InsSess.run(curUuid1, 'cursor', 'cur-proj', sharedVscdb, '/ws/cur-proj', '/ws/cur-proj', `${today}T04:00:00Z`, `${today}T04:02:00Z`, 2, 100, '', '');
+    r45InsMsg.run(curUuid1, 1, 'user', 'Shared vscdb Cursor session 1', 'Shared vscdb Cursor session 1', `${today}T04:00:00Z`, 0, 0);
+    r45InsSess.run(curUuid2, 'cursor', 'cur-proj', sharedVscdb, '/ws/cur-proj', '/ws/cur-proj', `${today}T04:10:00Z`, `${today}T04:12:00Z`, 2, 100, '', '');
+    r45InsMsg.run(curUuid2, 1, 'user', 'Shared vscdb Cursor session 2', 'Shared vscdb Cursor session 2', `${today}T04:10:00Z`, 0, 0);
+    r45Db.close();
+
+    const r5DbwDir = path.join(tmpDir, 'r5_dbw', '99999999-aaaa-4bbb-8ccc-000000000099');
+    fs.mkdirSync(r5DbwDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(r5DbwDir, 'chat_a.jsonl'),
+      JSON.stringify({ role: 'user', cwd: '/ws/dbw-r5', timestamp: `${today}T05:00:00Z`, content: 'Doubao sibling file A under UUID parent dir' }),
+    );
+    fs.writeFileSync(
+      path.join(r5DbwDir, 'chat_b.jsonl'),
+      JSON.stringify({ role: 'user', cwd: '/ws/dbw-r5', timestamp: `${today}T05:05:00Z`, content: 'Doubao sibling file B under UUID parent dir' }),
+    );
+
+    const r45Dump = path.join(tmpDir, 'r45-dump.json');
+    await execFileAsync(
+      process.execPath,
+      [
+        SYNC_AGENT_PATH,
+        '--dry-run',
+        '--yes',
+        '--agents',
+        'doubaowork,agentsview',
+        '--since',
+        today,
+        '--until',
+        today,
+        '--dump-json',
+        r45Dump,
+      ],
+      {
+        env: makeIsolatedEnv(tmpDir, {
+          DOUBAOWORK_DIR: path.join(tmpDir, 'r5_dbw'),
+          AGENTSVIEW_DB_PATH: r45AvPath,
+        }),
+      },
+    );
+    const r45Payload = JSON.parse(fs.readFileSync(r45Dump, 'utf8'));
+    const r4CursorTurns = r45Payload.turns.filter((t) => t.agent === 'cursor');
+    const r5DbwTurns = r45Payload.turns.filter((t) => t.agent === 'doubaowork');
+    assert.equal(r4CursorTurns.length, 2, 'R4: Both Cursor sessions sharing state.vscdb must be backfilled from AgentsView');
+    assert.equal(r5DbwTurns.length, 2, 'R5: Both DoubaoWork files under a UUID-named parent dir must be collected');
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });

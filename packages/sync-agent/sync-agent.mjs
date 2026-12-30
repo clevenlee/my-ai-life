@@ -784,6 +784,12 @@ function normalizeClaimFileKey(filePath) {
   if (cached !== undefined) return cached;
   let norm = normalizeFsPath(raw);
   if (!norm) return '';
+  // Multi-session shared SQLite DBs (e.g. Cursor/Trae state.vscdb) contain many independent sessions;
+  // never deduplicate across sessions by shared DB file path.
+  if (/\.(?:vscdb|db|sqlite|sqlite3)(?:-(?:wal|shm))?$/i.test(norm)) {
+    CLAIM_FILE_KEY_CACHE.set(raw, '');
+    return '';
+  }
   try {
     const dir = path.dirname(norm);
     const base = path.basename(norm);
@@ -1602,7 +1608,7 @@ function collectCodex(dirs, ctx) {
 
   const parsed = [];
   const seenFileUuid = new Set();
-  for (const fp of files) {
+  for (const { fp } of statAndSortFilesByMtimeDesc(files)) {
     const info = parseCodexSessionFile(fp);
     if (!info) continue;
     if (seenFileUuid.has(info.uuid)) continue;
@@ -1756,7 +1762,7 @@ function parseAntigravityTranscript(tf, startMs) {
       } else {
         const cleaned = cleanUserPrompt(content);
         if (cleaned) {
-          if (!firstPrompt) firstPrompt = cleaned.slice(0, 200);
+          if (!firstPrompt) firstPrompt = cleaned.slice(0, 500);
           if (cur) turns.push(cur);
           const cn = toCnStr(ms);
           cur = { time: cn, endTime: cn, prompt: cleaned.slice(0, MAX_RAW_CAPTURE_CHARS), outputs: [], toolCalls: 0 };
@@ -1970,14 +1976,15 @@ function collectAntigravity(roots, ctx) {
         const orchMin = Math.round((p.orchMin + workers.reduce((a, w) => a + w.orchMin, 0)) * 10) / 10;
         const workMin = Math.round((p.workMin + workers.reduce((a, w) => a + w.workMin, 0)) * 10) / 10;
 
-        const rawLabel = meta?.title || makeTitle(p.firstPrompt || cid.slice(0, 8));
-        const redLabel = redactSensitiveText(rawLabel);
-        totalRedactedHits += redLabel.count;
+        const redTitle = meta?.title ? redactSensitiveText(meta.title) : null;
+        const redFirstPrompt = !redTitle && p.firstPrompt ? redactSensitiveText(p.firstPrompt) : null;
+        totalRedactedHits += (redTitle?.count || 0) + (redFirstPrompt?.count || 0);
+        const label = redTitle ? redTitle.text : makeTitle(redFirstPrompt ? redFirstPrompt.text : cid.slice(0, 8));
 
         const rec = {
           id: cid.slice(0, 8),
           repo,
-          label: redLabel.text,
+          label,
           date: (p.firstCn || lastCn).slice(0, 10),
           worker_count: workers.length,
           board_wakes: p.boardWakes,
@@ -2367,7 +2374,8 @@ function collectDoubaoWork(dirs, ctx) {
   for (const { fp, stat, mtime } of statAndSortFilesByMtimeDesc(files)) {
     if (stat.size === 0 || stat.size > 50 * 1024 * 1024) continue;
     const rawId = shortHash(fp);
-    const fileUuid = (fp.match(UUID_RE)?.[0] || '').toLowerCase();
+    const baseName = path.basename(fp);
+    const fileUuid = (baseName.match(UUID_RE)?.[0] || '').toLowerCase();
     const sessionId = `doubaowork:${rawId}`;
 
     if (ctx.isSessionClaimed(sessionId, fileUuid || rawId, fp)) continue;
@@ -2736,6 +2744,20 @@ function collectVscdbIde(userDirs, agentName, ctx) {
 // Adapter 9: Orca Cross-Harness & Orca Bot Orchestration (orchestration.db)
 // ---------------------------------------------------------------------------
 
+function extractOrcaRunPath(objective) {
+  // Strip URLs (http/https/postgres/etc.) before extracting local filesystem paths so
+  // embedded URL credentials/query params are never mistaken for local workspace paths.
+  const withoutUrls = String(objective || '').replace(
+    /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s,;)'"`<>，。；：、！？（）【】《》]+/g,
+    ' ',
+  );
+  const m = withoutUrls.match(
+    /(?:^|[\s([{"'‘“，。；：、！？（）【】《》])((?:[A-Za-z]:[\\/]|\/)[^\s,;)'"`<>?#*，。；：、！？（）【】《》]+)/,
+  );
+  if (!m?.[1]) return '';
+  return normalizeFsPath(m[1].replace(/[.,;:!?。，；：！？]+$/, ''));
+}
+
 function collectOrca(candidates, ctx) {
   const orcaPath = candidates[0];
   if (!orcaPath) return { runs: [], dispatches: [], botRequests: [] };
@@ -2750,12 +2772,12 @@ function collectOrca(candidates, ctx) {
     const runPathMap = new Map();
     for (const r of db.prepare('SELECT id, objective, created_at FROM runs ORDER BY created_at ASC').all()) {
       const obj = String(r.objective || '');
-      const runPath = obj.match(/(?:[A-Za-z]:)?\/[^\s,;)"]+/)?.[0] || '';
+      const runPath = extractOrcaRunPath(obj);
       const repo = normalizeRepoName(runPath || 'orca');
       runRepoMap.set(String(r.id), repo);
       runPathMap.set(String(r.id), runPath);
       if (!ctx.matchesCwd(runPath)) continue;
-      ctx.registerProject(repo, normalizeFsPath(runPath));
+      ctx.registerProject(repo, runPath);
       const redObj = redactSensitiveText(obj);
       totalRedactedHits += redObj.count;
       runs.push({
@@ -3475,7 +3497,8 @@ async function main() {
     },
     registerProject(repo, localPath) {
       if (!this.projectsMap.has(repo)) {
-        this.projectsMap.set(repo, { id: repo, label: repo, local_path: localPath || '' });
+        const safePath = localPath ? redactSensitiveText(String(localPath)).text : '';
+        this.projectsMap.set(repo, { id: repo, label: repo, local_path: safePath });
       }
     },
     recordWatermark(sessionId, wm) {
@@ -3869,14 +3892,20 @@ async function main() {
     avg_duration_sec: Math.round(b.duration_sec / Math.max(1, b.count)),
   }));
 
-  // Only seal a historical ISO week when this run covers the complete Mon~Sun span without partial CLI scope filters
+  // Only seal a historical ISO week when this run covers the complete Mon~Sun span without any active scope/platform/repo filters
+  const hasExcludedNativeAgent =
+    detectedPlatforms.some((p) => p.value !== 'agentsview' && !selectedAgents.has(p.value)) ||
+    [...excludedAgents].some((a) => a !== 'agentsview');
   const hasPartialScopeFilter = Boolean(
     normalizedCwdPrefix ||
       opts.includeRepos ||
       opts.excludeRepos ||
       opts.includeAgents ||
       opts.excludeAgents ||
-      opts.agentsViewOnly,
+      opts.agentsViewOnly ||
+      filterMode === 'include' ||
+      excludedRepos.size > 0 ||
+      hasExcludedNativeAgent,
   );
   const curWk = currentIsoWeek();
   const payloadWeeks = [...ctx.weeksMap.values()].map((w) => ({
