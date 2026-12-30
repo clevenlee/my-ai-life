@@ -23,12 +23,15 @@
         </a>
       </div>
 
-      <!-- Sync Agent Usage & Local Ledger Guide -->
+      <!-- Sync Agent Usage, Privacy Protection & Local Coach Skill Guide -->
       <div style="padding:10px 14px;background:#f8fafc;border:1px solid var(--border);border-radius:10px;font-size:12px;line-height:1.65;color:var(--muted);">
-        <div style="font-weight:800;font-size:13px;color:var(--text);margin-bottom:4px;">📖 同步诊断日志与本地防重说明</div>
-        <div>• <strong>实时探测与提取明细</strong>：执行脚本时会自动打印「🔎 本机 Harness 探测结果（识别路径与未命中平台）」与「📊 各 Harness 提取明细（各平台提取轮数与跳过数）」，排查无数据时可先加 <code>--dry-run</code> 本地预览。</div>
-        <div>• <strong>本地已推送账本（<code>~/.my-ai-life-pushed-ledger.json</code>）</strong>：每次推送成功后会在本机记录已推送条目，下次运行自动跳过重复记录；若后台清空后需要强制重传，请加 <code>--force</code>（或 <code>--rebuild</code>）。</div>
-        <div>• <strong>常用参数</strong>：<code>--dry-run</code>（仅扫描不上传） · <code>--force</code>（忽略本地账本强推） · <code>--since YYYY-MM-DD --until YYYY-MM-DD</code>（指定时间段） · <code>--yes</code>（静默沿用上次配置）。</div>
+        <div style="font-weight:800;font-size:13px;color:var(--text);margin-bottom:4px;">📖 隐私脱敏保护、AI 教练 Skill 与增量防重说明</div>
+        <div>• <strong>🛡️ 全量隐私与密钥自动脱敏</strong>：上传前在本地自动识别并掩码各类 AI/云厂商 API Key、数据库连接串密码、JWT、私钥块、命令行口令及手机号/身份证/银行卡/邮箱/内网 IP，明文绝不离机。</div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <span>• <strong>🤖 个人 AI 教练自助分析</strong>：执行 <code>node my-ai-life-sync-agent.mjs install-skill</code> 一键安装 Skill 后，可在本地 Codex / Claude / Antigravity 中直接拉取本人高摩擦会话并回写优化建议。</span>
+          <button type="button" class="btn btn-sm" @click="doCopy('node my-ai-life-sync-agent.mjs install-skill', '已复制 AI 教练 Skill 安装命令')">⌨️ 复制 Skill 安装命令</button>
+        </div>
+        <div>• <strong>本地已推送账本（<code>~/.my-ai-life-pushed-ledger.json</code>）</strong>：每次推送成功后自动记住已推条目，下次跳过重复项；若后台清理后需强制重传，请加 <code>--force</code>（或 <code>--rebuild</code>）。</div>
       </div>
 
       <div v-if="modalError" class="callout" style="margin:0;padding:8px 12px;background:#fff1f2;border:1px solid #fecdd3;color:#be123c;font-size:12.5px;">

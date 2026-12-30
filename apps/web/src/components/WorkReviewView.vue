@@ -132,6 +132,131 @@
       </div>
     </div>
 
+    <!-- Structured Pluggable External-Agent Insight & Prompt Rewrite Cards -->
+    <div v-if="canViewCoaching && visibleInsightCards.length" class="panel" style="border-left:4px solid #7c3aed;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
+        <div>
+          <h3 style="margin:0;font-size:15.5px;font-weight:800;">🎯 AI 教练结构化诊疗与工作流优化建议（{{ visibleInsightCards.length }} 项）</h3>
+          <p style="margin:3px 0 0;font-size:12px;color:var(--muted);">
+            由外部 Agent 深度精读高摩擦纠偏链与会话日志后回写；支持一键跳回原对话、收藏重构版 Prompt 或固化为项目 <code>AGENTS.md</code> 规则。
+          </p>
+        </div>
+        <span style="font-size:11.5px;color:var(--subtle);">🔒 私密视图（仅本人及管理员可见）</span>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:12px;">
+        <div
+          v-for="card in visibleInsightCards"
+          :key="card.id"
+          style="border:1px solid var(--border);border-radius:10px;padding:12px 14px;background:#fcfaff;"
+          :style="card.status === 'adopted' ? 'opacity:.78;border-color:#86efac;background:#f0fdf4;' : ''"
+        >
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span
+                class="badge"
+                :class="card.severity === 'high' ? 'b-danger' : card.severity === 'praise' ? 'b-good' : 'b-warn'"
+              >
+                {{ insightCategoryLabel(card.category) }}
+              </span>
+              <span v-if="card.repo && card.repo !== 'general'" class="repo-badge" :class="`repo-${card.repo}`">{{ card.repo }}</span>
+              <span class="badge b-muted">{{ coachingPeriodLabel(card.periodType) }} · {{ card.periodKey }}</span>
+              <span v-if="card.status === 'adopted'" class="badge b-good">✓ 已采纳</span>
+              <strong style="font-size:14px;color:var(--text);">{{ card.title }}</strong>
+            </div>
+
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button
+                v-if="card.anchorTurnId"
+                class="btn btn-sm"
+                @click="$emit('jump-repo', { repo: card.repo !== 'general' ? card.repo : undefined, week: card.periodType === 'week' ? card.periodKey : undefined, anchorId: card.anchorTurnId })"
+              >
+                📍 跳回原对话
+              </button>
+              <button
+                v-if="card.suggestedPrompt"
+                class="btn btn-sm btn-fav"
+                @click="favoriteRewrite(card)"
+              >
+                ⭐ 收藏重构版
+              </button>
+              <button
+                v-if="isSelf && card.suggestedPrompt"
+                class="btn btn-sm"
+                @click="promoteRewriteToCase(card)"
+              >
+                ✨ 选入优秀提示词
+              </button>
+              <button
+                v-if="isSelf && card.status !== 'adopted'"
+                class="btn btn-sm btn-primary"
+                @click="markCardStatus(card, 'adopted')"
+              >
+                ✓ 标记已采纳
+              </button>
+              <button
+                v-if="isSelf"
+                class="btn btn-sm"
+                @click="markCardStatus(card, 'dismissed')"
+              >
+                ✕ 忽略
+              </button>
+            </div>
+          </div>
+
+          <p v-if="card.summary" style="margin:0 0 8px;font-size:12.5px;color:var(--muted);line-height:1.6;">
+            {{ card.summary }}
+          </p>
+
+          <!-- Side-by-side Prompt Rewrite Comparison -->
+          <div
+            v-if="card.originalPrompt || card.suggestedPrompt"
+            style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px;margin-top:8px;"
+          >
+            <div v-if="card.originalPrompt" class="msg-box prompt-box" style="margin:0;">
+              <div class="msg-head">
+                <span>📝 原始指令（触发返工/纠偏）</span>
+              </div>
+              <div class="msg-content clamped" style="font-size:12px;">{{ card.originalPrompt }}</div>
+            </div>
+            <div v-if="card.suggestedPrompt" class="msg-box gold-box" style="margin:0;">
+              <div class="msg-head">
+                <span>✨ AI 教练重构版高确定性 Prompt</span>
+                <button class="btn btn-sm btn-primary" @click="copyText(card.suggestedPrompt, '已复制重构版 Prompt')">📋 复制</button>
+              </div>
+              <div class="msg-content clamped" style="font-size:12px;">{{ card.suggestedPrompt }}</div>
+            </div>
+          </div>
+
+          <!-- Synthesized AGENTS.md / SKILL.md Rule Snippet -->
+          <div v-if="card.ruleSnippet" class="msg-box output-box" style="margin-top:8px;">
+            <div class="msg-head">
+              <span>📜 建议写入项目 <code>AGENTS.md</code> / <code>SKILL.md</code> 的高频约束</span>
+              <button class="btn btn-sm btn-primary" @click="copyText(card.ruleSnippet, '已复制规则片段')">📋 复制规则</button>
+            </div>
+            <div class="msg-content" style="font-size:12px;white-space:pre-wrap;">{{ card.ruleSnippet }}</div>
+          </div>
+
+          <ul v-if="card.actions?.length" style="margin:8px 0 0;padding-left:18px;font-size:12px;color:#334155;line-height:1.6;">
+            <li v-for="(act, aIdx) in card.actions" :key="aIdx">{{ act }}</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+    <div
+      v-else-if="canViewCoaching && isSelf && review && review.totals.humanTurns > 0"
+      class="callout callout-blue"
+      style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;"
+    >
+      <div style="font-size:12.5px;">
+        💡 <strong>AI 智能教练已就绪：</strong>除了等待服务器管理员批量生成周期诊断外，你也可在本机执行
+        <code>node my-ai-life-sync-agent.mjs install-skill</code> 一键安装 <code>my-ai-life-coach</code> 技能，用本机 Codex / Claude / Antigravity 随时自助诊断提示词并回写此处展示。
+      </div>
+      <button class="btn btn-sm" @click="copyText('node my-ai-life-sync-agent.mjs install-skill', '已复制 Skill 安装命令')">
+        ⌨️ 复制安装命令
+      </button>
+    </div>
+
     <!-- Main Project Summary Table (User's Original Table Format!) -->
     <div class="panel">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;flex-wrap:wrap;">
@@ -208,15 +333,20 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
-import type { ArenaCoachingReport, ArenaPeriodType, WorkReviewResponse } from '@my-ai-life/shared';
+import type { AiInsightCardItem, ArenaCoachingReport, ArenaPeriodType, WorkReviewResponse } from '@my-ai-life/shared';
 import { api } from '../api/client';
-import { fmtTokM } from '../utils/format';
+import { copyToClipboard, fmtTokM } from '../utils/format';
+import type { FavoriteDraft } from './FavoriteModal.vue';
 import MarkdownBlock from './MarkdownBlock.vue';
+import type { PromptCaseDraft } from './PromptCaseModal.vue';
 
-const props = defineProps<{ ownerId: string; canViewCoaching?: boolean; refreshTick: number }>();
+const props = defineProps<{ ownerId: string; isSelf?: boolean; canViewCoaching?: boolean; refreshTick: number }>();
 
-defineEmits<{
-  (e: 'jump-repo', payload: { repo: string; week?: string }): void;
+const emit = defineEmits<{
+  (e: 'jump-repo', payload: { repo?: string; week?: string; anchorId?: string }): void;
+  (e: 'open-favorite-modal', draft: FavoriteDraft): void;
+  (e: 'open-prompt-case-modal', draft: PromptCaseDraft): void;
+  (e: 'toast', msg: string): void;
 }>();
 
 const granularities = [
@@ -235,6 +365,82 @@ const loading = ref(false);
 const review = ref<WorkReviewResponse | null>(null);
 const coachingItems = ref<ArenaCoachingReport[]>([]);
 const selectedCoachingId = ref('');
+const insightCards = ref<AiInsightCardItem[]>([]);
+
+const visibleInsightCards = computed(() => {
+  if (!insightCards.value.length) return [];
+  if ((granularity.value === 'week' || granularity.value === 'month') && periodKey.value) {
+    const matched = insightCards.value.filter(
+      (c) => c.periodType === granularity.value && c.periodKey === periodKey.value,
+    );
+    if (matched.length) return matched;
+  }
+  return insightCards.value.slice(0, 12);
+});
+
+function insightCategoryLabel(cat: AiInsightCardItem['category']): string {
+  const map: Record<AiInsightCardItem['category'], string> = {
+    prompt_rewrite: '🎯 提示词重构',
+    workflow: '⚙️ 工作流处方',
+    skill_rule: '📜 规则/Skill 提炼',
+    security: '🛡️ 隐私与安全',
+  };
+  return map[cat] || '💡 优化建议';
+}
+
+async function copyText(text: string, msg: string) {
+  const ok = await copyToClipboard(text);
+  emit('toast', ok ? msg : '复制失败');
+}
+
+function favoriteRewrite(card: AiInsightCardItem) {
+  emit('open-favorite-modal', {
+    sourceOwnerId: props.ownerId,
+    sourceType: 'custom',
+    sourceId: card.id,
+    repo: card.repo || 'general',
+    isoWeek: card.periodType === 'week' ? card.periodKey : null,
+    category: 'AI教练重构模板',
+    tags: [card.repo || 'general', 'AI教练优化'],
+    title: card.title,
+    promptText: card.suggestedPrompt,
+    improvedText: card.suggestedPrompt,
+    note: card.summary,
+  });
+}
+
+function promoteRewriteToCase(card: AiInsightCardItem) {
+  emit('open-prompt-case-modal', {
+    tags: ['功能开发'],
+    repo: card.repo || 'general',
+    isoWeek: card.periodType === 'week' ? card.periodKey : '',
+    anchorId: card.anchorTurnId || '',
+    time: card.createdAt.slice(0, 16),
+    title: card.title,
+    summary: card.summary,
+    highlights: card.actions || [],
+    originalPrompt: card.originalPrompt || card.suggestedPrompt,
+    outcome: card.summary,
+    improvedPrompt: card.suggestedPrompt,
+    attachments: [],
+  });
+}
+
+async function markCardStatus(card: AiInsightCardItem, status: 'adopted' | 'dismissed') {
+  try {
+    await api.updateInsightCardStatus(card.id, status);
+    if (status === 'dismissed') {
+      insightCards.value = insightCards.value.filter((x) => x.id !== card.id);
+      emit('toast', '已忽略该建议');
+    } else {
+      const target = insightCards.value.find((x) => x.id === card.id);
+      if (target) target.status = 'adopted';
+      emit('toast', '✅ 已标记为采纳');
+    }
+  } catch (err) {
+    emit('toast', `操作失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
 
 const activeCoaching = computed<ArenaCoachingReport | null>(() => {
   if (!coachingItems.value.length) return null;
@@ -255,11 +461,16 @@ async function loadCoaching() {
   if (!props.canViewCoaching) {
     coachingItems.value = [];
     selectedCoachingId.value = '';
+    insightCards.value = [];
     return;
   }
   try {
-    const res = await api.getMyArenaCoaching({ ownerUserId: props.ownerId });
+    const [res, cardsRes] = await Promise.all([
+      api.getMyArenaCoaching({ ownerUserId: props.ownerId }),
+      api.getInsightCards({ ownerUserId: props.ownerId }),
+    ]);
     coachingItems.value = res.items;
+    insightCards.value = cardsRes.items;
     const matchByPeriod =
       (granularity.value === 'week' || granularity.value === 'month') && periodKey.value
         ? res.items.find((x) => x.periodType === granularity.value && x.periodKey === periodKey.value)
@@ -268,6 +479,7 @@ async function loadCoaching() {
   } catch {
     coachingItems.value = [];
     selectedCoachingId.value = '';
+    insightCards.value = [];
   }
 }
 

@@ -2,10 +2,13 @@ import type {
   AdminDashboardResponse,
   AdminPurgeDataResult,
   AdminUserDataSummary,
+  AiInsightCardItem,
   ArenaLeaderboardResponse,
   ArenaMyCoachingResponse,
   ArenaPeriodType,
   AuthUser,
+  DatabaseSanitizeSummary,
+  InsightCardStatus,
   OverviewResponse,
   PromptAttachment,
   PromptCaseItem,
@@ -233,7 +236,7 @@ export const api = {
   getPromptCases: (ownerId?: string, status: PromptCaseStatus = 'active') => {
     const sp = new URLSearchParams();
     if (ownerId) sp.set('ownerId', ownerId);
-    if (status === 'canceled') sp.set('status', 'canceled');
+    if (status === 'canceled' || status === 'draft') sp.set('status', status);
     const qs = sp.toString();
     return req<{ items: PromptCaseItem[] }>(`/api/prompts${qs ? `?${qs}` : ''}`);
   },
@@ -336,6 +339,33 @@ export const api = {
     const qs = sp.toString();
     return req<ArenaMyCoachingResponse>(`/api/arena/my-coaching${qs ? `?${qs}` : ''}`);
   },
+
+  // Structured External-Agent Coaching & Insight Cards
+  getInsightCards: (params?: {
+    ownerUserId?: string;
+    periodType?: ArenaPeriodType;
+    periodKey?: string;
+    includeDismissed?: boolean;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params?.ownerUserId) sp.set('owner_user_id', params.ownerUserId);
+    if (params?.periodType) sp.set('period_type', params.periodType);
+    if (params?.periodKey) sp.set('period_key', params.periodKey);
+    if (params?.includeDismissed) sp.set('include_dismissed', '1');
+    const qs = sp.toString();
+    return req<{ items: AiInsightCardItem[] }>(`/api/insights/cards${qs ? `?${qs}` : ''}`);
+  },
+
+  updateInsightCardStatus: (cardId: string, status: InsightCardStatus) =>
+    req<{ card: AiInsightCardItem }>(`/api/insights/cards/${encodeURIComponent(cardId)}/status`, {
+      method: 'POST',
+      body: JSON.stringify({ status }),
+    }),
+
+  adminSanitizeSecrets: () =>
+    req<DatabaseSanitizeSummary>('/api/admin/sanitize-secrets', {
+      method: 'POST',
+    }),
 
   // Admin-only endpoints
   getAdminDashboard: () => req<AdminDashboardResponse>('/api/admin/dashboard'),

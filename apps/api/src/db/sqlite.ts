@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { PROMPT_HARNESS_TAGS, PROMPT_SCENARIO_TAGS } from '@my-ai-life/shared';
 import { getAppConfig, ROOT_DIR } from '../config/env.ts';
 import { generateReadablePassword, generateToken, hashPassword } from '../utils/crypto.ts';
+import { REDACTION_RULES_VERSION, sanitizeDatabaseSecrets } from '../utils/privacy.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -177,8 +178,12 @@ function migrateSchema(db: DatabaseSync): void {
   }
 
   // v5 upload batch tracking for per-upload rollback/cleanup
-  if (tableExists(db, 'timeline_turns') && !tableColumns(db, 'timeline_turns').has('upload_log_id')) {
-    db.exec('ALTER TABLE timeline_turns ADD COLUMN upload_log_id INTEGER;');
+  if (tableExists(db, 'timeline_turns')) {
+    const tCols = tableColumns(db, 'timeline_turns');
+    if (!tCols.has('upload_log_id')) db.exec('ALTER TABLE timeline_turns ADD COLUMN upload_log_id INTEGER;');
+    if (!tCols.has('turn_index')) db.exec('ALTER TABLE timeline_turns ADD COLUMN turn_index INTEGER NOT NULL DEFAULT 0;');
+    if (!tCols.has('is_correction')) db.exec('ALTER TABLE timeline_turns ADD COLUMN is_correction INTEGER NOT NULL DEFAULT 0;');
+    if (!tCols.has('redacted_count')) db.exec('ALTER TABLE timeline_turns ADD COLUMN redacted_count INTEGER NOT NULL DEFAULT 0;');
   }
   if (tableExists(db, 'orca_dispatches') && !tableColumns(db, 'orca_dispatches').has('upload_log_id')) {
     db.exec('ALTER TABLE orca_dispatches ADD COLUMN upload_log_id INTEGER;');
@@ -276,8 +281,31 @@ export function getDb(): DatabaseSync {
   ensureAdminUser(db);
   ensureDefaultDevices(db);
   ensureDefaultPromptTags(db);
+  ensureHistoricalPrivacySanitized(db);
   dbInstance = db;
   return db;
+}
+
+function ensureHistoricalPrivacySanitized(db: DatabaseSync): void {
+  try {
+    const row = db
+      .prepare("SELECT value FROM app_meta WHERE key = 'privacy_sanitized_version'")
+      .get() as { value?: string } | undefined;
+    if (row?.value === REDACTION_RULES_VERSION) return;
+    const report = sanitizeDatabaseSecrets(db);
+    const ts = nowCnStr();
+    db.prepare(
+      `INSERT INTO app_meta(key, value, updated_at) VALUES ('privacy_sanitized_version', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(REDACTION_RULES_VERSION, ts);
+    if (report.redactedHits > 0) {
+      console.log(
+        `🛡️ 已完成存量数据库隐私脱敏巡检 (${REDACTION_RULES_VERSION})：更新 ${report.updatedRows} 行，掩码 ${report.redactedHits} 处敏感凭证/隐私数据`,
+      );
+    }
+  } catch {
+    // non-fatal during bootstrap
+  }
 }
 
 export function resetDbForTests(): void {

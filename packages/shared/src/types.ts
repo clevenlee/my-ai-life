@@ -105,6 +105,7 @@ export interface OverviewResponse {
     orcaDispatches: number;
     wechatMilestones: number;
     promptCases: number;
+    draftPromptCases: number;
     canceledPromptCases: number;
     teamHallCount: number;
     pendingHallCount: number;
@@ -161,6 +162,10 @@ export interface TimelineNode {
   orcaChildren: OrcaDispatchItem[];
   favoriteId: string | null;
   promptCaseId: string | null;
+  turnIndex?: number;
+  isCorrection?: boolean;
+  redactedCount?: number;
+  insightCards?: AiInsightCardItem[];
 }
 
 export const PROMPT_SCENARIO_TAGS = [
@@ -215,7 +220,7 @@ export interface PromptAttachment {
   uploadedAt: string;
 }
 
-export type PromptCaseStatus = 'active' | 'canceled';
+export type PromptCaseStatus = 'active' | 'draft' | 'canceled';
 export type HallOfFameStatus = 'none' | 'pending' | 'approved' | 'rejected';
 
 export interface PromptCorrection {
@@ -601,4 +606,120 @@ export interface ArenaCoachingReport {
 export interface ArenaMyCoachingResponse {
   userId: string;
   items: ArenaCoachingReport[];
+}
+
+// ============================================================================
+// Pluggable Agent Insights & Structured Coaching Protocol Types
+// ============================================================================
+
+export type InsightCategory = 'prompt_rewrite' | 'workflow' | 'skill_rule' | 'security';
+export type InsightSeverity = 'high' | 'medium' | 'praise';
+export type InsightCardStatus = 'open' | 'adopted' | 'dismissed';
+
+export interface AiInsightCardItem {
+  id: string;
+  ownerUserId: string;
+  periodType: ArenaPeriodType;
+  periodKey: string;
+  ruleVersion: string;
+  sourceHash: string;
+  category: InsightCategory;
+  severity: InsightSeverity;
+  title: string;
+  summary: string;
+  repo: string;
+  anchorTurnId: string;
+  originalPrompt: string;
+  suggestedPrompt: string;
+  ruleSnippet: string;
+  actions: string[];
+  status: InsightCardStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface FrictionChainTurn {
+  id: string;
+  time: string;
+  turnIndex: number;
+  isCorrection: boolean;
+  durationSec: number;
+  toolCalls: number;
+  prompt: string;
+  outputPreview: string;
+}
+
+export interface FrictionChainItem {
+  sessionId: string;
+  repo: string;
+  agent: string;
+  mode: string;
+  anchorTurnId: string;
+  correctionCount: number;
+  totalDurationSec: number;
+  turns: FrictionChainTurn[];
+}
+
+export interface OneShotWinItem {
+  id: string;
+  sessionId: string;
+  repo: string;
+  agent: string;
+  mode: string;
+  isoWeek: string;
+  time: string;
+  durationSec: number;
+  toolCalls: number;
+  workType: string;
+  title: string;
+  prompt: string;
+  outcomePreview: string;
+}
+
+export interface InsightsEvidencePackResponse {
+  periodType: ArenaPeriodType;
+  periodKey: string;
+  startDate: string;
+  endDate: string;
+  sourceHash: string;
+  user: {
+    id: string;
+    username: string;
+    displayName: string;
+  };
+  metrics: {
+    totalTurns: number;
+    sessionCount: number;
+    majorTurns: number;
+    correctionTurns: number;
+    correctionRatePct: number;
+    bloatedSessions: number;
+    orcaDispatches: number;
+    activeHours: number;
+    redactedSecretsCount: number;
+    workTypes: { name: string; count: number; pct: number }[];
+    agents: { agent: string; turns: number }[];
+  };
+  frictionChains: FrictionChainItem[];
+  oneShotWins: OneShotWinItem[];
+  routingAnomalies: {
+    kind: 'orca_too_short' | 'bloated_single_session';
+    repo: string;
+    refId: string;
+    time: string;
+    detail: string;
+  }[];
+  repeatedPromptPatterns: {
+    repo: string;
+    sample: string;
+    occurrences: number;
+  }[];
+}
+
+export interface DatabaseSanitizeSummary {
+  rulesVersion: string;
+  scannedRows: number;
+  updatedRows: number;
+  redactedHits: number;
+  byTable: Record<string, { updatedRows: number; redactedHits: number }>;
 }

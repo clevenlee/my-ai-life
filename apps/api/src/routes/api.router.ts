@@ -2,8 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { URL } from 'node:url';
-import type { PromptAttachment, PromptTagGroup, UserRole, UserStatus } from '@my-ai-life/shared';
-import { ROOT_DIR } from '../db/sqlite.ts';
+import type { InsightCardStatus, PromptAttachment, PromptCaseStatus, PromptTagGroup, UserRole, UserStatus } from '@my-ai-life/shared';
+import { getDb, ROOT_DIR } from '../db/sqlite.ts';
+import { sanitizeDatabaseSecrets } from '../utils/privacy.ts';
 import {
   getAdminDashboard,
   getAdminUserDataSummary,
@@ -43,8 +44,16 @@ import {
   getIngestWatermark,
   MachineMismatchError,
   pushIncrementalIngest,
+  resolveUserByIngestToken,
   type IngestPushPayload,
 } from '../services/ingest.service.ts';
+import {
+  getInsightsEvidencePack,
+  getInsightsPending,
+  listInsightCards,
+  submitInsightsReport,
+  updateInsightCardStatus,
+} from '../services/insights.service.ts';
 import { getOverview } from '../services/overview.service.ts';
 import {
   applyPromptCaseToHall,
@@ -204,6 +213,85 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         }
       }
       return true;
+    }
+
+    // =========================================================================
+    // 1b. Pluggable External-Agent Insights Open Protocol (Supports BOTH Bearer Session & Ingest Token!)
+    // =========================================================================
+    if (pathname === '/api/insights/pending' || pathname === '/api/insights/evidence-pack' || pathname === '/api/insights/submit') {
+      const sessionAuth = authenticateRequest(req);
+      const rawIngestTok =
+        url.searchParams.get('token') ||
+        (req.headers['x-ingest-token'] ? String(req.headers['x-ingest-token']) : '');
+      let actor: { id: string; username: string; displayName: string; role: UserRole } | null = sessionAuth
+        ? sessionAuth.user
+        : null;
+      if (!actor && rawIngestTok) {
+        try {
+          actor = resolveUserByIngestToken(rawIngestTok);
+        } catch (e) {
+          sendJson(res, 401, { error: e instanceof Error ? e.message : 'Token 授权失败' });
+          return true;
+        }
+      }
+      if (!actor) {
+        sendJson(res, 401, { error: '请提供有效的登录凭证或 ?token=mal_xxx 授权码' });
+        return true;
+      }
+
+      if (method === 'GET' && pathname === '/api/insights/pending') {
+        const lookbackRaw = url.searchParams.get('lookback_days');
+        const forceRaw = url.searchParams.get('force');
+        sendJson(
+          res,
+          200,
+          getInsightsPending({
+            requesterId: actor.id,
+            requesterRole: actor.role,
+            scope: url.searchParams.get('scope') || 'self',
+            periodType: url.searchParams.get('period_type') || 'week',
+            lookbackDays: lookbackRaw ? Number(lookbackRaw) : 14,
+            ruleVersion: url.searchParams.get('rule_version') || 'v1.0',
+            periodKey: url.searchParams.get('period_key') || undefined,
+            force: forceRaw === '1' || forceRaw === 'true',
+          }),
+        );
+        return true;
+      }
+
+      if (method === 'GET' && pathname === '/api/insights/evidence-pack') {
+        const periodKey = url.searchParams.get('period_key') || '';
+        if (!periodKey) {
+          sendJson(res, 400, { error: '请提供 period_key 参数（如 2026-W52 或 2026-12-30）' });
+          return true;
+        }
+        sendJson(
+          res,
+          200,
+          getInsightsEvidencePack({
+            requesterId: actor.id,
+            requesterRole: actor.role,
+            targetUserId: url.searchParams.get('user_id') || undefined,
+            periodType: url.searchParams.get('period_type') || 'week',
+            periodKey,
+          }),
+        );
+        return true;
+      }
+
+      if (method === 'POST' && pathname === '/api/insights/submit') {
+        const body = await readJsonBody<Record<string, unknown>>(req);
+        sendJson(
+          res,
+          200,
+          submitInsightsReport({
+            requesterId: actor.id,
+            requesterRole: actor.role,
+            payload: body,
+          }),
+        );
+        return true;
+      }
     }
 
     // =========================================================================
@@ -433,7 +521,9 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
 
     if (method === 'GET' && pathname === '/api/prompts') {
       const ownerId = resolveOwner();
-      const statusParam = url.searchParams.get('status') === 'canceled' ? 'canceled' : 'active';
+      const rawSt = url.searchParams.get('status');
+      const statusParam: PromptCaseStatus =
+        rawSt === 'canceled' ? 'canceled' : rawSt === 'draft' ? 'draft' : 'active';
       recordUsage(user.id, 'prompts', pathname);
       sendJson(res, 200, { items: listPromptCases(user.id, ownerId, statusParam) });
       return true;
@@ -735,6 +825,37 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       return true;
     }
 
+    // Structured AI Insight Cards for Web UI (Strictly private to self or admin!)
+    if (method === 'GET' && pathname === '/api/insights/cards') {
+      recordUsage(user.id, 'insights_cards', pathname);
+      sendJson(
+        res,
+        200,
+        listInsightCards({
+          requesterId: user.id,
+          requesterRole: user.role,
+          ownerUserId: url.searchParams.get('owner_user_id') || undefined,
+          periodType: url.searchParams.get('period_type') || undefined,
+          periodKey: url.searchParams.get('period_key') || undefined,
+          includeDismissed: url.searchParams.get('include_dismissed') === '1',
+        }),
+      );
+      return true;
+    }
+
+    const insightStatusMatch = pathname.match(/^\/api\/insights\/cards\/([^/]+)\/status$/);
+    if (method === 'POST' && insightStatusMatch) {
+      const cardId = decodeURIComponent(insightStatusMatch[1]);
+      const body = await readJsonBody<{ status?: InsightCardStatus }>(req);
+      if (!body.status || !['open', 'adopted', 'dismissed'].includes(body.status)) {
+        sendJson(res, 400, { error: '无效的卡片状态' });
+        return true;
+      }
+      const updated = updateInsightCardStatus(user.id, cardId, body.status);
+      sendJson(res, 200, { card: updated });
+      return true;
+    }
+
     // =========================================================================
     // 3. Admin-Only Management Endpoints (Approval, Stats, Local Sync Refresh)
     // =========================================================================
@@ -758,6 +879,12 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
 
       if (method === 'GET' && pathname === '/api/admin/sync/status') {
         sendJson(res, 200, getSyncStatus());
+        return true;
+      }
+
+      if (method === 'POST' && pathname === '/api/admin/sanitize-secrets') {
+        const report = sanitizeDatabaseSecrets(getDb());
+        sendJson(res, 200, report);
         return true;
       }
 
@@ -877,7 +1004,8 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     return true;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const status = msg.includes('无权') ? 403 : 400;
+    const explicitCode = (err as { statusCode?: number })?.statusCode;
+    const status = explicitCode || (msg.includes('无权') || msg.includes('仅管理员') ? 403 : 400);
     sendJson(res, status, { error: msg });
     return true;
   }

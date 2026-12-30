@@ -133,6 +133,16 @@ export function getOverview(viewerUserId: string, ownerUserId: string): Overview
           .get(ownerUserId) as { c: number }
       ).c,
     ) || 0;
+  const draftPromptTotal =
+    viewerUserId === ownerUserId
+      ? Number(
+          (
+            db
+              .prepare("SELECT COUNT(*) as c FROM prompt_cases WHERE owner_user_id = ? AND status = 'draft'")
+              .get(ownerUserId) as { c: number }
+          ).c,
+        ) || 0
+      : 0;
   const canceledPromptTotal =
     Number(
       (
@@ -221,6 +231,7 @@ export function getOverview(viewerUserId: string, ownerUserId: string): Overview
       orcaDispatches: orcaTotal,
       wechatMilestones: wechatTotal,
       promptCases: promptTotal,
+      draftPromptCases: draftPromptTotal,
       canceledPromptCases: canceledPromptTotal,
       teamHallCount: teamHallTotal,
       pendingHallCount: pendingHallTotal,

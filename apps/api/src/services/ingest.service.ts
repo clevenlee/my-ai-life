@@ -1,4 +1,6 @@
 import { getDb, nowCnStr } from '../db/sqlite.ts';
+import type { UserRole } from '@my-ai-life/shared';
+import { redactSensitiveText } from '../utils/privacy.ts';
 import { mergeDeviceEfficiencySnapshots } from './efficiency.service.ts';
 
 export class MachineMismatchError extends Error {
@@ -41,6 +43,9 @@ export interface IngestTurnInput {
   output_chars: number;
   tool_calls: number;
   work_type: string;
+  turn_index?: number;
+  is_correction?: number | boolean;
+  redacted_count?: number;
 }
 
 export interface IngestOrcaInput {
@@ -96,12 +101,28 @@ interface ResolvedDeviceAuth {
   userId: string;
   username: string;
   displayName: string;
+  role: UserRole;
   deviceId: string;
   machineCode: string;
   boundFingerprint: string | null;
   boundHostname: string | null;
   boundPlatform: string | null;
   boundOsUser: string | null;
+}
+
+export function resolveUserByIngestToken(token: string): {
+  id: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+} {
+  const auth = resolveDeviceByToken(token);
+  return {
+    id: auth.userId,
+    username: auth.username,
+    displayName: auth.displayName,
+    role: auth.role,
+  };
 }
 
 function resolveDeviceByToken(token: string): ResolvedDeviceAuth {
@@ -113,7 +134,7 @@ function resolveDeviceByToken(token: string): ResolvedDeviceAuth {
   const devRow = db
     .prepare(
       `SELECT d.id as device_id, d.machine_code, d.bound_fingerprint, d.bound_hostname,
-              d.bound_platform, d.bound_os_user, u.id as user_id, u.username, u.display_name
+              d.bound_platform, d.bound_os_user, u.id as user_id, u.username, u.display_name, u.role
        FROM user_ingest_devices d
        JOIN users u ON u.id = d.user_id
        WHERE d.ingest_token = ? AND d.status = 'active' AND u.status = 'active'`,
@@ -125,6 +146,7 @@ function resolveDeviceByToken(token: string): ResolvedDeviceAuth {
       userId: String(devRow.user_id),
       username: String(devRow.username),
       displayName: String(devRow.display_name || devRow.username),
+      role: (devRow.role === 'admin' ? 'admin' : 'member') as UserRole,
       deviceId: String(devRow.device_id),
       machineCode: String(devRow.machine_code),
       boundFingerprint: devRow.bound_fingerprint ? String(devRow.bound_fingerprint) : null,
@@ -136,8 +158,8 @@ function resolveDeviceByToken(token: string): ResolvedDeviceAuth {
 
   // 2. Fallback to legacy single `users.ingest_token`
   const userRow = db
-    .prepare("SELECT id, username, display_name FROM users WHERE ingest_token = ? AND status = 'active'")
-    .get(clean) as { id: string; username: string; display_name: string } | undefined;
+    .prepare("SELECT id, username, display_name, role FROM users WHERE ingest_token = ? AND status = 'active'")
+    .get(clean) as { id: string; username: string; display_name: string; role: string } | undefined;
 
   if (!userRow) {
     throw new Error('授权 Token 无效、已重置或账号未激活');
@@ -154,6 +176,7 @@ function resolveDeviceByToken(token: string): ResolvedDeviceAuth {
     userId: userRow.id,
     username: userRow.username,
     displayName: userRow.display_name || userRow.username,
+    role: (userRow.role === 'admin' ? 'admin' : 'member') as UserRole,
     deviceId: defDevId,
     machineCode: 'default-machine',
     boundFingerprint: null,
@@ -370,8 +393,9 @@ export function pushIncrementalIngest(
       `INSERT INTO timeline_turns(
         id, owner_user_id, upload_log_id, session_id, repo, agent, mode, iso_week, time, end_time,
         duration, duration_sec, importance, is_raw_prompt_nav, outline_text, title,
-        prompt, output, prompt_chars, output_chars, tool_calls, work_type
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        prompt, output, prompt_chars, output_chars, tool_calls, work_type,
+        turn_index, is_correction, redacted_count
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         upload_log_id = excluded.upload_log_id,
         mode = excluded.mode,
@@ -379,10 +403,17 @@ export function pushIncrementalIngest(
         duration = excluded.duration,
         duration_sec = excluded.duration_sec,
         importance = excluded.importance,
+        outline_text = excluded.outline_text,
+        title = excluded.title,
+        prompt = excluded.prompt,
         output = excluded.output,
+        prompt_chars = excluded.prompt_chars,
         output_chars = excluded.output_chars,
         tool_calls = excluded.tool_calls,
-        work_type = excluded.work_type`,
+        work_type = excluded.work_type,
+        turn_index = excluded.turn_index,
+        is_correction = excluded.is_correction,
+        redacted_count = MAX(timeline_turns.redacted_count, excluded.redacted_count)`,
     );
 
     const seenRepos = new Set<string>();
@@ -392,9 +423,20 @@ export function pushIncrementalIngest(
         skippedWeeks.add(t.iso_week);
         continue;
       }
+      // Server-side defense-in-depth secret & PII redaction
+      const redPrompt = redactSensitiveText(t.prompt || '');
+      const redOutput = redactSensitiveText(t.output || '');
+      const redTitle = redactSensitiveText(t.title || '');
+      const redOutline = redactSensitiveText(t.outline_text || t.title || '');
+      const safePrompt = redPrompt.text;
+      const safeOutput = redOutput.text;
+      const safeTitle = redTitle.text;
+      const safeOutline = redOutline.text;
+      const totalRedacted = Number(t.redacted_count || 0) + redPrompt.count + redOutput.count;
+
       const scopedSessionId = `${auth.machineCode}:${t.session_id || ''}`;
-      const sigKey = `${scopedSessionId}\0${t.time}\0${t.prompt || ''}`;
-      const crossKey = `${String(t.agent || 'codex').toLowerCase()}\0${String(t.time || '').slice(0, 16)}\0${String(t.prompt || '').trim().slice(0, 300)}`;
+      const sigKey = `${scopedSessionId}\0${t.time}\0${safePrompt}`;
+      const crossKey = `${String(t.agent || 'codex').toLowerCase()}\0${String(t.time || '').slice(0, 16)}\0${safePrompt.trim().slice(0, 300)}`;
       const tid = existingTurnSig.get(sigKey) || existingCrossSourceSig.get(crossKey) || scopedId(t.id);
       const isNew = !existingTurnIds.has(tid);
       seenRepos.add(t.repo);
@@ -413,14 +455,17 @@ export function pushIncrementalIngest(
         Number(t.duration_sec || 0),
         t.importance === 'major' ? 'major' : 'minor',
         t.is_raw_prompt_nav ? 1 : 0,
-        t.outline_text || t.title || '',
-        t.title || '',
-        t.prompt || '',
-        t.output || '',
-        Number(t.prompt_chars || (t.prompt || '').length),
-        Number(t.output_chars || (t.output || '').length),
+        safeOutline,
+        safeTitle,
+        safePrompt,
+        safeOutput,
+        safePrompt.length,
+        safeOutput.length,
         Number(t.tool_calls || 0),
         t.work_type || '功能实现',
+        Number(t.turn_index || 0),
+        t.is_correction ? 1 : 0,
+        totalRedacted,
       );
       if (isNew) {
         addedTurns += 1;
@@ -458,7 +503,10 @@ export function pushIncrementalIngest(
         skippedWeeks.add(c.iso_week);
         continue;
       }
-      const orcaSigKey = c.run_id ? `${c.run_id}\0${c.time}\0${c.title || ''}` : '';
+      const safeOrcaTitle = redactSensitiveText(c.title || '').text;
+      const safeOrcaPrompt = redactSensitiveText(c.prompt || '').text;
+      const safeOrcaOutput = redactSensitiveText(c.output || '').text;
+      const orcaSigKey = c.run_id ? `${c.run_id}\0${c.time}\0${safeOrcaTitle}` : '';
       const cid = (orcaSigKey && existingOrcaSig.get(orcaSigKey)) || scopedId(c.id);
       const pid = c.parent_turn_id ? scopedId(c.parent_turn_id) : null;
       const isNew = !existingOrcaIds.has(cid);
@@ -474,13 +522,13 @@ export function pushIncrementalIngest(
         c.end_time || c.time,
         c.duration || '',
         Number(c.duration_min || 0),
-        c.title || '',
+        safeOrcaTitle,
         c.status || 'completed',
         c.assignee_handle || 'antigravity',
-        c.prompt || '',
-        c.output || '',
-        Number(c.prompt_chars || (c.prompt || '').length),
-        Number(c.output_chars || (c.output || '').length),
+        safeOrcaPrompt,
+        safeOrcaOutput,
+        safeOrcaPrompt.length,
+        safeOrcaOutput.length,
         c.verdict || 'agy_fit',
         c.verdict_label || '',
         c.reason || '',

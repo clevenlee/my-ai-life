@@ -6,10 +6,13 @@
           {{ navCollapsed ? '▶ 展开导航' : '◀ 收起导航' }}
         </button>
 
-        <!-- Active vs Canceled (Trash) Segmented Switcher for Owner -->
+        <!-- Active vs AI Drafts vs Canceled (Trash) Segmented Switcher for Owner -->
         <div v-if="isSelf && !trainingMode" class="seg-switch">
           <button class="seg-btn" :class="{ active: listMode === 'active' }" @click="switchListMode('active')">
             ✨ 优秀提示词 ({{ activeCount }})
+          </button>
+          <button class="seg-btn" :class="{ active: listMode === 'draft' }" @click="switchListMode('draft')">
+            🤖 AI 提炼草稿 ({{ draftCount }})
           </button>
           <button class="seg-btn" :class="{ active: listMode === 'canceled' }" @click="switchListMode('canceled')">
             🗑️ 已取消 ({{ canceledCount }})
@@ -149,8 +152,14 @@
             </div>
 
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-              <!-- Canceled Tab Actions: Restore or Permanent Purge -->
-              <template v-if="listMode === 'canceled' && !trainingMode">
+              <!-- Canceled or Draft Tab Actions -->
+              <template v-if="listMode === 'draft' && !trainingMode">
+                <button class="btn btn-sm btn-primary" @click="approveDraft(c)">✅ 确认收录为优秀提示词</button>
+                <button class="btn btn-sm" @click="editCase(c)">✏️ 编辑后收录</button>
+                <button class="btn btn-sm btn-danger" @click="askPurgeCase(c)">🗑️ 丢弃草稿</button>
+              </template>
+
+              <template v-else-if="listMode === 'canceled' && !trainingMode">
                 <button class="btn btn-sm btn-primary" @click="restoreCanceled(c)">↩️ 恢复到优秀提示词</button>
                 <button class="btn btn-sm btn-danger" @click="askPurgeCase(c)">🗑️ 彻底清除</button>
               </template>
@@ -341,6 +350,7 @@ const props = defineProps<{
   repos: ProjectMeta[];
   refreshTick: number;
   activeCountProp?: number;
+  draftCountProp?: number;
   canceledCountProp?: number;
 }>();
 
@@ -374,6 +384,7 @@ const pendingRemoved = reactive<Record<string, boolean>>({});
 const pendingRemoveCount = computed(() => Object.values(pendingRemoved).filter(Boolean).length);
 
 const activeCount = computed(() => (listMode.value === 'active' ? cases.value.length - pendingRemoveCount.value : props.activeCountProp ?? 0));
+const draftCount = computed(() => (listMode.value === 'draft' ? cases.value.length : props.draftCountProp ?? 0));
 const canceledCount = computed(() =>
   listMode.value === 'canceled' ? cases.value.length : (props.canceledCountProp ?? 0) + pendingRemoveCount.value,
 );
@@ -528,6 +539,17 @@ async function undoCancel(c: PromptCaseItem) {
   }
 }
 
+async function approveDraft(c: PromptCaseItem) {
+  try {
+    await api.restorePromptCase(c.id);
+    cases.value = cases.value.filter((x) => x.id !== c.id);
+    emit('mutated');
+    emit('toast', `✨ 已将 AI 草稿「${c.title}」正式收录到优秀提示词库！`);
+  } catch (err) {
+    emit('toast', `收录失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 async function restoreCanceled(c: PromptCaseItem) {
   try {
     await api.restorePromptCase(c.id);
@@ -612,7 +634,7 @@ watch(() => props.refreshTick, () => loadCases(false));
 watch(
   () => props.trainingMode,
   (tm) => {
-    if (tm && listMode.value === 'canceled') {
+    if (tm && (listMode.value === 'canceled' || listMode.value === 'draft')) {
       listMode.value = 'active';
       loadCases(true);
     }

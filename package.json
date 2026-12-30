@@ -15,7 +15,7 @@
     "build": "pnpm --filter @my-ai-life/web build",
     "start": "node apps/api/src/main.ts",
     "typecheck": "pnpm --filter \"@my-ai-life/*\" run typecheck",
-    "sync": "python3 scripts/sync-to-sqlite.py --db data/my-ai-life.sqlite"
+    "sync": "node apps/api/src/scripts/local-sync.ts"
   },
   "devDependencies": {
     "typescript": "6.0.3"

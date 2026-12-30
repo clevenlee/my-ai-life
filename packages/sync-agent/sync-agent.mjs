@@ -40,6 +40,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
 const HOME = os.homedir();
@@ -204,6 +205,7 @@ function parseArgs(argv) {
     reconfig: false,
     noAgentsView: false,
     agentsViewOnly: false,
+    dumpJson: '',
     includeAgents: null,
     excludeAgents: null,
     includeRepos: null,
@@ -228,6 +230,7 @@ function parseArgs(argv) {
     else if (a === '--config' || a === '-i') opts.reconfig = true;
     else if (a === '--no-agentsview') opts.noAgentsView = true;
     else if (a === '--agentsview-only') opts.agentsViewOnly = true;
+    else if (a === '--dump-json' && argv[i + 1]) opts.dumpJson = argv[++i];
   }
   return opts;
 }
@@ -687,6 +690,377 @@ function shortHash(str) {
   return crypto.createHash('sha1').update(String(str)).digest('hex').slice(0, 8);
 }
 
+// ---------------------------------------------------------------------------
+// Comprehensive Privacy, Secret & PII Redaction Engine (Client + Server Shared)
+// ---------------------------------------------------------------------------
+
+export const REDACTION_RULES_VERSION = 'v1.0.1';
+
+function passesLuhnCheck(digits) {
+  if (!/^\d{16,19}$/.test(digits)) return false;
+  if (new Set(digits).size < 3) return false;
+  let sum = 0;
+  let shouldDouble = false;
+  for (let i = digits.length - 1; i >= 0; i -= 1) {
+    let d = digits.charCodeAt(i) - 48;
+    if (shouldDouble) {
+      d *= 2;
+      if (d > 9) d -= 9;
+    }
+    sum += d;
+    shouldDouble = !shouldDouble;
+  }
+  return sum % 10 === 0;
+}
+
+const SAFE_EMAIL_DOMAINS = new Set([
+  'example.com',
+  'example.org',
+  'example.net',
+  'test.com',
+  'localhost',
+  'domain.com',
+  'company.com',
+  'users.noreply.github.com',
+  'noreply.github.com',
+]);
+
+const ASSET_EXT_SET = new Set([
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'ico', 'avif',
+  'css', 'scss', 'less', 'js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'vue', 'json', 'map', 'wasm',
+]);
+
+const NON_SECRET_KEY_SUFFIXES = /(?:password_hash|password_salt|password_len|password_length|password_policy|password_field|password_input|password_label|token_count|token_usage|token_limit|tokens_m|input_tokens|output_tokens|cached_tokens|cached_input_tokens|cache_read_tokens|cache_creation_input_tokens|reasoning_output_tokens|total_tokens|max_tokens|prompt_tokens|completion_tokens|has_native_tokens|native_token_sessions|secret_leak_count|redacted_count|token_key)$/i;
+
+const NON_SECRET_VALUE_EXACT = new Set([
+  '', 'null', 'nil', 'none', 'undefined', 'true', 'false', 'yes', 'no', '0', '1',
+  'string', 'number', 'boolean', 'int', 'integer', 'float', 'str', 'bool', 'any', 'unknown', 'object', 'void',
+  '?', '*', '**', '***', '****', '******', 'xxx', 'xxxx', 'changeme', 'placeholder', 'todo', 'tbd', 'n/a',
+]);
+
+function shouldSkipKvCandidate(keyName, rawVal, isQuoted) {
+  if (!rawVal) return true;
+  if (NON_SECRET_KEY_SUFFIXES.test(keyName)) return true;
+  const v = rawVal.trim();
+  if (v.length < 3 || v.length > 512) return true;
+  if (v.includes('[REDACTED') || /^\*+$/.test(v)) return true;
+  const low = v.toLowerCase();
+  if (NON_SECRET_VALUE_EXACT.has(low)) return true;
+  if (/^<[^>]+>$/.test(v) || /^\{[^}]+\}$/.test(v)) return true;
+  if (/^(?:your[_-]|my[_-]|example[_-]|dummy[_-]|sample[_-])?[a-z_]*?(?:password|secret|token|key)[a-z_]*$/i.test(v) && !/\d/.test(v)) {
+    return true;
+  }
+  if (!isQuoted) {
+    // Skip code expressions / variable references / function calls / SQL comparisons when unquoted
+    if (/^(?:\$[A-Za-z_{]|process\.env\b|import\.meta\.env\b|os\.environ\b|os\.getenv\b|System\.getenv\b|env\(|getattr\()/.test(v)) {
+      return true;
+    }
+    if (/^(?:req|res|ctx|body|input|params|query|opts|options|args|cfg|config|user|row|item|data|form|state|props|this|self)\.[A-Za-z0-9_$.]+$/.test(v)) {
+      return true;
+    }
+    if (/^[A-Za-z_$][A-Za-z0-9_$]*\(.*\)$/.test(v)) return true;
+    if (/^(?:TEXT|VARCHAR|CHAR|NVARCHAR|NOT|DEFAULT|PRIMARY|UNIQUE)\b/i.test(v)) return true;
+  } else {
+    // Inside quotes: skip pure template placeholders like "${ENV_VAR}" without fallback
+    if (/^\$\{[A-Za-z0-9_]+\}$/.test(v) || /^\{\{[A-Za-z0-9_.]+\}\}$/.test(v)) return true;
+  }
+  return false;
+}
+
+/**
+ * Exhaustively redact secrets, credentials, tokens, connection strings, private keys, and PII.
+ * Designed to be strictly idempotent (`redactSensitiveText(res.text).count === 0`).
+ */
+export function redactSensitiveText(input) {
+  if (typeof input !== 'string' || !input) {
+    return { text: input || '', count: 0, categories: [] };
+  }
+
+  let s = input;
+  let count = 0;
+  const cats = new Set();
+  const hit = (cat) => {
+    count += 1;
+    cats.add(cat);
+  };
+
+  // 1. Asymmetric Private Key Blocks (PEM / PGP / PuTTY / escaped JSON PEM)
+  s = s.replace(
+    /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?:\s+BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?:\s+BLOCK)?-----/g,
+    () => {
+      hit('PRIVATE_KEY');
+      return '[REDACTED:PRIVATE_KEY]';
+    },
+  );
+  s = s.replace(
+    /Private-Lines:\s*\d+\r?\n(?:[A-Za-z0-9+/=]{16,}\r?\n)+/g,
+    () => {
+      hit('PRIVATE_KEY');
+      return 'Private-Lines: [REDACTED:PUTTY_PRIVATE_KEY]\n';
+    },
+  );
+
+  // 2. URI / DSN / JDBC / Connection Strings with embedded credentials
+  s = s.replace(
+    /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s:@'"`]+:)(?!\[REDACTED)([^@\s/'"`]{2,})(@)/g,
+    (_, p1, _pw, p3) => {
+      hit('URI_CREDENTIAL');
+      return `${p1}[REDACTED:URI_PASSWORD]${p3}`;
+    },
+  );
+  s = s.replace(
+    /([?&](?:password|passwd|pwd|secret|client_secret|app_secret|access_token|refresh_token|api_key|apikey|ingest_token|token|sig|AccountKey|SharedAccessKey)=)(?!\[REDACTED)([^&\s'"`#]{3,})/gi,
+    (_, p1, val) => {
+      if (/^(?:\$\{[A-Za-z0-9_]+\}|<[^>]+>|\*+)$/.test(val)) return `${p1}${val}`;
+      hit('URI_CREDENTIAL');
+      return `${p1}[REDACTED:URL_SECRET]`;
+    },
+  );
+  s = s.replace(
+    /(\b(?:AccountKey|SharedAccessKey)\s*=\s*)(?!\[REDACTED)([A-Za-z0-9+/=]{20,})/gi,
+    (_, p1) => {
+      hit('CLOUD_KEY');
+      return `${p1}[REDACTED:CLOUD_KEY]`;
+    },
+  );
+  s = s.replace(
+    /((?:Server|Data\s+Source|Host)\s*=\s*[^;\r\n]{2,};[^\r\n]*?\b(?:Password|Pwd)\s*=\s*)(?!\[REDACTED)([^;\r\n'"`]{2,})/gi,
+    (_, p1) => {
+      hit('URI_CREDENTIAL');
+      return `${p1}[REDACTED:DB_PASSWORD]`;
+    },
+  );
+
+  // 3. Enterprise IM Webhooks (Feishu / Lark / DingTalk / WeCom / Slack / Discord)
+  s = s.replace(
+    /(https?:\/\/open\.(?:feishu\.cn|larksuite\.com)\/open-apis\/bot\/v2\/hook\/)(?!\[REDACTED)[A-Za-z0-9_-]{12,}/gi,
+    (_, p1) => {
+      hit('IM_WEBHOOK');
+      return `${p1}[REDACTED:FEISHU_HOOK]`;
+    },
+  );
+  s = s.replace(
+    /(https?:\/\/oapi\.dingtalk\.com\/robot\/send\?access_token=)(?!\[REDACTED)[A-Za-z0-9_-]{12,}/gi,
+    (_, p1) => {
+      hit('IM_WEBHOOK');
+      return `${p1}[REDACTED:DINGTALK_TOKEN]`;
+    },
+  );
+  s = s.replace(
+    /(https?:\/\/qyapi\.weixin\.qq\.com\/cgi-bin\/webhook\/send\?key=)(?!\[REDACTED)[A-Za-z0-9-]{12,}/gi,
+    (_, p1) => {
+      hit('IM_WEBHOOK');
+      return `${p1}[REDACTED:WECOM_KEY]`;
+    },
+  );
+  s = s.replace(
+    /(https?:\/\/hooks\.slack\.com\/services\/)(?!\[REDACTED)T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]+/g,
+    (_, p1) => {
+      hit('IM_WEBHOOK');
+      return `${p1}[REDACTED:SLACK_WEBHOOK]`;
+    },
+  );
+  s = s.replace(
+    /(https?:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/)(?!\[REDACTED)[A-Za-z0-9_-]+/gi,
+    (_, p1) => {
+      hit('IM_WEBHOOK');
+      return `${p1}[REDACTED:DISCORD_WEBHOOK]`;
+    },
+  );
+
+  // 4. AI / LLM Provider API Keys (OpenAI, Anthropic, Gemini, OpenRouter, Groq, xAI, HF, DeepSeek, Bailian, Zhipu, Coze, Dify, etc.)
+  s = s.replace(
+    /\b(?:sk-ant-[A-Za-z0-9_-]{14,}|sk-or-v1-[A-Za-z0-9_-]{16,}|sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{18,}|AIza[0-9A-Za-z_-]{30,45}|gsk_[A-Za-z0-9]{20,}|xai-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|pplx-[A-Za-z0-9]{20,}|r8_[A-Za-z0-9]{20,}|fw_[A-Za-z0-9]{20,}|tvly-[A-Za-z0-9_-]{16,}|(?:pat|czs|czt)_[A-Za-z0-9]{24,}|[0-9a-f]{32}\.[A-Za-z0-9]{16})\b/g,
+    () => {
+      hit('AI_API_KEY');
+      return '[REDACTED:AI_API_KEY]';
+    },
+  );
+
+  // 5. Cloud & Infra Access Keys (AWS, Aliyun LTAI, Tencent AKID, Volcengine AKLT, Huawei HPUA, DO, Supabase, PlanetScale, Neon, Vercel)
+  s = s.replace(
+    /\b(?:(?:A3T[A-Z0-9]|AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA|ABIA|ACCA)[A-Z0-9]{16}|LTAI[A-Za-z0-9]{12,26}|AKID[A-Za-z0-9]{16,40}|AKLT[A-Za-z0-9_-]{16,52}|AKTP[A-Za-z0-9_-]{16,52}|HPUA[A-Za-z0-9]{16,40}|do[por]_v1_[a-f0-9]{64}|sbp_[a-f0-9]{32,}|sb_secret_[A-Za-z0-9_-]{20,}|pscale_(?:tkn|pw)_[A-Za-z0-9_-]{20,}|napi_[A-Za-z0-9_-]{20,}|vcp_[A-Za-z0-9_-]{20,})\b/g,
+    () => {
+      hit('CLOUD_KEY');
+      return '[REDACTED:CLOUD_KEY]';
+    },
+  );
+
+  // 6. Dev / Git / Registry / SaaS / IM Platform Tokens (GitHub, GitLab, NPM, PyPI, Docker, Slack, Telegram, Stripe, Notion, Linear, SendGrid, Feishu, My AI Life)
+  s = s.replace(
+    /\b(?:gh[pousr]_[A-Za-z0-9_]{24,}|github_pat_[A-Za-z0-9_]{22,}|(?:glpat|gldt|glrt|glsoat|glffct)-[A-Za-z0-9_-]{18,}|npm_[A-Za-z0-9]{24,}|pypi-[A-Za-z0-9_-]{28,}|dckr_pat_[A-Za-z0-9_-]{18,}|PMAK-[a-f0-9]{24}-[a-f0-9]{34}|sq[pua]_[a-f0-9]{40}|sntry[su]_[A-Za-z0-9_+/=-]{28,}|glsa_[A-Za-z0-9_]{24,}|NRAK-[A-Z0-9]{27}|xox[baprs]-[0-9A-Za-z-]{16,}|\d{8,11}:AA[A-Za-z0-9_-]{30,38}|(?:sk|rk)_(?:live|test)_[0-9a-zA-Z]{16,}|whsec_[0-9a-zA-Z]{18,}|ntn_[0-9A-Za-z]{24,}|secret_[0-9A-Za-z]{32,}|lin_api_[0-9A-Za-z]{24,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{20,}|shpat_[a-fA-F0-9]{32}|shpss_[a-fA-F0-9]{32}|(?:t|u)-g[0-9a-zA-Z_-]{20,}|SEC[0-9a-fA-F]{32,68}|(?:mal|mals)_[A-Za-z0-9_-]{12,})\b/g,
+    () => {
+      hit('PLATFORM_TOKEN');
+      return '[REDACTED:TOKEN]';
+    },
+  );
+  s = s.replace(/(_authToken\s*=\s*)(?!\[REDACTED)([^\s'"`]+)/g, (_, p1) => {
+    hit('PLATFORM_TOKEN');
+    return `${p1}[REDACTED:NPM_TOKEN]`;
+  });
+
+  // 7. JWTs, HTTP Auth Headers, Cookies & CLI Password Flags
+  s = s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, () => {
+    hit('JWT');
+    return '[REDACTED:JWT]';
+  });
+  s = s.replace(
+    /(\b(?:Proxy-)?Authorization\s*[:=]\s*["']?(?:Bearer|Basic|Token|Digest|ApiKey)\s+)(?!\[REDACTED)([A-Za-z0-9._~+/=-]{8,})/gi,
+    (_, p1) => {
+      hit('AUTH_HEADER');
+      return `${p1}[REDACTED:AUTH_TOKEN]`;
+    },
+  );
+  s = s.replace(/(\bBearer\s+)(?!\[REDACTED)([A-Za-z0-9._~+/-]{16,}=*)/g, (_, p1) => {
+    hit('AUTH_HEADER');
+    return `${p1}[REDACTED:BEARER_TOKEN]`;
+  });
+  s = s.replace(
+    /(\b(?:X-API-Key|X-Auth-Token|X-Access-Token|X-Ingest-Token)\s*:\s*["']?)(?!\[REDACTED)([^\s'"`\r\n]{8,})/gi,
+    (_, p1) => {
+      hit('AUTH_HEADER');
+      return `${p1}[REDACTED:HEADER_TOKEN]`;
+    },
+  );
+  s = s.replace(/(\b(?:Set-)?Cookie\s*:\s*)(?!\[REDACTED)([^\r\n'"`]{12,})/gi, (_, p1) => {
+    hit('COOKIE');
+    return `${p1}[REDACTED:COOKIE]`;
+  });
+  // Shell / CLI password & secret flags
+  s = s.replace(/(\bsshpass\s+-p\s*["']?)(?!\[REDACTED)([^\s'"`]+)/g, (_, p1) => {
+    hit('CLI_SECRET');
+    return `${p1}[REDACTED:SSH_PASSWORD]`;
+  });
+  s = s.replace(/(\bcurl\b[^\r\n]*?\s(?:-u|--user)\s+["']?[^:\s'"`]+:)(?!\[REDACTED)([^\s'"`]+)/g, (_, p1) => {
+    hit('CLI_SECRET');
+    return `${p1}[REDACTED:BASIC_AUTH]`;
+  });
+  s = s.replace(/(\b(?:mysql|mysqldump|mariadb)\b[^\r\n]*?\s-p)(?!\[REDACTED|\s)([^\s'"`]+)/g, (_, p1) => {
+    hit('CLI_SECRET');
+    return `${p1}[REDACTED:DB_PASSWORD]`;
+  });
+  s = s.replace(/(\bredis-cli\b[^\r\n]*?\s-a\s+["']?)(?!\[REDACTED)([^\s'"`]+)/g, (_, p1) => {
+    hit('CLI_SECRET');
+    return `${p1}[REDACTED:REDIS_PASSWORD]`;
+  });
+  s = s.replace(/(\b(?:docker|podman|helm)\s+login\b[^\r\n]*?\s(?:-p|--password)\s+["']?)(?!\[REDACTED)([^\s'"`]+)/g, (_, p1) => {
+    hit('CLI_SECRET');
+    return `${p1}[REDACTED:REGISTRY_PASSWORD]`;
+  });
+  // Shell fallback defaults `${SECRET_VAR:-actualSecret}`
+  s = s.replace(
+    /(\$\{[A-Za-z0-9_]*(?:PASSWORD|PASSWD|PWD|SECRET|TOKEN|API_KEY|PRIVATE_KEY)[A-Za-z0-9_]*:-)(?!\[REDACTED)([^}\s]+)(\})/gi,
+    (_, p1, _v, p3) => {
+      hit('CREDENTIAL');
+      return `${p1}[REDACTED:DEFAULT_SECRET]${p3}`;
+    },
+  );
+
+  // 8. Generic Key-Value Credential Assignments (English + Chinese: .env, JSON, YAML, TOML, Code, Prose)
+  // 8a. Quoted values: `password = "xxx"`, `"clientSecret": 'xxx'`, `密码: "xxx"`
+  const kvKeyPattern =
+    '(?:[A-Za-z0-9_.-]{0,40}?(?:password|passwd|pwd|passphrase|secret|secret[_-]?key|api[_-]?key|apikey|access[_-]?key[_-]?secret|secret[_-]?access[_-]?key|private[_-]?key|client[_-]?secret|app[_-]?secret|jwt[_-]?secret|signing[_-]?secret|webhook[_-]?secret|encryption[_-]?key|master[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|ingest[_-]?token|session[_-]?token|bot[_-]?token)|初始密码|登录密码|数据库密码|管理员密码|新密码|原密码|密码|口令|密钥|秘钥|私钥|访问令牌)';
+
+  const quotedKvRe = new RegExp(
+    `((?:^|[^A-Za-z0-9_])["']?(${kvKeyPattern})["']?\\s*(?:[:=：]|=>)\\s*)(["'\`])(?!\\[REDACTED)([^"'\\r\\n\`]{3,256})\\3`,
+    'gim',
+  );
+  s = s.replace(quotedKvRe, (full, prefix, keyName, quote, val) => {
+    if (shouldSkipKvCandidate(keyName, val, true)) return full;
+    hit('CREDENTIAL');
+    return `${prefix}${quote}[REDACTED:CREDENTIAL]${quote}`;
+  });
+
+  // 8b. Unquoted values: `.env` `DB_PASSWORD=xxx`, YAML `password: xxx`, Chinese `密码：Abc12345` / `密码是 123456`
+  const unquotedKvRe = new RegExp(
+    `((?:^|[\\s,;({\\[，。；：、！？（）【】《》])(${kvKeyPattern})(?:\\s*(?:[:=：])|\\s+(?:是|为)\\s+)\\s*)(?!["'\`\\[\\{]|\\[REDACTED)([^\\s"',;)}\\]，。；、！？（）【】\\r\\n]{3,180})`,
+    'gim',
+  );
+  s = s.replace(unquotedKvRe, (full, prefix, keyName, val) => {
+    if (shouldSkipKvCandidate(keyName, val, false)) return full;
+    hit('CREDENTIAL');
+    return `${prefix}[REDACTED:CREDENTIAL]`;
+  });
+
+  // 9. Personal Identifiable Information (PII) & Infrastructure Hosts
+  // 9a. Chinese 18-digit Resident ID Card
+  s = s.replace(
+    /(?<![\dA-Za-z_.-])([1-8]\d{5})(?:19\d{2}|20[0-2]\d)(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![\dA-Za-z_.-])/g,
+    (_, area) => {
+      hit('PII_ID_CARD');
+      return `${area}********[REDACTED:ID_CARD]`;
+    },
+  );
+
+  // 9b. Bank / Credit Card Numbers (16-19 digits starting with 3/4/5/6 verified by Luhn checksum)
+  s = s.replace(/(?<![\dA-Za-z_.-])([3-6]\d{15,18})(?![\dA-Za-z_.-])/g, (full, digits) => {
+    if (!passesLuhnCheck(digits)) return full;
+    hit('PII_BANK_CARD');
+    return `${digits.slice(0, 4)}********${digits.slice(-4)}`;
+  });
+
+  // 9c. Chinese Mainland 11-digit Mobile Phone (3 + 4 + 4 = 11 digits)
+  s = s.replace(
+    /(?<![\dA-Za-z_./:-])(?:\+?86[-\s]?)?(1(?:3\d|4[5-9]|5[0-35-9]|6[2567]|7[0-8]|8\d|9[0-35-9]))\d{4}(\d{4})(?![\dA-Za-z_.-])/g,
+    (_, p1, p2) => {
+      hit('PII_PHONE');
+      return `${p1}****${p2}`;
+    },
+  );
+
+  // 9d. Email Addresses (preserving first char + domain, skipping technical placeholders & @2x.png asset names)
+  s = s.replace(
+    /(?<![A-Za-z0-9._%+-])([A-Za-z0-9])[A-Za-z0-9._%+-]{1,63}@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.([A-Za-z]{2,12}))\b/g,
+    (full, firstChar, domain, tld) => {
+      const domLow = domain.toLowerCase();
+      if (SAFE_EMAIL_DOMAINS.has(domLow) || ASSET_EXT_SET.has(tld.toLowerCase())) return full;
+      hit('PII_EMAIL');
+      return `${firstChar}***@${domain}`;
+    },
+  );
+
+  // 9e. SSH user@IPv4 & Private/Sensitive Server IPv4
+  s = s.replace(
+    /\b([a-zA-Z_][a-zA-Z0-9_.-]{0,30}@)(?!127\.0\.0\.1\b|0\.0\.0\.0\b)((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})\b/g,
+    (_, userAt) => {
+      hit('INFRA_IP');
+      return `${userAt}[REDACTED:SSH_IP]`;
+    },
+  );
+  // Public IPv4 attached to sensitive DB / SSH / Admin ports
+  s = s.replace(
+    /(?<![\d.vV])(?!127\.0\.0\.1\b|0\.0\.0\.0\b)((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]\d?)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})(:(?:22|3306|5432|6379|27017|9200|5672|1433|1521|3389)\b)/g,
+    (_, _ip, portPart) => {
+      hit('INFRA_IP');
+      return `[REDACTED:SERVER_IP]${portPart}`;
+    },
+  );
+  // Internal / Private IPv4 (10.x.x.x, 172.16-31.x.x, 192.168.x.x; skip common Tailscale/local web dev? Keep first 2 octets for readability)
+  s = s.replace(
+    /(?<![\d.vV/])(10\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.*])/g,
+    (_, netPrefix) => {
+      hit('INFRA_IP');
+      return `${netPrefix}.*.*`;
+    },
+  );
+
+  return { text: s, count, categories: [...cats] };
+}
+
+const CORRECTION_CUE_RE =
+  /^(?:不对|错了|不是这个意思|不是这样|别改|不要改|回退|还原|撤销|重新|重来|还是报错|还是不行|没生效|没有生效|漏了|改坏了|挂了|失败了|为什么没|怎么还是|wrong|no,\s|not what i|revert|undo|still failing|still broken|didn't work|does not work)/i;
+const CORRECTION_INLINE_RE =
+  /(?:你改错了|理解错了|别动这个|不要动|回退刚才|重新修|还是有报错|依然报错|并没有解决|没有修好)/i;
+
+function detectIsCorrectionTurn(promptText, prevEndMs, curStartMs) {
+  const p = String(promptText || '').trim();
+  if (!p) return false;
+  if (CORRECTION_CUE_RE.test(p)) return true;
+  const gapSec = prevEndMs && curStartMs && curStartMs >= prevEndMs ? (curStartMs - prevEndMs) / 1000 : 999999;
+  if (gapSec <= 300 && p.length <= 260 && CORRECTION_INLINE_RE.test(p)) return true;
+  return false;
+}
+
 function agentPrefix(agent) {
   const map = {
     codex: 'cod',
@@ -705,6 +1079,7 @@ function agentPrefix(agent) {
 
 let activeEndCn = '';
 let turnFilterStats = { outOfRange: 0, sealed: 0, minDate: '', maxDate: '' };
+let totalRedactedHits = 0;
 
 function resetTurnFilterStats() {
   turnFilterStats = { outOfRange: 0, sealed: 0, minDate: '', maxDate: '' };
@@ -715,9 +1090,15 @@ function buildTurnRecords(rawTurns, meta, startCn, sealedWeeks, weeksMap, seenTu
   const curWk = currentIsoWeek();
   const pref = agentPrefix(meta.agent);
   const shortSid = meta.shortId || shortHash(meta.sessionId);
+  let prevEndMs = 0;
 
   rawTurns.forEach((t, idx) => {
     if (!t.time) return;
+    const startMs = Date.parse(t.time.replace(' ', 'T') + '+08:00');
+    const endMs = Date.parse((t.endTime || t.time).replace(' ', 'T') + '+08:00');
+    const isCorrection = idx > 0 && detectIsCorrectionTurn(t.prompt, prevEndMs, startMs);
+    if (Number.isFinite(endMs)) prevEndMs = endMs;
+
     const dStr = t.time.slice(0, 10);
     if (dStr) {
       if (!turnFilterStats.minDate || dStr < turnFilterStats.minDate) turnFilterStats.minDate = dStr;
@@ -745,15 +1126,23 @@ function buildTurnRecords(rawTurns, meta, startCn, sealedWeeks, weeksMap, seenTu
     });
 
     const qa = parseQuestionReply(t.prompt);
-    const displayPrompt = qa ? qa.full : t.prompt;
-    const qaShort = qa ? qa.shortAns : null;
+    const rawDisplayPrompt = qa ? qa.full : t.prompt;
+    const qaShortRaw = qa ? qa.shortAns : null;
     const outs = (t.outputs || []).filter((o) => o && o.trim());
-    let finalOut = outs[outs.length - 1] || '';
-    if (outs.length >= 2 && finalOut.length < 180) {
-      finalOut = `${outs[outs.length - 2]}\n\n---\n\n${finalOut}`;
+    let rawFinalOut = outs[outs.length - 1] || '';
+    if (outs.length >= 2 && rawFinalOut.length < 180) {
+      rawFinalOut = `${outs[outs.length - 2]}\n\n---\n\n${rawFinalOut}`;
     }
-    const startMs = Date.parse(t.time.replace(' ', 'T') + '+08:00');
-    const endMs = Date.parse((t.endTime || t.time).replace(' ', 'T') + '+08:00');
+
+    // Client-side pre-upload secret & PII redaction (plaintext secrets NEVER leave local machine!)
+    const redP = redactSensitiveText(rawDisplayPrompt);
+    const redO = redactSensitiveText(rawFinalOut.slice(0, 14000));
+    const redQa = qaShortRaw ? redactSensitiveText(qaShortRaw).text : null;
+    const displayPrompt = redP.text;
+    const finalOut = redO.text;
+    const redactedCount = redP.count + redO.count;
+    totalRedactedHits += redactedCount;
+
     const durSec = Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, Math.floor((endMs - startMs) / 1000)) : 0;
 
     const isRoutine =
@@ -761,7 +1150,7 @@ function buildTurnRecords(rawTurns, meta, startCn, sealedWeeks, weeksMap, seenTu
       (displayPrompt.length < 42 && MINOR_PREFIXES.some((p) => displayPrompt.toLowerCase().startsWith(p))) ||
       (displayPrompt.length < 28 && durSec < 240);
     const isMajor = !isRoutine && (durSec >= 480 || (t.toolCalls || 0) >= 12 || finalOut.length >= 3500 || displayPrompt.length >= 120);
-    const title = makeTitle(displayPrompt, qaShort);
+    const title = makeTitle(displayPrompt, redQa);
 
     out.push({
       id: turnId,
@@ -776,14 +1165,17 @@ function buildTurnRecords(rawTurns, meta, startCn, sealedWeeks, weeksMap, seenTu
       duration_sec: durSec,
       importance: isMajor ? 'major' : 'minor',
       is_raw_prompt_nav: !qa && displayPrompt.replace(/\s+/g, ' ').length < 100,
-      outline_text: makeOutline(displayPrompt, qaShort),
+      outline_text: makeOutline(displayPrompt, redQa),
       title,
       prompt: displayPrompt,
-      output: finalOut.slice(0, 14000),
+      output: finalOut,
       prompt_chars: displayPrompt.length,
       output_chars: finalOut.length,
       tool_calls: t.toolCalls || 0,
       work_type: classifyWorkType(displayPrompt, title),
+      turn_index: idx,
+      is_correction: isCorrection ? 1 : 0,
+      redacted_count: redactedCount,
     });
   });
 
@@ -2172,9 +2564,13 @@ function collectOrca(candidates, ctx) {
 
       const durSec = Math.max(60, Math.floor((endMs - startMs) / 1000));
       const durMin = Math.round((durSec / 60) * 10) / 10;
-      const title = String(d.task_title || d.display_name || d.task_id || '').trim();
-      const spec = String(d.spec || '').trim();
-      const res = String(d.task_result || d.progress_note || '').trim();
+      const redTitle = redactSensitiveText(String(d.task_title || d.display_name || d.task_id || '').trim());
+      const redSpec = redactSensitiveText(String(d.spec || '').trim().slice(0, 5000));
+      const redRes = redactSensitiveText(String(d.task_result || d.progress_note || '').trim().slice(0, 8000));
+      totalRedactedHits += redTitle.count + redSpec.count + redRes.count;
+      const title = redTitle.text;
+      const spec = redSpec.text;
+      const res = redRes.text;
       const status = String(d.dispatch_status || d.task_status || 'completed');
       const runPath = runPathMap.get(String(d.run_id)) || '';
       if (!ctx.matchesCwd(runPath)) continue;
@@ -2206,8 +2602,8 @@ function collectOrca(candidates, ctx) {
         title,
         status,
         assignee_handle: String(d.assignee_handle || 'antigravity'),
-        prompt: spec.slice(0, 5000),
-        output: res.slice(0, 8000),
+        prompt: spec,
+        output: res,
         prompt_chars: spec.length,
         output_chars: res.length,
         verdict,
@@ -2244,7 +2640,9 @@ function collectOrca(candidates, ctx) {
             rec = {};
           }
           const durSec = Math.max(0, Math.floor((endMs - startMs) / 1000));
-          const reqText = String(rec.request || '').trim();
+          const reqRed = redactSensitiveText(String(rec.request || '').trim().slice(0, 220));
+          totalRedactedHits += reqRed.count;
+          const reqText = reqRed.text;
           const botPath = String(rec.cwd || rec.workspace || rec.workspacePath || '');
           if (ctx.cwdPrefix && !ctx.matchesCwd(botPath)) continue;
           botRequests.push({
@@ -3155,6 +3553,15 @@ async function main() {
   console.log(
     `\n📦 汇总结果（${sinceDate} ~ ${untilDate}）：项目 ${payload.projects.length} 个 | 待上传新对话 ${ctx.turnsToPush.length} 轮 (${agentSummary || '无新增'}) | Orca ${orca.dispatches.length} 条 | Bot ${orca.botRequests.length} 条 | 跳过未变更会话 ${ctx.skippedUnchanged} 个`,
   );
+  if (totalRedactedHits > 0) {
+    console.log(`🛡️ 隐私脱敏保护：已在本地自动拦截并掩码 ${totalRedactedHits} 处密钥 / 密码 / 令牌 / 个人隐私信息（明文绝不离机）。`);
+  }
+
+  if (opts.dumpJson) {
+    fs.mkdirSync(path.dirname(path.resolve(opts.dumpJson)), { recursive: true });
+    fs.writeFileSync(path.resolve(opts.dumpJson), JSON.stringify(payload), 'utf8');
+    console.log(`💾 已导出脱敏采集快照至 ${path.resolve(opts.dumpJson)}`);
+  }
 
   if (opts.dryRun || !pushUrl) {
     console.log('🧪 --dry-run 模式，未实际发送请求。');
@@ -3169,7 +3576,7 @@ async function main() {
     orca.botRequests.length === 0
   ) {
     console.log(
-      '✨ 所选范围内没有新的未推送数据，已跳过上传。如需扩大时间范围可加 --since YYYY-MM-DD，如需强制重新推送已推记录请加 --force。',
+      '✨ 所选范围内没有新的未推送数据（新增 0 轮对话），已跳过重复上传。如需扩大时间范围可加 --since YYYY-MM-DD，如需强制重新推送已推记录请加 --force。',
     );
     return;
   }
@@ -3203,15 +3610,311 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  const code = err?.code || err?.cause?.code || '';
-  const causeMsg = err?.cause?.message ? ` (${err.cause.message})` : '';
-  console.error(`❌ 同步异常: ${err instanceof Error ? err.message : err}${causeMsg}${code ? ` [${code}]` : ''}`);
-  if (['ECONNREFUSED', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND'].includes(code)) {
-    console.error('💡 排查建议：');
-    console.error('   1) 请在浏览器打开服务器地址 + /api/health 确认网络可达（如 Tailscale/局域网是否连通）；');
-    console.error('   2) 若刚刚在升级/重启服务端，请等待 3 秒后重试；');
-    console.error('   3) 同局域网可直接把 URL 中的 IP 换成服务端局域网 IP 再试。');
+// ---------------------------------------------------------------------------
+// Subcommands: `insights` (pending / pull / push) & `install-skill`
+// Supports BOTH Server Admin Batch Run (--scope team) & Personal Self-Coach (--scope self)
+// ---------------------------------------------------------------------------
+
+function parseSubcommandFlags(argv) {
+  const flags = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const key = a.slice(2);
+      const next = argv[i + 1];
+      if (next && !next.startsWith('--')) {
+        flags[key] = next;
+        i += 1;
+      } else {
+        flags[key] = 'true';
+      }
+    }
   }
+  return flags;
+}
+
+async function resolveApiEndpoint(baseEndpointPath, cliUrl) {
+  const rawUrl = await resolveIngestUrl(cliUrl || process.env.MY_AI_LIFE_URL || '', { persist: false });
+  const u = new URL(rawUrl);
+  const token = u.searchParams.get('token') || process.env.MY_AI_LIFE_TOKEN || '';
+  if (!token) {
+    throw new Error('URL 中缺少 ?token=mal_xxx 授权参数');
+  }
+  // Support subpath deployments (e.g. /ai-life/api/ingest/push -> /ai-life/api/insights/...)
+  const idx = u.pathname.indexOf('/api/');
+  const prefix = idx > 0 ? u.pathname.slice(0, idx) : '';
+  const target = new URL(u.origin);
+  target.pathname = `${prefix}${baseEndpointPath}`;
+  target.searchParams.set('token', token);
+  return target;
+}
+
+function buildCoachSkillMarkdown(scriptAbsPath) {
+  return `---
+name: my-ai-life-coach
+description: 分析 My AI Life 中的个人或团队多智能体研发对话记录、高摩擦纠偏链与提示词质量，生成结构化提示词重构对比卡、工作流处方、AGENTS.md 规则建议、优秀提示词草稿及团队擂台评估并回写系统展示。当用户提到复盘提示词、AI 教练诊断、工作流优化建议、提炼优秀提示词或批量跑团队 AI 擂台分析时使用。
+---
+
+# My AI Life 智能教练与工作流诊断 Skill
+
+本 Skill 通过本机已配置的零依赖客户端 \`${scriptAbsPath}\` 与 My AI Life 服务端「智能教练开放协议（Insights Protocol）」交互，**支持个人自助深度复盘（\`--scope self\`）与服务器管理员全员批量评估（\`--scope team\`）**。
+
+## 标准三步工作流
+
+### 第一步：先同步最新本机对话（可选，若在开发者本机运行）
+\`\`\`bash
+node "${scriptAbsPath}" --yes
+\`\`\`
+
+### 第二步：查询待分析周期并拉取未截断证据包（Evidence Pack）
+1. **查看待分析列表（增量按 \`sourceHash\` 判重）**：
+   - 个人自助模式：
+     \`\`\`bash
+     node "${scriptAbsPath}" insights pending --scope self --period-type week --lookback-days 14
+     \`\`\`
+   - 管理员服务器全员批量模式（需管理员 Token）：
+     \`\`\`bash
+     node "${scriptAbsPath}" insights pending --scope team --period-type week --lookback-days 14
+     \`\`\`
+2. **拉取指定周期（及指定用户）的完整高信噪比证据包到临时 JSON 文件**：
+   \`\`\`bash
+   node "${scriptAbsPath}" insights pull --period-type week --period-key <YYYY-Www> [--user-id <usr_xxx>] --out /tmp/mal-evidence.json
+   \`\`\`
+
+### 第三步：精读证据包并回写结构化洞察 JSON
+读取 \`/tmp/mal-evidence.json\` 中的：
+- \`frictionChains\`（未截断的多轮纠偏摩擦链：重点看首轮 \`originalPrompt\` 为何导致后续返工/报错/打断）；
+- \`oneShotWins\`（一次成型的高杠杆标杆回合：用于提炼候选优秀提示词草稿 \`draftPromptCases\`）；
+- \`routingAnomalies\` & \`repeatedPromptPatterns\` & \`metrics.redactedSecretsCount\`（用于生成工作流选型建议、\`AGENTS.md\` / \`SKILL.md\` 规则沉淀及隐私习惯提醒）。
+
+将分析结果按以下 JSON 结构写入 \`/tmp/mal-insights-report.json\`，再执行推送回写：
+
+\`\`\`json
+{
+  "periodType": "week",
+  "periodKey": "2026-W52",
+  "userId": "usr_xxx",
+  "ruleVersion": "v1.0",
+  "sourceHash": "<与 evidence-pack 中一致的 sourceHash>",
+  "cards": [
+    {
+      "category": "prompt_rewrite",
+      "severity": "high",
+      "title": "明确改动文件边界与前置测试命令可省去 3 轮返修",
+      "summary": "原指令仅描述现象未限定模块与验证方式，导致 Agent 误改共享层引发回归。",
+      "repo": "my-app",
+      "anchorTurnId": "<来自 frictionChains 的首轮 turn.id>",
+      "originalPrompt": "<原指令>",
+      "suggestedPrompt": "<重构后可直接复用的高确定性黄金 Prompt>",
+      "actions": ["涉及跨模块修复时显式列出允许修改的目录与禁止触碰的契约", "在 Prompt 末尾附上单测验证命令"]
+    },
+    {
+      "category": "workflow",
+      "severity": "medium",
+      "title": "超过 25 轮的长会话及时切新会话降本提速",
+      "summary": "检测到长会话上下文膨胀，建议在方案对齐后新开施工会话。"
+    },
+    {
+      "category": "skill_rule",
+      "severity": "praise",
+      "title": "建议固化到项目 AGENTS.md 的高频工程约束",
+      "summary": "你在多个会话中重复强调了相同的测试与分层要求，建议直接写入 AGENTS.md：",
+      "repo": "my-app",
+      "ruleSnippet": "## Testing & Layering Rules\\n- Always run \`pnpm typecheck && pnpm test\` before finishing.\\n- Never auto-copy originalPrompt into improvedPrompt."
+    }
+  ],
+  "draftPromptCases": [
+    {
+      "repo": "my-app",
+      "isoWeek": "2026-W52",
+      "anchorId": "<来自 oneShotWins 或成功修正链的 turn.id>",
+      "time": "2026-12-28 14:30",
+      "tags": ["架构设计和优化", "Codex"],
+      "title": "端到端模块化重构与自动化契约测试闭环",
+      "summary": "一次指令清晰定义数据迁移、接口幂等与集成验收标准。",
+      "highlights": ["明确边界不破坏存量表结构", "内置自验证闭环"],
+      "originalPrompt": "<原始提示词>",
+      "outcome": "一次性通过全套集成测试，零返工。",
+      "improvedPrompt": "<提炼去业务耦合后的通用黄金模板>"
+    }
+  ],
+  "arenaReport": {
+    "dimensions": [
+      { "key": "clarity", "label": "指令清晰度", "score": 8.8, "weight": 0.35, "note": "边界与验收明确" },
+      { "key": "orchestration", "label": "多智能体编排力", "score": 8.5, "weight": 0.35, "note": "合理分工直修与派单" },
+      { "key": "delivery", "label": "工程闭环质量", "score": 9.0, "weight": 0.30, "note": "测试验证习惯扎实" }
+    ],
+    "bonusScore": 0.2,
+    "totalScore": 8.9,
+    "tier": "A",
+    "publicHighlight": "多项目并行推进稳健，高复杂度任务拆解清晰。",
+    "privateCoaching": "本周整体一次成型率良好；针对上面锚定的 2 条返修链补充前置测试约束后可稳步冲击 S 级。"
+  }
+}
+\`\`\`
+
+推送回写命令：
+\`\`\`bash
+node "${scriptAbsPath}" insights push --file /tmp/mal-insights-report.json
+\`\`\`
+> 注：普通成员调用时系统会自动将 \`cards\` 与 \`draftPromptCases\` 写入个人空间（若为管理员调用则可同时更新全员 \`arenaReport\` 擂台榜单与 \`periodSummary\`）。
+`;
+}
+
+async function runInsightsCli(subArgs) {
+  const action = subArgs[0] || 'pending';
+  const flags = parseSubcommandFlags(subArgs.slice(1));
+
+  if (action === 'pending') {
+    const ep = await resolveApiEndpoint('/api/insights/pending', flags.url);
+    ep.searchParams.set('scope', flags.scope || 'self');
+    ep.searchParams.set('period_type', flags['period-type'] || 'week');
+    if (flags['period-key']) ep.searchParams.set('period_key', flags['period-key']);
+    if (flags['lookback-days']) ep.searchParams.set('lookback_days', flags['lookback-days']);
+    if (flags['rule-version']) ep.searchParams.set('rule_version', flags['rule-version']);
+    if (flags.force) ep.searchParams.set('force', '1');
+
+    const res = await requestJson(ep, { method: 'GET', timeoutMs: 30_000 });
+    if (!res.ok) {
+      console.error(`❌ 获取待分析列表失败 (${res.status}): ${res.data?.error || JSON.stringify(res.data)}`);
+      process.exit(1);
+    }
+    if (flags.out) {
+      fs.writeFileSync(path.resolve(flags.out), JSON.stringify(res.data, null, 2), 'utf8');
+      console.log(`✅ 已写入待分析队列 (${res.data.items?.length || 0} 项) 至 ${path.resolve(flags.out)}`);
+    } else {
+      console.log(JSON.stringify(res.data, null, 2));
+    }
+    return;
+  }
+
+  if (action === 'pull') {
+    const periodType = flags['period-type'] || 'week';
+    const periodKey = flags['period-key'] || currentIsoWeek();
+    const ep = await resolveApiEndpoint('/api/insights/evidence-pack', flags.url);
+    ep.searchParams.set('period_type', periodType);
+    ep.searchParams.set('period_key', periodKey);
+    if (flags['user-id']) ep.searchParams.set('user_id', flags['user-id']);
+
+    const res = await requestJson(ep, { method: 'GET', timeoutMs: 60_000 });
+    if (!res.ok) {
+      console.error(`❌ 拉取证据包失败 (${res.status}): ${res.data?.error || JSON.stringify(res.data)}`);
+      process.exit(1);
+    }
+    if (flags.out) {
+      const outPath = path.resolve(flags.out);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, JSON.stringify(res.data, null, 2), 'utf8');
+      console.log(
+        `✅ 已拉取证据包 (${res.data.user?.displayName || ''} · ${periodType} ${periodKey} · 摩擦链 ${res.data.frictionChains?.length || 0} 组 / 标杆回合 ${res.data.oneShotWins?.length || 0} 条) -> ${outPath}`,
+      );
+    } else {
+      console.log(JSON.stringify(res.data, null, 2));
+    }
+    return;
+  }
+
+  if (action === 'push') {
+    let rawJson = '';
+    if (flags.file) {
+      rawJson = fs.readFileSync(path.resolve(flags.file), 'utf8');
+    } else if (!process.stdin.isTTY) {
+      const chunks = [];
+      for await (const c of process.stdin) chunks.push(c);
+      rawJson = Buffer.concat(chunks).toString('utf8');
+    } else {
+      console.error('❌ 请通过 --file <report.json> 指定要推送的诊断结果 JSON 文件');
+      process.exit(1);
+    }
+    const body = JSON.parse(rawJson);
+    const ep = await resolveApiEndpoint('/api/insights/submit', flags.url);
+    const res = await requestJson(ep, { method: 'POST', body, timeoutMs: 60_000 });
+    if (!res.ok) {
+      console.error(`❌ 回写诊断结果失败 (${res.status}): ${res.data?.error || JSON.stringify(res.data)}`);
+      process.exit(1);
+    }
+    console.log(`✅ 诊断结果已回写系统：新增/更新诊疗卡 ${res.data.upsertedCards || 0} 张 · 草稿提示词 ${res.data.createdDrafts || 0} 条${res.data.arenaUpdated ? ' · 已同步更新擂台报告' : ''}`);
+    return;
+  }
+
+  console.error(`❌ 未知 insights 子命令: ${action}（支持: pending | pull | push）`);
   process.exit(1);
-});
+}
+
+function runInstallSkillCli(subArgs) {
+  const flags = parseSubcommandFlags(subArgs);
+  const scriptAbsPath = path.resolve(fileURLToPath(import.meta.url));
+  const md = buildCoachSkillMarkdown(scriptAbsPath);
+  const candidates = [
+    { name: 'Codex', dir: path.join(HOME, '.codex', 'skills') },
+    { name: 'Claude Code', dir: path.join(HOME, '.claude', 'skills') },
+    { name: 'Agents Universal', dir: path.join(HOME, '.agents', 'skills') },
+    { name: 'Antigravity', dir: path.join(HOME, '.gemini', 'config', 'skills') },
+  ];
+
+  const installed = [];
+  for (const c of candidates) {
+    const parentRoot = path.dirname(c.dir);
+    if (flags.all === 'true' || fs.existsSync(parentRoot)) {
+      const targetFile = path.join(c.dir, 'my-ai-life-coach', 'SKILL.md');
+      try {
+        fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+        fs.writeFileSync(targetFile, md, 'utf8');
+        installed.push({ name: c.name, path: targetFile });
+      } catch {
+        // ignore unwritable dir
+      }
+    }
+  }
+
+  if (!installed.length) {
+    const fallbackFile = path.join(HOME, '.agents', 'skills', 'my-ai-life-coach', 'SKILL.md');
+    fs.mkdirSync(path.dirname(fallbackFile), { recursive: true });
+    fs.writeFileSync(fallbackFile, md, 'utf8');
+    installed.push({ name: 'Agents Universal', path: fallbackFile });
+  }
+
+  console.log('🤖 已成功安装 My AI Life 智能教练 Skill (my-ai-life-coach)：');
+  for (const it of installed) {
+    console.log(`   ✅ ${it.name.padEnd(18)} → ${it.path}`);
+  }
+  console.log('\n💡 现在你可以直接在 Codex / Claude Code / Antigravity 中输入：');
+  console.log('   「使用 my-ai-life-coach 分析我本周的开发记录并把优化建议推回系统」');
+}
+
+async function cliEntry() {
+  const argv = process.argv.slice(2);
+  if (argv[0] === 'insights') {
+    await runInsightsCli(argv.slice(1));
+    return;
+  }
+  if (argv[0] === 'install-skill') {
+    runInstallSkillCli(argv.slice(1));
+    return;
+  }
+  await main();
+}
+
+const isMainModule = (() => {
+  try {
+    if (!process.argv[1]) return false;
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return Boolean(process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url)));
+  }
+})();
+
+if (isMainModule) {
+  cliEntry().catch((err) => {
+    const code = err?.code || err?.cause?.code || '';
+    const causeMsg = err?.cause?.message ? ` (${err.cause.message})` : '';
+    console.error(`❌ 执行异常: ${err instanceof Error ? err.message : err}${causeMsg}${code ? ` [${code}]` : ''}`);
+    if (['ECONNREFUSED', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND'].includes(code)) {
+      console.error('💡 排查建议：');
+      console.error('   1) 请在浏览器打开服务器地址 + /api/health 确认网络可达（如 Tailscale/局域网是否连通）；');
+      console.error('   2) 若刚刚在升级/重启服务端，请等待 3 秒后重试；');
+      console.error('   3) 同局域网可直接把 URL 中的 IP 换成服务端局域网 IP 再试。');
+    }
+    process.exit(1);
+  });
+}

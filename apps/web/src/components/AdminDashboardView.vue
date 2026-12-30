@@ -15,8 +15,20 @@
             {{ syncing ? '正在增量刷新...' : '增量刷新本机数据' }}
           </button>
           <button class="btn" :disabled="syncing" @click="runLocalSync(true)">全量重建本机索引</button>
+          <button class="btn" :disabled="sanitizing" title="对存量数据库所有会话与提示词执行一次全量密钥与隐私脱敏扫描" @click="runSanitizeSecrets">
+            🛡️ {{ sanitizing ? '正在脱敏巡检...' : '全库隐私脱敏巡检' }}
+          </button>
           <button class="btn" @click="loadDashboard">刷新统计面板</button>
         </div>
+      </div>
+
+      <div style="margin-top:10px;padding:8px 12px;background:#f8fafc;border:1px solid var(--border);border-radius:8px;font-size:12px;color:var(--muted);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <span>
+          🛡️ <strong>三层隐私防线已启用：</strong>客户端离机前自动脱敏 + 服务端入库二次兜底 + 存量库巡检清洗（覆盖 9 大类 API Key、数据库密码、JWT、私钥块、飞书/钉钉/企微密钥及手机号/身份证/银行卡/邮箱/内网 IP）。
+        </span>
+        <button class="btn btn-sm" @click="tutorialCollapsed = !tutorialCollapsed">
+          📖 {{ tutorialCollapsed ? '展开 CLI & Skill 使用教程' : '收起下方教程' }}
+        </button>
       </div>
 
       <div v-if="dash?.recentSyncRuns?.length" class="tbl-wrap" style="margin-top:12px;">
@@ -39,6 +51,196 @@
             </tr>
           </tbody>
         </table>
+      </div>
+    </div>
+
+    <!-- Interactive CLI & AI Coach Skill Tutorial Panel -->
+    <div v-if="!tutorialCollapsed" class="panel" style="border-top:4px solid #7c3aed;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+        <div>
+          <h2 style="margin:0;font-size:16.5px;font-weight:800;">📖 CLI 客户端与 AI 教练 Skill 实战使用教程</h2>
+          <p style="margin:3px 0 0;font-size:12.5px;color:var(--muted);">
+            涵盖「服务器管理员批量跑全员擂台 & 诊疗」「团队成员自助上传与个人 AI 教练」「CLI 参数速查」与「自定义 Agent 回写协议」。
+          </p>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <label class="toggle-lbl" style="font-size:12px;" title="勾选后下方命令会自动填入你当前管理员账号的真实 Token，可直接复制执行">
+            <input v-model="showRealAdminToken" type="checkbox" />
+            🔑 在命令中填入当前管理员真实 Token
+          </label>
+          <button class="btn btn-sm" @click="tutorialCollapsed = true">▲ 收起教程</button>
+        </div>
+      </div>
+
+      <!-- Tutorial Tabs -->
+      <div class="main-tabs" style="margin-bottom:14px;">
+        <button class="main-tab" :class="{ active: tutorialTab === 'team_batch' }" @click="tutorialTab = 'team_batch'">
+          🤖 1. 服务器全员批量评估（管理员）
+        </button>
+        <button class="main-tab" :class="{ active: tutorialTab === 'member_guide' }" @click="tutorialTab = 'member_guide'">
+          👤 2. 成员同步 & 个人自评教程（可转发）
+        </button>
+        <button class="main-tab" :class="{ active: tutorialTab === 'cli_ref' }" @click="tutorialTab = 'cli_ref'">
+          ⌨️ 3. CLI 全参数与环境变量速查
+        </button>
+        <button class="main-tab" :class="{ active: tutorialTab === 'json_schema' }" @click="tutorialTab = 'json_schema'">
+          📐 4. Insights 回写 JSON 协议规范
+        </button>
+      </div>
+
+      <!-- Tab 1: Server Admin Batch Coaching & Arena -->
+      <div v-if="tutorialTab === 'team_batch'" style="display:flex;flex-direction:column;gap:12px;font-size:13px;">
+        <div class="callout callout-purple" style="margin:0;">
+          <strong>🎯 核心工作流说明：</strong>系统本身不绑定大模型 API Key，而是通过 <code>sync-agent.mjs insights</code> 开放协议与 <code>my-ai-life-coach</code> Skill，由服务器上的任意 Coding Agent（Codex / Claude Code / Antigravity 等）按 <code>sourceHash</code> 增量拉取全员未截断的「高摩擦纠偏链 + 标杆回合」，一次性生成<strong>① AI Native 擂台榜单</strong>、<strong>② 每人私密结构化诊疗卡</strong>与<strong>③ AI 提炼优秀提示词草稿</strong>。
+        </div>
+
+        <div class="msg-box output-box">
+          <div class="msg-head">
+            <span>步骤 1：在服务器初始化管理员连接并安装 <code>my-ai-life-coach</code> Skill（仅首次执行一次）</span>
+            <button class="btn btn-sm btn-primary" @click="copyCmd(cmdAdminInit, '已复制服务器初始化与 Skill 安装命令')">📋 复制命令</button>
+          </div>
+          <pre class="md-pre" style="background:#0f172a;color:#e2e8f0;margin:0;padding:10px 14px;font-size:12px;">{{ cmdAdminInit }}</pre>
+        </div>
+
+        <div class="msg-box gold-box">
+          <div class="msg-head">
+            <span>步骤 2（推荐）：直接唤醒服务器上的 Agent 一句话自动跑完全员评估（支持日 day / 周 week / 月 month）</span>
+            <div class="msg-actions">
+              <button class="btn btn-sm" @click="copyCmd(promptTeamBatchCoach, '已复制 Agent 批量评估提示词')">📋 复制提示词</button>
+              <button class="btn btn-sm btn-primary" @click="copyCmd(cmdHeadlessBatchExample, '已复制 Headless 命令行一键执行示例')">⌨️ 复制 Headless 命令</button>
+            </div>
+          </div>
+          <pre class="md-pre" style="background:#0f172a;color:#e2e8f0;margin:0;padding:10px 14px;font-size:12px;white-space:pre-wrap;">{{ cmdHeadlessBatchExample }}</pre>
+        </div>
+
+        <div class="msg-box output-box">
+          <div class="msg-head">
+            <span>步骤 3（底层分步 CLI）：供自定义 Shell 批处理脚本或 Cron 定时任务精细编排</span>
+            <button class="btn btn-sm" @click="copyCmd(cmdAdminStepByStep, '已复制分步 CLI 命令')">📋 复制分步命令</button>
+          </div>
+          <pre class="md-pre" style="background:#0f172a;color:#e2e8f0;margin:0;padding:10px 14px;font-size:12px;">{{ cmdAdminStepByStep }}</pre>
+        </div>
+
+        <div class="msg-box spec-box">
+          <div class="msg-head">
+            <span>步骤 4（可选）：服务器 Crontab 每日/每周无人值守定时跑示例</span>
+            <button class="btn btn-sm" @click="copyCmd(cmdCronExample, '已复制 Crontab 定时任务示例')">📋 复制 Cron 配置</button>
+          </div>
+          <pre class="md-pre" style="background:#0f172a;color:#e2e8f0;margin:0;padding:10px 14px;font-size:12px;">{{ cmdCronExample }}</pre>
+        </div>
+      </div>
+
+      <!-- Tab 2: Team Member Onboarding & Self-Coach Guide -->
+      <div v-else-if="tutorialTab === 'member_guide'" style="display:flex;flex-direction:column;gap:12px;font-size:13px;">
+        <div class="callout callout-blue" style="margin:0;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <span>
+            📢 <strong>团队推广小贴士：</strong>成员端仅需 Node.js ≥ 22.5（推荐 Node 24），<strong>零第三方 npm 依赖、无需安装 AgentsView</strong>，支持 macOS / Windows / Linux。点击右侧按钮可一键复制整套上手文案发到飞书/微信群。
+          </span>
+          <button class="btn btn-primary" @click="copyCmd(colleagueBroadcastText, '✅ 已复制「团队成员快速上手指南」，可直接粘贴至飞书/微信群')">
+            📋 一键复制群发推广教程
+          </button>
+        </div>
+
+        <div class="msg-box output-box">
+          <div class="msg-head">
+            <span>1️⃣ 下载客户端并绑定个人机器专属上传码（首次交互引导，后续自动记忆）</span>
+            <button class="btn btn-sm" @click="copyCmd(cmdMemberSync, '已复制成员同步命令')">📋 复制命令</button>
+          </div>
+          <pre class="md-pre" style="background:#0f172a;color:#e2e8f0;margin:0;padding:10px 14px;font-size:12px;">{{ cmdMemberSync }}</pre>
+        </div>
+
+        <div class="msg-box gold-box">
+          <div class="msg-head">
+            <span>2️⃣ 成员个人 AI 教练自助诊断（仅分析本人数据、写回本人私密复盘页与提示词草稿箱）</span>
+            <button class="btn btn-sm btn-primary" @click="copyCmd(cmdMemberSelfCoach, '已复制成员个人 AI 教练命令')">📋 复制命令</button>
+          </div>
+          <pre class="md-pre" style="background:#0f172a;color:#e2e8f0;margin:0;padding:10px 14px;font-size:12px;white-space:pre-wrap;">{{ cmdMemberSelfCoach }}</pre>
+        </div>
+      </div>
+
+      <!-- Tab 3: Full CLI Flags & Env Vars Reference -->
+      <div v-else-if="tutorialTab === 'cli_ref'" style="display:flex;flex-direction:column;gap:12px;">
+        <div class="tbl-wrap" style="margin-top:0;">
+          <table class="data-tbl">
+            <thead>
+              <tr>
+                <th style="min-width:250px;">命令 / 参数</th>
+                <th style="min-width:110px;">适用场景</th>
+                <th>功能说明与实战技巧</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>node my-ai-life-sync-agent.mjs</code></td>
+                <td><span class="badge b-good">日常交互同步</span></td>
+                <td>启动三步交互式向导（确认时间段 ➔ 勾选 AI 平台 ➔ 勾选本地项目文件夹），上次选择自动记住，一路回车即可完成脱敏增量上传。</td>
+              </tr>
+              <tr>
+                <td><code>--yes</code>（或 <code>-y</code>）</td>
+                <td><span class="badge b-codex">脚本 / 定时任务</span></td>
+                <td>跳过交互提示，静默沿用已保存的平台与项目过滤配置直接执行增量上传。</td>
+              </tr>
+              <tr>
+                <td><code>--cwd-prefix /path/to/work</code></td>
+                <td><span class="badge b-warn">公私目录隔离</span></td>
+                <td><strong>强烈推荐：</strong>仅采集工作区路径在该前缀下的会话（例如只传公司项目目录，物理隔离个人业余项目）。</td>
+              </tr>
+              <tr>
+                <td><code>--since YYYY-MM-DD --until YYYY-MM-DD</code></td>
+                <td><span class="badge b-muted">补传指定日期</span></td>
+                <td>指定采集起止日期（东八区自然日）；搭配 <code>--force</code> 可强制重推已封存历史周或已记录在本地账本中的会话。</td>
+              </tr>
+              <tr>
+                <td><code>--agents codex,antigravity,claude</code></td>
+                <td><span class="badge b-muted">平台筛选</span></td>
+                <td>支持：<code>codex</code>、<code>antigravity</code>、<code>claude</code>、<code>cursor</code>、<code>trae</code>、<code>workbuddy</code>、<code>deepseek-harness</code>、<code>doubaowork</code>、<code>orca</code>、<code>agentsview</code>。</td>
+              </tr>
+              <tr>
+                <td><code>--dry-run</code></td>
+                <td><span class="badge b-orca">本地排障预览</span></td>
+                <td>只在本机扫描并打印各平台识别路径、提取轮数、过滤原因及<strong>本地隐私脱敏命中次数</strong>，不向服务器发送任何网络请求。</td>
+              </tr>
+              <tr>
+                <td><code>--config</code>（或 <code>-i</code>）</td>
+                <td><span class="badge b-muted">重选项目/平台</span></td>
+                <td>重新打开终端方向键+空格多选菜单，调整要纳入或排除的 AI 平台和本地项目仓库。</td>
+              </tr>
+              <tr>
+                <td><code>install-skill [--all]</code></td>
+                <td><span class="badge b-agy">安装教练技能</span></td>
+                <td>自动把 <code>my-ai-life-coach/SKILL.md</code> 安装至本机已存在的 <code>~/.codex/skills</code>、<code>~/.claude/skills</code>、<code>~/.gemini/config/skills</code> 与 <code>~/.agents/skills</code>。</td>
+              </tr>
+              <tr>
+                <td><code>insights pending / pull / push</code></td>
+                <td><span class="badge b-gold">AI 教练协议</span></td>
+                <td><code>--scope self</code> 查个人待评（全员可用）；<code>--scope team</code> 查全员待评（仅管理员 Token 可用）；按 <code>sourceHash</code> 严格防重复评估。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div style="padding:9px 12px;background:#f8fafc;border:1px solid var(--border);border-radius:8px;font-size:12px;color:var(--muted);">
+          🔧 <strong>自定义日志路径环境变量（非默认安装路径时使用）：</strong>
+          <code>CODEX_HOME</code> · <code>ANTIGRAVITY_HOME</code> · <code>CLAUDE_CONFIG_DIR</code> · <code>CURSOR_USER_DIR</code> · <code>TRAE_USER_DIR</code> · <code>WORKBUDDY_HOME</code> · <code>DSH_HOME</code> · <code>DOUBAOWORK_DIR</code> · <code>ORCA_DB_PATH</code>
+        </div>
+      </div>
+
+      <!-- Tab 4: Insights Push JSON Contract -->
+      <div v-else-if="tutorialTab === 'json_schema'" style="display:flex;flex-direction:column;gap:10px;font-size:12.5px;">
+        <div class="callout callout-teal" style="margin:0;">
+          <strong>🔐 权限与幂等规则：</strong>
+          ① 普通成员调用 <code>insights push</code> 时，仅可写本人 <code>cards</code>（结构化诊疗卡）与 <code>draftPromptCases</code>（进入「✨ 优秀提示词 ➔ 🤖 AI 提炼草稿」待本人确认，绝不覆盖已激活案例）；
+          ② 管理员调用时，可指定任意 <code>userId</code>，并可额外附带 <code>arenaReport</code> 与 <code>periodSummary</code> 同步更新「⚔️ AI Native 擂台」榜单。
+        </div>
+
+        <div class="msg-box output-box">
+          <div class="msg-head">
+            <span><code>insights push --file report.json</code> 标准回写 JSON 模板</span>
+            <button class="btn btn-sm btn-primary" @click="copyCmd(sampleReportJson, '已复制标准回写 JSON 模板')">📋 复制 JSON 模板</button>
+          </div>
+          <pre class="md-pre" style="background:#0f172a;color:#e2e8f0;margin:0;padding:10px 14px;font-size:12px;max-height:340px;overflow-y:auto;">{{ sampleReportJson }}</pre>
+        </div>
       </div>
     </div>
 
@@ -388,12 +590,14 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
-import type { AdminDashboardResponse, PromptCaseItem, PromptTagGroup, PromptTagItem, UserRole, UserStatus } from '@my-ai-life/shared';
-import { api } from '../api/client';
+import type { AdminDashboardResponse, AuthUser, PromptCaseItem, PromptTagGroup, PromptTagItem, UserRole, UserStatus } from '@my-ai-life/shared';
+import { api, apiUrl, resolvePublicIngestUrl } from '../api/client';
 import { copyToClipboard } from '../utils/format';
 import AttachmentGallery from './AttachmentGallery.vue';
 import MarkdownBlock from './MarkdownBlock.vue';
 import UserDataManageModal from './UserDataManageModal.vue';
+
+const props = defineProps<{ currentUser?: AuthUser | null }>();
 
 const emit = defineEmits<{
   (e: 'synced'): void;
@@ -420,6 +624,171 @@ const editingTagGroup = ref<PromptTagGroup>('scenario');
 const dataModalOpen = ref(false);
 const dataModalUserId = ref('');
 const dataModalUserName = ref('');
+const sanitizing = ref(false);
+
+const tutorialCollapsed = ref(false);
+const tutorialTab = ref<'team_batch' | 'member_guide' | 'cli_ref' | 'json_schema'>('team_batch');
+const showRealAdminToken = ref(false);
+
+const publicAgentDownloadUrl = computed(() => {
+  const rel = apiUrl('/api/agent/download');
+  if (typeof window === 'undefined') return rel;
+  return `${window.location.origin}${rel}`;
+});
+
+const displayAdminIngestUrl = computed(() => {
+  const real = resolvePublicIngestUrl(props.currentUser?.ingestUrl || '');
+  if (!real) {
+    const base = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:4190';
+    return `${base}${apiUrl('/api/ingest/push')}?token=<管理员Token>`;
+  }
+  if (showRealAdminToken.value) return real;
+  return real.replace(/([?&]token=)[^&]+/i, '$1<管理员Token_勾选右上角可填入真实值>');
+});
+
+const cmdAdminInit = computed(
+  () => `# 1. (若不在项目源码目录) 下载单文件客户端
+curl -fsSL "${publicAgentDownloadUrl.value}" -o my-ai-life-sync-agent.mjs
+
+# 2. 保存管理员授权 URL（或直接在源码目录用 packages/sync-agent/sync-agent.mjs）
+node my-ai-life-sync-agent.mjs --dry-run --yes --url "${displayAdminIngestUrl.value}"
+
+# 3. 一键安装 my-ai-life-coach 技能到服务器 Codex / Claude Code / Antigravity
+node my-ai-life-sync-agent.mjs install-skill --all`,
+);
+
+const promptTeamBatchCoach =
+  '使用 my-ai-life-coach 技能，按团队批量模式 (--scope team --period-type week --lookback-days 14) 检查所有待评估成员，逐人拉取未截断证据包完成深度诊断，回写公开擂台评分、个人私密提示词重构卡与优秀提示词草稿，并生成本期团队综述。';
+
+const cmdHeadlessBatchExample = computed(
+  () => `# 方式 A：使用 Codex Headless 一键全自动批处理
+codex exec "${promptTeamBatchCoach}"
+
+# 方式 B：使用 Claude Code Headless 一键全自动批处理
+claude -p "${promptTeamBatchCoach}"`,
+);
+
+const cmdAdminStepByStep = computed(
+  () => `# ① 查询全员待评估增量列表（仅返回新增或对话有变更的成员，0 对话或未变更成员自动跳过）
+node my-ai-life-sync-agent.mjs insights pending --scope team --period-type week --lookback-days 14 --url "${displayAdminIngestUrl.value}"
+
+# ② 拉取指定成员某周期的完整证据包（含未截断高摩擦纠偏链 frictionChains + 一次成型标杆 oneShotWins）
+node my-ai-life-sync-agent.mjs insights pull --period-type week --period-key 2026-W52 --user-id usr_xxx --out /tmp/mal-evidence.json --url "${displayAdminIngestUrl.value}"
+
+# ③ 回写结构化诊疗卡 + AI 提示词草稿 + 擂台评分
+node my-ai-life-sync-agent.mjs insights push --file /tmp/mal-report.json --url "${displayAdminIngestUrl.value}"`,
+);
+
+const cmdCronExample = `# 每天 23:30 自动增量评估当日团队日榜 & 个人私密诊疗卡
+30 23 * * * cd /path/to/my-ai-life && codex exec "使用 my-ai-life-coach 按 --scope team --period-type day --lookback-days 3 批量评估待更新成员并回写" >> /var/log/mal-coach.log 2>&1
+
+# 每周一 01:00 自动评估上周团队周榜与周期综述
+0 1 * * 1 cd /path/to/my-ai-life && codex exec "使用 my-ai-life-coach 按 --scope team --period-type week --lookback-days 10 批量评估上周全员表现并生成团队周综述" >> /var/log/mal-coach.log 2>&1`;
+
+const cmdMemberSync = computed(
+  () => `# 1. 下载零依赖客户端（macOS / Windows / Linux 通用，需 Node >= 22.5）
+curl -fsSL "${publicAgentDownloadUrl.value}" -o my-ai-life-sync-agent.mjs
+
+# 2. 首次运行绑定「📤 上传数据」弹窗中生成的个人机器专属 URL（本地先脱敏再上传）
+node my-ai-life-sync-agent.mjs --url "<在网页右上角『上传数据』复制你的专属URL>"
+
+# 3. 以后日常同步只需直接执行（静默无交互可加 --yes；只传工作目录可加 --cwd-prefix /path/to/work）
+node my-ai-life-sync-agent.mjs`,
+);
+
+const cmdMemberSelfCoach = `# 1. 一键安装个人 AI 教练 Skill 到本地 Codex / Claude Code / Antigravity
+node my-ai-life-sync-agent.mjs install-skill
+
+# 2. 在本地任意 AI 编程工具中直接输入以下提示词：
+"使用 my-ai-life-coach 分析我本周的开发记录，重点诊断高摩擦纠偏链并把提示词重构对比卡和优秀提示词草稿推回系统"`;
+
+const colleagueBroadcastText = computed(() => {
+  const homeUrl = typeof window !== 'undefined' ? `${window.location.origin}${apiUrl('/')}` : 'http://127.0.0.1:4190';
+  return `【My AI Life 团队 AI 研发复盘与智能教练上手指南】
+1. 访问系统注册登录：${homeUrl}（首次注册后联系管理员审批通过）
+2. 点击右上角「📤 上传数据」，为你的电脑创建专属机器码并复制上传 URL（多台电脑请分别建不同机器码）。
+3. 本机（需 Node >= 22.5，支持 Mac/Win/Linux，自动识别 Codex/Antigravity/Claude/Cursor/Trae/WorkBuddy/DeepSeek/Orca，上传前自动脱敏密码与密钥）执行：
+   curl -fsSL "${publicAgentDownloadUrl.value}" -o my-ai-life-sync-agent.mjs
+   node my-ai-life-sync-agent.mjs --url "<粘贴你的专属上传URL>"
+4. （推荐）安装个人 AI 教练 Skill：
+   node my-ai-life-sync-agent.mjs install-skill
+   安装后在本地 Codex / Claude Code / Antigravity 中直接说：「使用 my-ai-life-coach 分析我本周的开发记录并把优化建议推回系统」，即可在网页「📊 工作复盘」与「✨ 优秀提示词 -> AI 提炼草稿」查看专属优化建议！`;
+});
+
+const sampleReportJson = `{
+  "periodType": "week",
+  "periodKey": "2026-W52",
+  "userId": "usr_xxx",
+  "ruleVersion": "v1.0",
+  "sourceHash": "<来自 evidence-pack 的 sourceHash>",
+  "cards": [
+    {
+      "category": "prompt_rewrite",
+      "severity": "high",
+      "title": "明确改动文件边界与验收命令可避免 3 轮返工",
+      "summary": "首轮未限定修改范围导致误改公共层，引发连续纠偏。",
+      "repo": "my-service",
+      "anchorTurnId": "cod:1a2b3c4d:t0",
+      "originalPrompt": "帮我修一下导出报错",
+      "suggestedPrompt": "仅在 src/export/service.ts 中修复导出空指针问题，禁止改动公共 DTO；修复后运行 pnpm test 验证。",
+      "actions": ["跨模块任务显式声明允许修改的文件白名单", "附上可执行的单测验收命令"]
+    },
+    {
+      "category": "skill_rule",
+      "severity": "praise",
+      "title": "建议固化到 AGENTS.md 的高频约束",
+      "summary": "检测到跨多个会话重复手工输入相同测试规范：",
+      "repo": "my-service",
+      "ruleSnippet": "## Verification\\n- Always run \`pnpm typecheck && pnpm test\` before completing a task."
+    }
+  ],
+  "draftPromptCases": [
+    {
+      "repo": "my-service",
+      "isoWeek": "2026-W52",
+      "anchorId": "cod:9f8e7d6c:t0",
+      "tags": ["架构设计和优化", "Codex"],
+      "title": "幂等状态机与边界单测一次成型模板",
+      "summary": "清晰定义状态流转契约、目录边界与自动化验证标准。",
+      "highlights": ["目录职责边界清晰", "自带测试闭环零返修"],
+      "originalPrompt": "<原始提示词>",
+      "outcome": "一次性通过全部测试零返工",
+      "improvedPrompt": "<去业务耦合后的通用黄金提示词模板>"
+    }
+  ],
+  "arenaReport": {
+    "dimensions": [
+      { "key": "clarity", "label": "指令清晰度", "score": 8.8, "weight": 0.4, "note": "边界与验收清晰" },
+      { "key": "leverage", "label": "AI 杠杆率", "score": 8.6, "weight": 0.6, "note": "多模块吞吐稳定" }
+    ],
+    "bonusScore": 0.2,
+    "totalScore": 8.9,
+    "tier": "A",
+    "publicHighlight": "复杂需求拆解扎实，一次成型率高。",
+    "privateCoaching": "本周整体协同节奏稳健，建议将高频重复输入的单测规范写入项目 AGENTS.md。"
+  }
+}`;
+
+async function copyCmd(text: string, msg: string) {
+  const ok = await copyToClipboard(text);
+  emit('toast', ok ? msg : '复制失败');
+}
+
+async function runSanitizeSecrets() {
+  sanitizing.value = true;
+  try {
+    const res = await api.adminSanitizeSecrets();
+    emit(
+      'toast',
+      `🛡️ 隐私巡检完成 (${res.rulesVersion})：扫描 ${res.scannedRows} 行，新脱敏更新 ${res.updatedRows} 行（共掩码 ${res.redactedHits} 处敏感信息）`,
+    );
+    if (res.updatedRows > 0) emit('synced');
+  } catch (err) {
+    emit('toast', `脱敏巡检失败：${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    sanitizing.value = false;
+  }
+}
 
 function openUserDataManage(userId: string, displayName: string) {
   dataModalUserId.value = userId;

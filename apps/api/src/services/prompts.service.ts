@@ -10,6 +10,7 @@ import {
   type PromptTagItem,
 } from '@my-ai-life/shared';
 import { getDb, nowCnStr, parseJsonSafe } from '../db/sqlite.ts';
+import { redactSensitiveText } from '../utils/privacy.ts';
 
 export function listPromptTags(includeDisabled = true): PromptTagItem[] {
   const db = getDb();
@@ -167,7 +168,7 @@ function mapPromptCaseRow(
     outcome: String(r.outcome || ''),
     improvedPrompt: String(r.improved_prompt || ''),
     attachments: parseJsonSafe<PromptAttachment[]>(r.attachments_json, []),
-    status: (r.status === 'canceled' ? 'canceled' : 'active') as PromptCaseStatus,
+    status: (r.status === 'canceled' ? 'canceled' : r.status === 'draft' ? 'draft' : 'active') as PromptCaseStatus,
     canceledAt: r.canceled_at ? String(r.canceled_at) : null,
     hallStatus: (['none', 'pending', 'approved', 'rejected'].includes(String(r.hall_status || ''))
       ? String(r.hall_status)
@@ -202,8 +203,9 @@ export function listPromptCases(
   const db = getDb();
   const favMap = getViewerPromptFavMap(viewerUserId);
 
-  // Only owner can view their own canceled list
-  const effectiveStatus: PromptCaseStatus = status === 'canceled' && viewerUserId === ownerUserId ? 'canceled' : 'active';
+  // Only owner can view their own canceled or draft list
+  const effectiveStatus: PromptCaseStatus =
+    (status === 'canceled' || status === 'draft') && viewerUserId === ownerUserId ? status : 'active';
 
   const rows = db
     .prepare(
@@ -279,6 +281,7 @@ export function createOrUpdatePromptCase(
     improvedPrompt?: string;
     attachments?: PromptAttachment[];
     curatedBatch?: string;
+    status?: 'active' | 'draft';
   },
 ): PromptCaseItem {
   const db = getDb();
@@ -304,21 +307,30 @@ export function createOrUpdatePromptCase(
       ? parseJsonSafe<string[]>(existing.tags_json, [])
       : [];
 
-  const summary = (input.summary ?? '').trim() || input.title.trim();
-  const highlights = (input.highlights || []).map((s) => s.trim()).filter(Boolean);
-  const corrections = (input.corrections || []).filter((c) => c.text?.trim());
+  const safeTitle = redactSensitiveText(input.title.trim()).text;
+  const summary = redactSensitiveText((input.summary ?? '').trim() || safeTitle).text;
+  const highlights = (input.highlights || []).map((s) => redactSensitiveText(s.trim()).text).filter(Boolean);
+  const corrections = (input.corrections || [])
+    .filter((c) => c.text?.trim())
+    .map((c) => ({ time: c.time, text: redactSensitiveText(c.text.trim()).text }));
+  const safeOriginal = redactSensitiveText(input.originalPrompt).text;
+  const safeOutcome = redactSensitiveText((input.outcome ?? (existing ? String(existing.outcome || '') : '')).trim()).text;
   // NEVER auto-copy originalPrompt when improvedPrompt is left blank!
-  const improved = (input.improvedPrompt ?? '').trim();
+  const improved = redactSensitiveText((input.improvedPrompt ?? '').trim()).text;
   const attachments = Array.isArray(input.attachments) ? input.attachments : null;
+  const targetStatus: 'active' | 'draft' = input.status === 'draft' ? 'draft' : 'active';
 
   if (existing) {
     const eid = String(existing.id);
+    // Never downgrade an already-active case back to draft during automated agent submission
+    const nextStatus: 'active' | 'draft' =
+      targetStatus === 'draft' && existing.status === 'active' ? 'active' : targetStatus;
     const nextAttachmentsJson = attachments !== null ? JSON.stringify(attachments) : String(existing.attachments_json || '[]');
     db.prepare(
       `UPDATE prompt_cases
        SET tag = ?, tags_json = ?, repo = ?, iso_week = ?, anchor_id = ?, time = ?, title = ?, summary = ?,
            highlights_json = ?, original_prompt = ?, corrections_json = ?, outcome = ?, improved_prompt = ?,
-           attachments_json = ?, status = 'active', canceled_at = NULL
+           attachments_json = ?, status = ?, canceled_at = NULL
        WHERE id = ? AND owner_user_id = ?`,
     ).run(
       primaryTag,
@@ -327,18 +339,19 @@ export function createOrUpdatePromptCase(
       (input.isoWeek ?? String(existing.iso_week || '')).trim(),
       anchorId || String(existing.anchor_id || ''),
       (input.time || String(existing.time || ts.slice(0, 16))).trim(),
-      input.title.trim(),
+      safeTitle,
       summary,
       JSON.stringify(highlights),
-      input.originalPrompt,
+      safeOriginal,
       JSON.stringify(corrections),
-      (input.outcome ?? String(existing.outcome || '')).trim(),
+      safeOutcome,
       improved,
       nextAttachmentsJson,
+      nextStatus,
       eid,
       ownerUserId,
     );
-    return listPromptCases(ownerUserId, ownerUserId, 'active').find((c) => c.id === eid)!;
+    return listPromptCases(ownerUserId, ownerUserId, nextStatus).find((c) => c.id === eid)!;
   }
 
   const id = input.id?.trim() || `case_${crypto.randomBytes(6).toString('hex')}`;
@@ -352,29 +365,30 @@ export function createOrUpdatePromptCase(
       id, owner_user_id, curated_batch, locked, tag, tags_json, repo, iso_week, anchor_id, time,
       title, summary, highlights_json, original_prompt, corrections_json,
       outcome, improved_prompt, attachments_json, status, hall_status, hall_stars, sort_order
-    ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 'none', 0, ?)`,
+    ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', 0, ?)`,
   ).run(
     id,
     ownerUserId,
-    input.curatedBatch || (anchorId ? 'user-curated' : 'manual'),
+    input.curatedBatch || (targetStatus === 'draft' ? 'ai-coach-draft' : anchorId ? 'user-curated' : 'manual'),
     primaryTag,
     JSON.stringify(tagsToStore),
     (input.repo || 'general').trim(),
     (input.isoWeek || '').trim(),
     anchorId,
     (input.time || ts.slice(0, 16)).trim(),
-    input.title.trim(),
+    safeTitle,
     summary,
     JSON.stringify(highlights),
-    input.originalPrompt,
+    safeOriginal,
     JSON.stringify(corrections),
-    (input.outcome || '').trim(),
+    safeOutcome,
     improved,
     JSON.stringify(attachments || []),
+    targetStatus,
     sortOrder,
   );
 
-  return listPromptCases(ownerUserId, ownerUserId, 'active').find((c) => c.id === id)!;
+  return listPromptCases(ownerUserId, ownerUserId, targetStatus).find((c) => c.id === id)!;
 }
 
 /**
@@ -578,6 +592,11 @@ export function createOrUpdateFavorite(
   }
 
   const tagsJson = JSON.stringify((input.tags || []).map((t) => t.trim()).filter(Boolean));
+  const safeTitle = redactSensitiveText(input.title.trim()).text;
+  const safePromptText = redactSensitiveText(input.promptText).text;
+  const safeImprovedText =
+    input.improvedText !== undefined ? redactSensitiveText(input.improvedText).text : undefined;
+  const safeNote = input.note !== undefined ? redactSensitiveText(input.note).text : undefined;
 
   if (existing) {
     const eid = String(existing.id);
@@ -591,10 +610,10 @@ export function createOrUpdateFavorite(
       input.isoWeek ?? (existing.iso_week ? String(existing.iso_week) : null),
       (input.category || String(existing.category || '常用模板')).trim(),
       tagsJson,
-      input.title.trim(),
-      input.promptText,
-      input.improvedText ?? String(existing.improved_text || ''),
-      input.note ?? String(existing.note || ''),
+      safeTitle,
+      safePromptText,
+      safeImprovedText ?? String(existing.improved_text || ''),
+      safeNote ?? String(existing.note || ''),
       ts,
       eid,
       userId,
@@ -625,10 +644,10 @@ export function createOrUpdateFavorite(
     input.isoWeek || null,
     (input.category || '常用模板').trim(),
     tagsJson,
-    input.title.trim(),
-    input.promptText,
-    input.improvedText || '',
-    input.note || '',
+    safeTitle,
+    safePromptText,
+    safeImprovedText || '',
+    safeNote || '',
     ts,
     ts,
   );

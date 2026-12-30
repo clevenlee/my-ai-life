@@ -11,7 +11,7 @@ fi
 
 if [ ! -f "data/my-ai-life.sqlite" ]; then
   echo "🗄️  首次运行，正在初始化 SQLite 数据库..."
-  python3 scripts/sync-to-sqlite.py --db data/my-ai-life.sqlite --record-run
+  node apps/api/src/scripts/local-sync.ts
 fi
 
 if [ ! -d "apps/web/dist" ]; then

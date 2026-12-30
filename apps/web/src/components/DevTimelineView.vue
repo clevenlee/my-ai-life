@@ -141,6 +141,11 @@
                   <span v-else class="badge b-agy">{{ n.mode === 'swarm' ? '🐝 Antigravity Swarm' : '✦ Antigravity' }}</span>
                   <span class="repo-badge" :class="`repo-${n.repo}`">{{ n.repo }}</span>
                   <span v-if="n.importance === 'minor'" class="badge b-muted">常规</span>
+                  <span v-if="n.isCorrection" class="badge b-warn" title="检测到连续追问/纠偏信号">🔧 纠偏</span>
+                  <span v-if="n.redactedCount && n.redactedCount > 0" class="badge b-good" :title="`系统已自动脱敏保护 ${n.redactedCount} 处敏感密钥/隐私数据`">
+                    🛡️ 已脱敏 {{ n.redactedCount }}
+                  </span>
+                  <span v-if="n.insightCards?.length" class="badge b-gold">💡 AI教练点评</span>
                   <span class="card-title">{{ n.title }}</span>
                 </div>
                 <div class="card-meta-right">
@@ -180,6 +185,31 @@
                   <div class="msg-content">{{ n.prompt }}</div>
                   <div v-if="n.attachments?.length" class="msg-foot">
                     <span>📎 附件：{{ n.attachments.join(' · ') }}</span>
+                  </div>
+                </div>
+
+                <!-- Anchored Private AI Coach Rewrite Card inline -->
+                <div
+                  v-for="ic in n.insightCards || []"
+                  :key="ic.id"
+                  class="msg-box gold-box"
+                  style="border-left:4px solid #7c3aed;"
+                >
+                  <div class="msg-head">
+                    <span>💡 AI 教练针对本轮的优化建议：{{ ic.title }}</span>
+                    <div class="msg-actions">
+                      <button
+                        v-if="ic.suggestedPrompt"
+                        class="btn btn-sm btn-primary"
+                        @click="doCopy(ic.suggestedPrompt)"
+                      >
+                        📋 复制优化版 Prompt
+                      </button>
+                    </div>
+                  </div>
+                  <div class="msg-content" style="font-size:12.5px;">
+                    <div v-if="ic.summary" style="margin-bottom:6px;color:#4c1d95;">{{ ic.summary }}</div>
+                    <div v-if="ic.suggestedPrompt" style="white-space:pre-wrap;background:#fff;padding:8px 10px;border-radius:6px;border:1px solid #fde68a;">{{ ic.suggestedPrompt }}</div>
                   </div>
                 </div>
 

@@ -179,7 +179,10 @@ CREATE TABLE IF NOT EXISTS timeline_turns (
   prompt_chars INTEGER NOT NULL DEFAULT 0,
   output_chars INTEGER NOT NULL DEFAULT 0,
   tool_calls INTEGER NOT NULL DEFAULT 0,
-  work_type TEXT NOT NULL DEFAULT '功能实现'
+  work_type TEXT NOT NULL DEFAULT '功能实现',
+  turn_index INTEGER NOT NULL DEFAULT 0,
+  is_correction INTEGER NOT NULL DEFAULT 0,
+  redacted_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_turns_owner_week_time ON timeline_turns(owner_user_id, iso_week, time);
 CREATE INDEX IF NOT EXISTS idx_turns_owner_repo_time ON timeline_turns(owner_user_id, repo, time);
@@ -375,3 +378,30 @@ CREATE TABLE IF NOT EXISTS ai_arena_period_summaries (
   analyzed_at TEXT NOT NULL,
   PRIMARY KEY (period_type, period_key)
 );
+
+-- 20. Pluggable External-Agent Structured Insight & Prompt Rewrite Cards
+CREATE TABLE IF NOT EXISTS ai_insight_cards (
+  id TEXT PRIMARY KEY,
+  owner_user_id TEXT NOT NULL,
+  period_type TEXT NOT NULL,
+  period_key TEXT NOT NULL,
+  rule_version TEXT NOT NULL DEFAULT 'v1.0',
+  source_hash TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT 'prompt_rewrite',   -- 'prompt_rewrite' | 'workflow' | 'skill_rule' | 'security'
+  severity TEXT NOT NULL DEFAULT 'medium',           -- 'high' | 'medium' | 'praise'
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  repo TEXT NOT NULL DEFAULT 'general',
+  anchor_turn_id TEXT NOT NULL DEFAULT '',
+  original_prompt TEXT NOT NULL DEFAULT '',
+  suggested_prompt TEXT NOT NULL DEFAULT '',
+  rule_snippet TEXT NOT NULL DEFAULT '',
+  actions_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'open',               -- 'open' | 'adopted' | 'dismissed'
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_insight_cards_owner_period
+  ON ai_insight_cards(owner_user_id, period_type, period_key, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_insight_cards_anchor
+  ON ai_insight_cards(owner_user_id, anchor_turn_id);

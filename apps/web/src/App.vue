@@ -144,9 +144,13 @@
       <WorkReviewView
         v-show="activeTab === 'review'"
         :owner-id="selectedOwnerId"
+        :is-self="overview.ownerUser.isSelf"
         :can-view-coaching="overview.ownerUser.isSelf || currentUser.role === 'admin'"
         :refresh-tick="refreshTick"
         @jump-repo="jumpToTimeline"
+        @open-favorite-modal="openFavModal"
+        @open-prompt-case-modal="openPromptCaseModal"
+        @toast="showToast"
       />
 
       <DevTimelineView
@@ -183,6 +187,7 @@
         :repos="overview.repos"
         :refresh-tick="refreshTick"
         :active-count-prop="overview.stats.promptCases"
+        :draft-count-prop="overview.stats.draftPromptCases"
         :canceled-count-prop="overview.stats.canceledPromptCases"
         @open-reader="openReader"
         @open-favorite-modal="openFavModal"
@@ -225,6 +230,7 @@
 
       <AdminDashboardView
         v-if="currentUser.role === 'admin' && activeTab === 'admin'"
+        :current-user="currentUser"
         @synced="onAdminSynced"
         @toast="showToast"
       />
