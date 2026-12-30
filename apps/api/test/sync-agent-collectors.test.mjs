@@ -1,0 +1,715 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..');
+const SYNC_AGENT_PATH = path.join(REPO_ROOT, 'packages', 'sync-agent', 'sync-agent.mjs');
+
+function cnDateOffset(daysAgo = 0) {
+  return new Date(Date.now() + 8 * 3600_000 - daysAgo * 86400_000).toISOString().slice(0, 10);
+}
+
+function makeIsolatedEnv(tmpDir, overrides = {}) {
+  const fakeHome = overrides.HOME || path.join(tmpDir, 'home');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  return {
+    ...process.env,
+    HOME: fakeHome,
+    CODEX_HOME: path.join(tmpDir, 'empty_codex'),
+    ANTIGRAVITY_HOME: path.join(tmpDir, 'empty_agy'),
+    CLAUDE_CONFIG_DIR: path.join(tmpDir, 'empty_claude'),
+    WORKBUDDY_HOME: path.join(tmpDir, 'empty_wb'),
+    DSH_HOME: path.join(tmpDir, 'empty_dsh'),
+    DOUBAOWORK_DIR: path.join(tmpDir, 'empty_dbw'),
+    CURSOR_USER_DIR: path.join(tmpDir, 'empty_cursor'),
+    TRAE_USER_DIR: path.join(tmpDir, 'empty_trae'),
+    ORCA_DB_PATH: path.join(tmpDir, 'empty_orca.db'),
+    AGENTSVIEW_DB_PATH: path.join(tmpDir, 'empty_av.db'),
+    MY_AI_LIFE_URL: '',
+    MY_AI_LIFE_TOKEN: '',
+    MY_AI_LIFE_CWD_PREFIX: '',
+    ...overrides,
+  };
+}
+
+test('1. QS-14: redactSensitiveText handles non-strings, truncated PEM private keys & long collector boundaries', async () => {
+  const { redactSensitiveText } = await import(pathToFileURL(SYNC_AGENT_PATH).href);
+
+  // Non-string input must return empty string, never echo raw number/object
+  assert.deepEqual(redactSensitiveText(123), { text: '', count: 0, categories: [] });
+  assert.deepEqual(redactSensitiveText(null), { text: '', count: 0, categories: [] });
+  assert.deepEqual(redactSensitiveText(undefined), { text: '', count: 0, categories: [] });
+
+  // Truncated PEM private key (missing END marker) constructed dynamically
+  const pemBegin = `${'-----BEGIN RSA '}${'PRIVATE KEY-----'}`;
+  const fakeBody = 'MIIEpAIBAAKCAQEA7V1234567890abcdefghijklmnopqrstuvwxyzABCDEF\n9876543210zyxwvutsrqponmlkjihgfedcba';
+  const truncatedPem = `Here is my key:\n${pemBegin}\n${fakeBody}`;
+  const r1 = redactSensitiveText(truncatedPem);
+  assert.ok(r1.count >= 1, 'Truncated PEM key must be redacted');
+  assert.ok(r1.categories.includes('PRIVATE_KEY'), 'Category must include PRIVATE_KEY');
+  assert.ok(!r1.text.includes('MIIEpAIBAAKCAQEA'), 'Truncated PEM body must never leak');
+  assert.ok(!r1.text.includes(pemBegin), 'Truncated PEM header must never leak');
+  // Idempotent on second pass
+  const r2 = redactSensitiveText(r1.text);
+  assert.equal(r2.count, 0);
+  assert.equal(r2.text, r1.text);
+
+  // Long prompt (>6000 chars) & output (>14000 chars) with PEM key crossing truncation boundary
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-trunc-pem-'));
+  try {
+    const claudeDir = path.join(tmpDir, 'claude_cfg', 'projects', 'sec-repo');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    const today = cnDateOffset(0);
+    const uuid = '11111111-aaaa-4bbb-8ccc-000000000001';
+    const pemEnd = `${'-----END RSA '}${'PRIVATE KEY-----'}`;
+    const longPrompt = `${'A'.repeat(5950)}\n${pemBegin}\n${fakeBody}\n${pemEnd}`;
+    const longOutput = `${'B'.repeat(13950)}\n${pemBegin}\n${fakeBody}\n${pemEnd}`;
+    fs.writeFileSync(
+      path.join(claudeDir, `${uuid}.jsonl`),
+      [
+        JSON.stringify({ type: 'user', cwd: '/ws/sec-repo', timestamp: `${today}T01:00:00Z`, message: { content: longPrompt } }),
+        JSON.stringify({ type: 'assistant', timestamp: `${today}T01:01:00Z`, message: { content: [{ type: 'text', text: longOutput }] } }),
+      ].join('\n'),
+    );
+
+    const dumpFile = path.join(tmpDir, 'dump.json');
+    await execFileAsync(
+      process.execPath,
+      [SYNC_AGENT_PATH, '--dry-run', '--yes', '--agents', 'claude', '--since', today, '--until', today, '--dump-json', dumpFile],
+      { env: makeIsolatedEnv(tmpDir, { CLAUDE_CONFIG_DIR: path.join(tmpDir, 'claude_cfg') }) },
+    );
+
+    const payload = JSON.parse(fs.readFileSync(dumpFile, 'utf8'));
+    assert.equal(payload.turns.length, 1);
+    const turn = payload.turns[0];
+    assert.ok(!turn.prompt.includes('MIIEpAIBAAKCAQEA'), 'Prompt truncated PEM body must never leak');
+    assert.ok(!turn.prompt.includes(pemBegin), 'Prompt truncated PEM header must never leak');
+    assert.ok(!turn.output.includes('MIIEpAIBAAKCAQEA'), 'Output truncated PEM body must never leak');
+    assert.ok(!turn.output.includes(pemBegin), 'Output truncated PEM header must never leak');
+    assert.ok(turn.redacted_count >= 2, `Expected >=2 redactions, got ${turn.redacted_count}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('2. QS-14: --help/-h exits 0 with zero side effects, --key=value parsing, and non-TTY fails fast without hanging', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-cli-help-'));
+  try {
+    const fakeHome = path.join(tmpDir, 'home');
+    const env = makeIsolatedEnv(tmpDir, { HOME: fakeHome });
+
+    for (const flag of ['--help', '-h']) {
+      const { stdout } = await execFileAsync(process.execPath, [SYNC_AGENT_PATH, flag], { env, timeout: 5000 });
+      assert.ok(stdout.includes('--url') && stdout.includes('--since') && stdout.includes('--dry-run'), `Help output for ${flag} should list CLI flags`);
+      assert.ok(!fs.existsSync(path.join(fakeHome, '.my-ai-life-agent.json')), `${flag} must not create config file`);
+    }
+
+    // Non-TTY without --url / MY_AI_LIFE_URL / saved config must fail fast instead of hanging on stdin
+    let errCaught = null;
+    try {
+      await execFileAsync(process.execPath, [SYNC_AGENT_PATH, '--yes'], { env, timeout: 5000 });
+    } catch (err) {
+      errCaught = err;
+    }
+    assert.ok(errCaught, 'Non-TTY run without URL must exit with error');
+    assert.ok(!errCaught.killed, 'Non-TTY run must exit immediately, not time out / hang');
+    assert.notEqual(errCaught.code, 0);
+    const combinedErr = `${errCaught.stderr || ''}\n${errCaught.stdout || ''}`;
+    assert.ok(combinedErr.includes('--url') || combinedErr.includes('MY_AI_LIFE_URL'), `Error should guide user to --url / MY_AI_LIFE_URL, got: ${combinedErr}`);
+
+    // Verify --key=value flags work
+    const claudeDir = path.join(tmpDir, 'claude_cfg', 'projects', 'kv-repo');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    const today = cnDateOffset(0);
+    fs.writeFileSync(
+      path.join(claudeDir, '22222222-aaaa-4bbb-8ccc-000000000002.jsonl'),
+      [
+        JSON.stringify({ type: 'user', cwd: '/ws/kv-repo', timestamp: `${today}T02:00:00Z`, message: { content: 'Testing equals syntax CLI args' } }),
+        JSON.stringify({ type: 'assistant', timestamp: `${today}T02:01:00Z`, message: { content: [{ type: 'text', text: 'Done.' }] } }),
+      ].join('\n'),
+    );
+    const dumpFile = path.join(tmpDir, 'kv-dump.json');
+    await execFileAsync(
+      process.execPath,
+      [
+        SYNC_AGENT_PATH,
+        '--dry-run',
+        '--yes',
+        `--agents=claude`,
+        `--since=${today}`,
+        `--until=${today}`,
+        `--dump-json=${dumpFile}`,
+      ],
+      { env: makeIsolatedEnv(tmpDir, { HOME: fakeHome, CLAUDE_CONFIG_DIR: path.join(tmpDir, 'claude_cfg') }) },
+    );
+    const dumped = JSON.parse(fs.readFileSync(dumpFile, 'utf8'));
+    assert.equal(dumped.turns.length, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('3. QS-14: bare/subpath URL derivation, X-Ingest-Token header, POSIX 0o600 tightening, insights pending --out mkdir & 64MB guard', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-url-perm-'));
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      requests.push({
+        method: req.method,
+        pathname: u.pathname,
+        search: u.search,
+        ingestHeader: req.headers['x-ingest-token'] || '',
+        bodyLen: Buffer.concat(chunks).byteLength,
+      });
+      if (u.pathname.endsWith('/api/ingest/watermark')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          user: { displayName: 'Tester', username: 'tester' },
+          device: { machineCode: 'm1' },
+          sealedWeeks: [],
+          sessionWatermarks: {},
+        }));
+        return;
+      }
+      if (u.pathname.endsWith('/api/ingest/push')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, message: 'Uploaded ok' }));
+        return;
+      }
+      if (u.pathname.endsWith('/api/insights/pending')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, items: [{ periodKey: '2026-W52' }] }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: `Unexpected path ${u.pathname}` }));
+    });
+  });
+
+  try {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const fakeHome = path.join(tmpDir, 'home');
+    const claudeDir = path.join(tmpDir, 'claude_cfg', 'projects', 'url-repo');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(claudeDir, { recursive: true });
+
+    // Pre-create loose 0o644 config and ledger files to test POSIX 0o600 tightening on overwrite
+    const cfgPath = path.join(fakeHome, '.my-ai-life-agent.json');
+    const ledgerPath = path.join(fakeHome, '.my-ai-life-pushed-ledger.json');
+    fs.writeFileSync(cfgPath, '{}', { mode: 0o644 });
+    fs.writeFileSync(ledgerPath, '{}', { mode: 0o644 });
+    if (process.platform !== 'win32') {
+      fs.chmodSync(cfgPath, 0o644);
+      fs.chmodSync(ledgerPath, 0o644);
+    }
+
+    const today = cnDateOffset(0);
+    fs.writeFileSync(
+      path.join(claudeDir, '33333333-aaaa-4bbb-8ccc-000000000003.jsonl'),
+      [
+        JSON.stringify({ type: 'user', cwd: '/ws/url-repo', timestamp: `${today}T03:00:00Z`, message: { content: 'Verify bare URL and token header' } }),
+        JSON.stringify({ type: 'assistant', timestamp: `${today}T03:01:00Z`, message: { content: [{ type: 'text', text: 'Verified.' }] } }),
+      ].join('\n'),
+    );
+
+    const env = makeIsolatedEnv(tmpDir, { HOME: fakeHome, CLAUDE_CONFIG_DIR: path.join(tmpDir, 'claude_cfg') });
+    const bareTok = `${'mal'}_bare_test_token_123456`;
+
+    // 3a. Bare base URL without /api/ingest/push
+    await execFileAsync(
+      process.execPath,
+      [SYNC_AGENT_PATH, `--url=http://127.0.0.1:${port}?token=${bareTok}`, '--agents', 'claude', '--since', today, '--until', today, '--yes'],
+      { env, timeout: 5000 },
+    );
+
+    assert.equal(requests.length, 2, 'Expected watermark + push requests');
+    assert.equal(requests[0].pathname, '/api/ingest/watermark');
+    assert.equal(requests[0].ingestHeader, bareTok, 'Watermark must send X-Ingest-Token header');
+    assert.equal(requests[1].pathname, '/api/ingest/push');
+    assert.equal(requests[1].ingestHeader, bareTok, 'Push must send X-Ingest-Token header');
+
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(cfgPath).mode & 0o777, 0o600, 'Config file must be tightened to 0o600');
+      assert.equal(fs.statSync(ledgerPath).mode & 0o777, 0o600, 'Pushed ledger must be tightened to 0o600');
+    }
+
+    // 3b. Subpath bare URL + insights pending --out creating nested directory
+    requests.length = 0;
+    const subTok = `${'mal'}_subpath_token_654321`;
+    const nestedOut = path.join(tmpDir, 'nested', 'deep', 'pending.json');
+    await execFileAsync(
+      process.execPath,
+      [SYNC_AGENT_PATH, 'insights', 'pending', '--scope=self', `--url=http://127.0.0.1:${port}/subpath/?token=${subTok}`, `--out=${nestedOut}`],
+      { env, timeout: 5000 },
+    );
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].pathname, '/subpath/api/insights/pending');
+    assert.equal(requests[0].ingestHeader, subTok);
+    assert.ok(fs.existsSync(nestedOut), 'insights pending --out must create missing parent directories');
+    assert.equal(JSON.parse(fs.readFileSync(nestedOut, 'utf8')).items.length, 1);
+
+    // 3c. Subpath bare URL for push + pre-upload byte limit guard
+    requests.length = 0;
+    let sizeErr = null;
+    try {
+      await execFileAsync(
+        process.execPath,
+        [SYNC_AGENT_PATH, `--url=http://127.0.0.1:${port}/subpath/?token=${subTok}`, '--agents', 'claude', '--since', today, '--until', today, '--force', '--yes'],
+        { env: { ...env, MY_AI_LIFE_MAX_UPLOAD_BYTES: '1024' }, timeout: 5000 },
+      );
+    } catch (err) {
+      sizeErr = err;
+    }
+    assert.ok(sizeErr, 'Oversized payload must fail before POST');
+    assert.equal(requests.length, 1, 'Only watermark GET should run; oversized POST must be aborted locally');
+    assert.equal(requests[0].pathname, '/subpath/api/ingest/watermark');
+    const msg = `${sizeErr.stderr || ''}\n${sizeErr.stdout || ''}`;
+    assert.ok(msg.includes('--since') && msg.includes('--until'), `Oversized error should advise narrowing --since/--until, got: ${msg}`);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('4. GC-17 & QS-14: DoubaoWork tolerates corrupt JSONL lines; Cursor empty shell does not swallow real session; short IDs do not collide across tools', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-collectors-dedup-'));
+  try {
+    const today = cnDateOffset(0);
+    const tsIso = `${today}T04:00:00Z`;
+    const tsMs = Date.parse(tsIso);
+
+    // 4a. DoubaoWork JSONL with 1 corrupted line in the middle
+    const dbwDir = path.join(tmpDir, 'doubaowork', 'chats');
+    fs.mkdirSync(dbwDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dbwDir, 'chat_session_1.jsonl'),
+      [
+        JSON.stringify({ role: 'user', cwd: '/ws/dbw-proj', timestamp: tsIso, content: '请帮我分析豆包工作会话容错问题' }),
+        '{"role":"assistant","content":"half-written-corrupt-line',
+        JSON.stringify({ role: 'assistant', timestamp: `${today}T04:02:00Z`, content: '已修复逐行 JSONL 容错解析。' }),
+      ].join('\n'),
+    );
+
+    // 4b. Cursor globalStorage (0-turn empty shell for realUuid + short ID "default" with 1 turn)
+    //     and workspaceStorage (real 1-turn session for realUuid with %20 workspace path)
+    const realUuid = '44444444-aaaa-4bbb-8ccc-000000000004';
+    const cursorUser = path.join(tmpDir, 'cursor_user');
+    const cursorGlobalDir = path.join(cursorUser, 'globalStorage');
+    const cursorWsDir = path.join(cursorUser, 'workspaceStorage', 'ws_hash_1');
+    fs.mkdirSync(cursorGlobalDir, { recursive: true });
+    fs.mkdirSync(cursorWsDir, { recursive: true });
+    fs.writeFileSync(path.join(cursorWsDir, 'workspace.json'), JSON.stringify({ folder: 'file:///tmp/my%20cursor%20app' }));
+
+    const gDb = new DatabaseSync(path.join(cursorGlobalDir, 'state.vscdb'));
+    gDb.exec('CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)');
+    // Empty 0-turn shell for realUuid
+    gDb.prepare('INSERT INTO cursorDiskKV(key, value) VALUES (?, ?)').run(
+      `composerData:${realUuid}`,
+      JSON.stringify({ composerId: realUuid, conversation: [], createdAt: tsMs }),
+    );
+    // Short non-UUID ID "default" using fullConversationHeadersOnly + bubbleId rows
+    gDb.prepare('INSERT INTO cursorDiskKV(key, value) VALUES (?, ?)').run(
+      'composerData:default',
+      JSON.stringify({
+        composerId: 'default',
+        fullConversationHeadersOnly: [{ bubbleId: 'b1' }, { bubbleId: 'b2' }],
+        createdAt: tsMs,
+      }),
+    );
+    gDb.prepare('INSERT INTO cursorDiskKV(key, value) VALUES (?, ?)').run(
+      'bubbleId:default:b1',
+      JSON.stringify({ type: 1, text: 'Cursor default short-id prompt', createdAt: tsMs }),
+    );
+    gDb.prepare('INSERT INTO cursorDiskKV(key, value) VALUES (?, ?)').run(
+      'bubbleId:default:b2',
+      JSON.stringify({ type: 2, text: 'Cursor default short-id reply', createdAt: tsMs + 60_000 }),
+    );
+    gDb.close();
+
+    const wDb = new DatabaseSync(path.join(cursorWsDir, 'state.vscdb'));
+    wDb.exec('CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)');
+    wDb.prepare('INSERT INTO cursorDiskKV(key, value) VALUES (?, ?)').run(
+      `composerData:${realUuid}`,
+      JSON.stringify({
+        composerId: realUuid,
+        fullConversationHeadersOnly: [{ bubbleId: 'u1' }, { bubbleId: 'a1' }],
+        createdAt: tsMs,
+      }),
+    );
+    wDb.prepare('INSERT INTO cursorDiskKV(key, value) VALUES (?, ?)').run(
+      `bubbleId:${realUuid}:u1`,
+      JSON.stringify({ type: 1, text: 'Real workspaceStorage Cursor prompt that must not be swallowed', createdAt: tsMs }),
+    );
+    wDb.prepare('INSERT INTO cursorDiskKV(key, value) VALUES (?, ?)').run(
+      `bubbleId:${realUuid}:a1`,
+      JSON.stringify({ type: 2, text: 'Real workspaceStorage Cursor answer', createdAt: tsMs + 30_000 }),
+    );
+    wDb.close();
+
+    // 4c. Trae ItemTable with SAME short non-UUID ID "default"
+    const traeGlobalDir = path.join(tmpDir, 'trae_user', 'globalStorage');
+    fs.mkdirSync(traeGlobalDir, { recursive: true });
+    const tDb = new DatabaseSync(path.join(traeGlobalDir, 'state.vscdb'));
+    tDb.exec('CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)');
+    tDb.prepare('INSERT INTO ItemTable(key, value) VALUES (?, ?)').run(
+      'composer.composerData',
+      JSON.stringify({
+        allComposers: [
+          {
+            composerId: 'default',
+            createdAt: tsMs,
+            conversation: [
+              { role: 'user', text: 'Trae default short-id prompt must not collide with Cursor', timestamp: tsMs },
+              { role: 'assistant', text: 'Trae default reply', timestamp: tsMs + 30_000 },
+            ],
+          },
+        ],
+      }),
+    );
+    tDb.close();
+
+    const dumpFile = path.join(tmpDir, 'dedup-dump.json');
+    await execFileAsync(
+      process.execPath,
+      [
+        SYNC_AGENT_PATH,
+        '--dry-run',
+        '--yes',
+        '--agents',
+        'doubaowork,cursor,trae',
+        '--since',
+        today,
+        '--until',
+        today,
+        '--dump-json',
+        dumpFile,
+      ],
+      {
+        env: makeIsolatedEnv(tmpDir, {
+          DOUBAOWORK_DIR: dbwDir,
+          CURSOR_USER_DIR: cursorUser,
+          TRAE_USER_DIR: path.join(tmpDir, 'trae_user'),
+        }),
+      },
+    );
+
+    const payload = JSON.parse(fs.readFileSync(dumpFile, 'utf8'));
+    const dbwTurns = payload.turns.filter((t) => t.agent === 'doubaowork');
+    const curTurns = payload.turns.filter((t) => t.agent === 'cursor');
+    const traTurns = payload.turns.filter((t) => t.agent === 'trae');
+
+    assert.equal(dbwTurns.length, 1, 'DoubaoWork must survive a single bad JSONL line');
+    assert.ok(dbwTurns[0].output.includes('逐行 JSONL 容错'));
+
+    assert.equal(curTurns.length, 2, 'Cursor must extract BOTH workspaceStorage real session and globalStorage default session');
+    const wsTurn = curTurns.find((t) => t.session_id === `cursor:${realUuid}`);
+    assert.ok(wsTurn, 'workspaceStorage session must NOT be swallowed by globalStorage 0-turn shell');
+    assert.equal(wsTurn.repo, 'my cursor app', 'file:// %20 workspace URI should decode cleanly');
+
+    assert.equal(traTurns.length, 1, 'Trae short ID "default" must NOT be swallowed by Cursor short ID "default"');
+    assert.equal(traTurns[0].session_id, 'trae:default');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('5. GC-23 & QS-14: --until truncated sessions never advance watermark to lock out future turns; Orca parent window respects 4h cap', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-watermark-orca-'));
+  const savedWatermarks = {};
+  const pushedTurnBatches = [];
+
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (u.pathname === '/api/ingest/watermark') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          user: { displayName: 'WmTest', username: 'wmtest' },
+          device: { machineCode: 'wm-m1' },
+          sealedWeeks: [],
+          sessionWatermarks: savedWatermarks,
+        }));
+        return;
+      }
+      if (u.pathname === '/api/ingest/push') {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        pushedTurnBatches.push(body);
+        for (const [sid, wm] of Object.entries(body.session_watermarks || {})) {
+          savedWatermarks[sid] = {
+            nativeMtime: Number(wm.native_mtime || 0),
+            messageCount: Number(wm.message_count || 0),
+          };
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, message: 'ok' }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+
+  try {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const day1 = cnDateOffset(2);
+    const day2 = cnDateOffset(0);
+    const claudeDir = path.join(tmpDir, 'claude_cfg', 'projects', 'wm-repo');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    const uuid = '55555555-aaaa-4bbb-8ccc-000000000005';
+    fs.writeFileSync(
+      path.join(claudeDir, `${uuid}.jsonl`),
+      [
+        JSON.stringify({ type: 'user', cwd: '/ws/wm-repo', timestamp: `${day1}T02:00:00Z`, message: { content: 'Day 1 prompt before until cutoff' } }),
+        JSON.stringify({ type: 'assistant', timestamp: `${day1}T02:01:00Z`, message: { content: [{ type: 'text', text: 'Day 1 reply' }] } }),
+        JSON.stringify({ type: 'user', cwd: '/ws/wm-repo', timestamp: `${day2}T02:00:00Z`, message: { content: 'Day 2 future prompt after until cutoff' } }),
+        JSON.stringify({ type: 'assistant', timestamp: `${day2}T02:01:00Z`, message: { content: [{ type: 'text', text: 'Day 2 reply' }] } }),
+      ].join('\n'),
+    );
+
+    const fakeHome = path.join(tmpDir, 'home');
+    const env = makeIsolatedEnv(tmpDir, { HOME: fakeHome, CLAUDE_CONFIG_DIR: path.join(tmpDir, 'claude_cfg') });
+    const pushUrl = `http://127.0.0.1:${port}/api/ingest/push?token=${'mal'}_wm_tok_123456`;
+
+    // Run 1: --until day1 drops Day 2 turn -> must NOT record full native_mtime watermark!
+    await execFileAsync(
+      process.execPath,
+      [SYNC_AGENT_PATH, '--url', pushUrl, '--agents', 'claude', '--since', day1, '--until', day1, '--yes'],
+      { env },
+    );
+    assert.equal(pushedTurnBatches.length, 1);
+    assert.equal(pushedTurnBatches[0].turns.length, 1);
+    assert.ok(pushedTurnBatches[0].turns[0].prompt.includes('Day 1'));
+    assert.equal(
+      pushedTurnBatches[0].session_watermarks[`claude:${uuid}`],
+      undefined,
+      'Truncated session under --until must NOT advance session_watermarks to full native_mtime',
+    );
+
+    // Run 2: Incremental run without --until (uses saved lastUploadedDate? set lastUploadedDate back to day1 to simulate normal next run)
+    const cfgPath = path.join(fakeHome, '.my-ai-life-agent.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.lastUploadedDate = day1;
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+
+    await execFileAsync(
+      process.execPath,
+      [SYNC_AGENT_PATH, '--agents', 'claude', '--yes'],
+      { env },
+    );
+    assert.equal(pushedTurnBatches.length, 2, 'Second run without --until must capture Day 2 turn');
+    assert.equal(pushedTurnBatches[1].turns.length, 1);
+    assert.ok(pushedTurnBatches[1].turns[0].prompt.includes('Day 2'), 'Day 2 turn must NOT be permanently skipped');
+    assert.ok(pushedTurnBatches[1].session_watermarks[`claude:${uuid}`], 'Complete session run SHOULD now record watermark');
+
+    // 5b. Orca parent turn matching 4-hour window
+    const codexDir = path.join(tmpDir, 'codex_home', 'sessions', '2026');
+    fs.mkdirSync(codexDir, { recursive: true });
+    const codexUuid = '66666666-aaaa-4bbb-8ccc-000000000006';
+    fs.writeFileSync(
+      path.join(codexDir, `rollout-${codexUuid}.jsonl`),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: `${day2}T00:00:00Z`, payload: { id: codexUuid, cwd: '/ws/orca-demo' } }),
+        JSON.stringify({ type: 'event_msg', timestamp: `${day2}T00:00:00Z`, payload: { type: 'user_message', message: 'Coordinate Orca workers for orca-demo' } }),
+        JSON.stringify({ type: 'event_msg', timestamp: `${day2}T00:05:00Z`, payload: { type: 'agent_message', message: 'Dispatching task.' } }),
+      ].join('\n'),
+    );
+
+    const orcaDbPath = path.join(tmpDir, 'orchestration.db');
+    const odb = new DatabaseSync(orcaDbPath);
+    odb.exec(`
+      CREATE TABLE runs (id TEXT PRIMARY KEY, objective TEXT, created_at TEXT);
+      CREATE TABLE tasks (id TEXT PRIMARY KEY, task_title TEXT, display_name TEXT, spec TEXT, status TEXT, result TEXT, created_at TEXT, completed_at TEXT, run_id TEXT);
+      CREATE TABLE dispatch_contexts (id TEXT PRIMARY KEY, task_id TEXT, assignee_handle TEXT, status TEXT, dispatched_at TEXT, completed_at TEXT, progress_note TEXT);
+    `);
+    odb.prepare('INSERT INTO runs VALUES (?, ?, ?)').run('run1', 'Work on /ws/orca-demo', `${day2}T00:00:00Z`);
+    // Near dispatch: +1.5h after Codex turn (01:30Z vs 00:00Z) -> SHOULD link
+    odb.prepare('INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      't_near', 'Near task', 'Near', 'Do work', 'completed', 'Done', `${day2}T01:30:00Z`, `${day2}T02:00:00Z`, 'run1',
+    );
+    odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      'dc_near', 't_near', 'antigravity', 'completed', `${day2}T01:30:00Z`, `${day2}T02:00:00Z`, 'ok',
+    );
+    // Far dispatch: +7h after Codex turn (07:00Z vs 00:00Z) -> MUST NOT link
+    odb.prepare('INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      't_far', 'Far task', 'Far', 'Later unrelated work', 'completed', 'Done', `${day2}T07:00:00Z`, `${day2}T07:30:00Z`, 'run1',
+    );
+    odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      'dc_far', 't_far', 'antigravity', 'completed', `${day2}T07:00:00Z`, `${day2}T07:30:00Z`, 'ok',
+    );
+    odb.close();
+
+    const orcaDump = path.join(tmpDir, 'orca-dump.json');
+    await execFileAsync(
+      process.execPath,
+      [SYNC_AGENT_PATH, '--dry-run', '--yes', '--agents', 'codex,orca', '--since', day2, '--until', day2, '--dump-json', orcaDump],
+      {
+        env: makeIsolatedEnv(tmpDir, {
+          CODEX_HOME: path.join(tmpDir, 'codex_home'),
+          ORCA_DB_PATH: orcaDbPath,
+        }),
+      },
+    );
+    const orcaPayload = JSON.parse(fs.readFileSync(orcaDump, 'utf8'));
+    const nearD = orcaPayload.orca_dispatches.find((d) => d.id === 'orca:dc_near');
+    const farD = orcaPayload.orca_dispatches.find((d) => d.id === 'orca:dc_far');
+    assert.ok(nearD?.parent_turn_id, 'Orca dispatch within 4h window must link to preceding Codex turn');
+    assert.equal(farD?.parent_turn_id, null, 'Orca dispatch >4h after Codex turn must NOT be falsely linked');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('6. PF-07: 4 pure-file collectors short-circuit before disk read by stat.mtime while Codex efficiency snapshot stays intact', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-pf07-mtime-'));
+  let remoteWatermarks = {};
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    if (u.pathname === '/api/ingest/watermark') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        user: { displayName: 'Perf', username: 'perf' },
+        device: { machineCode: 'perf-m1' },
+        sealedWeeks: [],
+        sessionWatermarks: remoteWatermarks,
+      }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, message: 'ok' }));
+  });
+
+  try {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const today = cnDateOffset(0);
+
+    // Put intentionally unparseable content in the 4 pure-file collectors:
+    // If the collector reads/parses the file, turns.length === 0 so it exits BEFORE skippedUnchanged += 1.
+    // ONLY a true pre-read stat.mtime short-circuit increments skippedUnchanged for all 4!
+    const claudeUuid = '77777777-aaaa-4bbb-8ccc-000000000001';
+    const claudeFp = path.join(tmpDir, 'claude_cfg', 'projects', 'p1', `${claudeUuid}.jsonl`);
+    fs.mkdirSync(path.dirname(claudeFp), { recursive: true });
+    fs.writeFileSync(claudeFp, 'UNREADABLE_IF_PARSED_CLAUDE');
+
+    const wbUuid = '77777777-aaaa-4bbb-8ccc-000000000002';
+    const wbFp = path.join(tmpDir, 'wb_home', 'projects', 'p1', `${wbUuid}.jsonl`);
+    fs.mkdirSync(path.dirname(wbFp), { recursive: true });
+    fs.writeFileSync(wbFp, 'UNREADABLE_IF_PARSED_WORKBUDDY');
+
+    const dshUuid = '77777777-aaaa-4bbb-8ccc-000000000003';
+    const dshFp = path.join(tmpDir, 'dsh_home', 'sessions', 'p1', dshUuid, 'session.jsonl');
+    fs.mkdirSync(path.dirname(dshFp), { recursive: true });
+    fs.writeFileSync(dshFp, 'UNREADABLE_IF_PARSED_DSH');
+
+    const dbwFp = path.join(tmpDir, 'dbw_dir', 'chat_history.jsonl');
+    fs.mkdirSync(path.dirname(dbwFp), { recursive: true });
+    fs.writeFileSync(dbwFp, 'UNREADABLE_IF_PARSED_DBW');
+
+    // Also create a valid unchanged Codex session to verify Codex efficiency snapshot is NOT lost!
+    const codexUuid = '77777777-aaaa-4bbb-8ccc-000000000005';
+    const codexFp = path.join(tmpDir, 'codex_home', 'sessions', '2026', `rollout-${codexUuid}.jsonl`);
+    fs.mkdirSync(path.dirname(codexFp), { recursive: true });
+    fs.writeFileSync(
+      codexFp,
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: `${today}T01:00:00Z`, payload: { id: codexUuid, cwd: '/ws/eff-repo' } }),
+        JSON.stringify({ type: 'event_msg', timestamp: `${today}T01:01:00Z`, payload: { type: 'user_message', message: 'Check Codex efficiency retention' } }),
+        JSON.stringify({ type: 'event_msg', timestamp: `${today}T01:02:00Z`, payload: { type: 'agent_message', message: 'Efficiency kept.' } }),
+      ].join('\n'),
+    );
+
+    // Compute shortHash(dbwFp) the same way sync-agent does (sha1 hex slice 0..8)
+    const { createHash } = await import('node:crypto');
+    const dbwId = createHash('sha1').update(String(dbwFp)).digest('hex').slice(0, 8);
+
+    remoteWatermarks = {
+      [`claude:${claudeUuid}`]: { nativeMtime: Math.floor(fs.statSync(claudeFp).mtimeMs / 1000), messageCount: 2 },
+      [`workbuddy:${wbUuid}`]: { nativeMtime: Math.floor(fs.statSync(wbFp).mtimeMs / 1000), messageCount: 2 },
+      [`deepseek-harness:${dshUuid}`]: { nativeMtime: Math.floor(fs.statSync(dshFp).mtimeMs / 1000), messageCount: 2 },
+      [`doubaowork:${dbwId}`]: { nativeMtime: Math.floor(fs.statSync(dbwFp).mtimeMs / 1000), messageCount: 2 },
+      [`codex:${codexUuid}`]: { nativeMtime: Math.floor(fs.statSync(codexFp).mtimeMs / 1000), messageCount: 2 },
+    };
+
+    const dumpFile = path.join(tmpDir, 'pf07-dump.json');
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [
+        SYNC_AGENT_PATH,
+        '--url',
+        `http://127.0.0.1:${port}/api/ingest/push?token=${'mal'}_pf07_tok_123456`,
+        '--agents',
+        'claude,workbuddy,deepseek-harness,doubaowork,codex',
+        '--yes',
+        '--dry-run',
+        '--dump-json',
+        dumpFile,
+      ],
+      {
+        env: makeIsolatedEnv(tmpDir, {
+          CLAUDE_CONFIG_DIR: path.join(tmpDir, 'claude_cfg'),
+          WORKBUDDY_HOME: path.join(tmpDir, 'wb_home'),
+          DSH_HOME: path.join(tmpDir, 'dsh_home'),
+          DOUBAOWORK_DIR: path.join(tmpDir, 'dbw_dir'),
+          CODEX_HOME: path.join(tmpDir, 'codex_home'),
+        }),
+      },
+    );
+
+    const payload = JSON.parse(fs.readFileSync(dumpFile, 'utf8'));
+    assert.ok(stdout.includes('跳过未变更会话 5 个'), `Expected all 5 unchanged sessions (4 pre-read + 1 codex) skipped, stdout:\n${stdout}`);
+    assert.equal(payload.turns.length, 0, 'No new turns expected for unchanged sessions');
+    assert.equal(
+      payload.efficiency.codex_direct_vs_subagent.direct.session_count,
+      1,
+      'Codex efficiency snapshot MUST still be populated even when Codex session is unchanged!',
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('7. Standalone zero-dependency contract: copied to /tmp runs --help, --dry-run, and ESM import cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mal-standalone-copy-'));
+  try {
+    const standaloneFile = path.join(tmpDir, 'my-ai-life-sync-agent.mjs');
+    fs.copyFileSync(SYNC_AGENT_PATH, standaloneFile);
+
+    const env = makeIsolatedEnv(tmpDir);
+    const helpRes = await execFileAsync(process.execPath, [standaloneFile, '--help'], { env, timeout: 5000 });
+    assert.ok(helpRes.stdout.includes('--url'));
+
+    const today = cnDateOffset(0);
+    const dryRes = await execFileAsync(
+      process.execPath,
+      [standaloneFile, '--dry-run', '--yes', '--since', today, '--until', today],
+      { env, timeout: 5000 },
+    );
+    assert.ok(dryRes.stdout.includes('--dry-run'));
+
+    // ESM import must have zero CLI side effects and preserve exact exports
+    const mod = await import(pathToFileURL(standaloneFile).href);
+    assert.equal(typeof mod.REDACTION_RULES_VERSION, 'string');
+    assert.equal(typeof mod.redactSensitiveText, 'function');
+    const res = mod.redactSensitiveText('safe text');
+    assert.deepEqual(res, { text: 'safe text', count: 0, categories: [] });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

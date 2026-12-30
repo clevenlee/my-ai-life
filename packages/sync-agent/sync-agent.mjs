@@ -2,8 +2,8 @@
 /**
  * My AI Life - Standalone Zero-Dependency Cross-Platform Native Incremental Sync Agent
  *
- * Completely independent of AgentsView (never reads ~/.agentsview/sessions.db,
- * preventing any duplicate sessions even when AgentsView is installed).
+ * Native-first scanner covering local agent logs directly, with an optional
+ * 4-layer deduplicated AgentsView history fallback (`--no-agentsview` to disable).
  *
  * Supported Native Agents (macOS / Windows / Linux):
  *   1. Codex (~/.codex/sessions)
@@ -20,6 +20,7 @@
  * Requirements: Node.js >= 22.5 (recommended Node 24+, uses built-in `node:sqlite` & `node:zlib` zstd)
  *
  * Usage:
+ *   node my-ai-life-sync-agent.mjs --help
  *   node my-ai-life-sync-agent.mjs --url "http://your-server-host:4190/api/ingest/push?token=mal_xxx"
  *   node my-ai-life-sync-agent.mjs                              # Uses saved URL in ~/.my-ai-life-agent.json
  *   node my-ai-life-sync-agent.mjs --since 2026-12-01 --until 2026-12-24
@@ -49,6 +50,10 @@ const PUSHED_LEDGER_PATH = path.join(HOME, '.my-ai-life-pushed-ledger.json');
 const MACHINE_ID_FILE = path.join(HOME, '.my-ai-life-machine-id');
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ORCA_PARENT_MAX_GAP_MS = 4 * 3600 * 1000;
+const MAX_UPLOAD_BYTES = Math.max(1024, Number(process.env.MY_AI_LIFE_MAX_UPLOAD_BYTES) || 64 * 1024 * 1024);
+const MAX_RAW_CAPTURE_CHARS = 32_000;
 
 const ORCH_TOOLS = new Set([
   'swarm', 'invoke_subagent', 'send_message', 'manage_subagents', 'define_subagent',
@@ -192,8 +197,56 @@ function resolvePlatformDirs() {
 // Utility helpers
 // ---------------------------------------------------------------------------
 
+const VALUE_CLI_FLAGS = new Set([
+  '--url',
+  '--since',
+  '--until',
+  '--cwd-prefix',
+  '--agents',
+  '--exclude-agents',
+  '--repos',
+  '--exclude-repos',
+  '--dump-json',
+]);
+
+function printCliHelp() {
+  const scriptName = path.basename(process.argv[1] || 'my-ai-life-sync-agent.mjs');
+  console.log(`My AI Life - Standalone Zero-Dependency Incremental Sync Agent
+
+用法:
+  node ${scriptName} [选项]
+  node ${scriptName} insights <pending|pull|push> [选项]
+  node ${scriptName} install-skill [--all]
+
+常用选项（支持 --key value 与 --key=value 两种写法）:
+  -h, --help                     显示本帮助信息并退出（不读写配置、不发网络请求）
+  --url <URL>                    授权上传地址（支持完整 push URL、裸基址或子路径，需带 ?token=mal_xxx；也可通过环境变量 MY_AI_LIFE_URL 指定）
+  --since <YYYY-MM-DD>           起始日期（默认上次上传日期，首次默认近 30 天）
+  --until <YYYY-MM-DD>           结束日期（默认今天）
+  --cwd-prefix <DIR>             仅采集指定工作区/目录前缀下的会话（支持 ~ 展开）
+  --agents <a,b,...>             仅采集指定平台（codex,antigravity,claude,workbuddy,deepseek-harness,doubaowork,cursor,trae,orca,agentsview）
+  --exclude-agents <a,b,...>     排除指定平台
+  --repos <r1,r2,...>            仅上传指定项目/仓库名（白名单）
+  --exclude-repos <r1,r2,...>    排除指定项目/仓库名
+  --no-agentsview                禁用 AgentsView 历史补缺
+  --agentsview-only              仅执行 AgentsView 历史补缺
+  -f, --force                    忽略本地已推送账本与封存周限制重新扫描上传
+  --rebuild                      全量重推（含已封存周与本地账本）
+  --dry-run                      仅在本地扫描与脱敏，不实际上传
+  --dump-json <FILE>             将脱敏后的采集快照导出到指定 JSON 文件
+  -y, --yes                      非交互模式，直接按默认/命令行参数执行
+  -i, --config                   交互模式下强制重新勾选平台与项目
+
+子命令:
+  insights pending               查询待分析周期（--scope self|team --period-type week --lookback-days 14 --out <FILE>）
+  insights pull                  拉取证据包（--period-type week --period-key <YYYY-Www> [--user-id <ID>] --out <FILE>）
+  insights push                  回写诊断结果（--file <REPORT.json> 或从 stdin 读取）
+  install-skill [--all]          一键安装 my-ai-life-coach 本地智能教练 Skill`);
+}
+
 function parseArgs(argv) {
   const opts = {
+    help: false,
     url: '',
     since: '',
     until: '',
@@ -211,16 +264,29 @@ function parseArgs(argv) {
     includeRepos: null,
     excludeRepos: null,
   };
-  for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
-    if (a === '--url' && argv[i + 1]) opts.url = argv[++i];
-    else if (a === '--since' && argv[i + 1]) opts.since = argv[++i];
-    else if (a === '--until' && argv[i + 1]) opts.until = argv[++i];
-    else if (a === '--cwd-prefix' && argv[i + 1]) opts.cwdPrefix = argv[++i];
-    else if (a === '--agents' && argv[i + 1]) opts.includeAgents = argv[++i].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
-    else if (a === '--exclude-agents' && argv[i + 1]) opts.excludeAgents = argv[++i].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
-    else if (a === '--repos' && argv[i + 1]) opts.includeRepos = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
-    else if (a === '--exclude-repos' && argv[i + 1]) opts.excludeRepos = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
+  const normalized = [];
+  for (const raw of argv) {
+    if (raw.startsWith('--') && raw.includes('=')) {
+      const eqIdx = raw.indexOf('=');
+      const flag = raw.slice(0, eqIdx);
+      if (VALUE_CLI_FLAGS.has(flag)) {
+        normalized.push(flag, raw.slice(eqIdx + 1));
+        continue;
+      }
+    }
+    normalized.push(raw);
+  }
+  for (let i = 0; i < normalized.length; i += 1) {
+    const a = normalized[i];
+    if (a === '--help' || a === '-h') opts.help = true;
+    else if (a === '--url' && normalized[i + 1] !== undefined) opts.url = normalized[++i];
+    else if (a === '--since' && normalized[i + 1] !== undefined) opts.since = normalized[++i];
+    else if (a === '--until' && normalized[i + 1] !== undefined) opts.until = normalized[++i];
+    else if (a === '--cwd-prefix' && normalized[i + 1] !== undefined) opts.cwdPrefix = normalized[++i];
+    else if (a === '--agents' && normalized[i + 1] !== undefined) opts.includeAgents = normalized[++i].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+    else if (a === '--exclude-agents' && normalized[i + 1] !== undefined) opts.excludeAgents = normalized[++i].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+    else if (a === '--repos' && normalized[i + 1] !== undefined) opts.includeRepos = normalized[++i].split(',').map((s) => s.trim()).filter(Boolean);
+    else if (a === '--exclude-repos' && normalized[i + 1] !== undefined) opts.excludeRepos = normalized[++i].split(',').map((s) => s.trim()).filter(Boolean);
     else if (a === '--rebuild') {
       opts.rebuild = true;
       opts.force = true;
@@ -230,9 +296,19 @@ function parseArgs(argv) {
     else if (a === '--config' || a === '-i') opts.reconfig = true;
     else if (a === '--no-agentsview') opts.noAgentsView = true;
     else if (a === '--agentsview-only') opts.agentsViewOnly = true;
-    else if (a === '--dump-json' && argv[i + 1]) opts.dumpJson = argv[++i];
+    else if (a === '--dump-json' && normalized[i + 1] !== undefined) opts.dumpJson = normalized[++i];
   }
   return opts;
+}
+
+function tightenPrivateFilePerms(filePath) {
+  if (process.platform !== 'win32') {
+    try {
+      fs.chmodSync(filePath, 0o600);
+    } catch {
+      // ignore
+    }
+  }
 }
 
 function loadPushedLedgerStore() {
@@ -282,6 +358,7 @@ function updateLocalPushedLedger(ledgerKey, { turns = [], orcaDispatches = [], s
   };
   try {
     fs.writeFileSync(PUSHED_LEDGER_PATH, JSON.stringify(store, null, 2), { mode: 0o600 });
+    tightenPrivateFilePerms(PUSHED_LEDGER_PATH);
   } catch {
     // ignore
   }
@@ -314,6 +391,7 @@ function saveAgentConfig(patch) {
   const next = { ...prev, ...patch };
   try {
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), { mode: 0o600 });
+    tightenPrivateFilePerms(CONFIG_PATH);
   } catch {
     // ignore
   }
@@ -479,12 +557,17 @@ function fmtDuration(sec) {
 function normalizeFsPath(rawPath) {
   let raw = String(rawPath || '').trim();
   if (!raw) return '';
-  if (raw.startsWith('file://')) {
+  if (raw === '~') {
+    raw = HOME;
+  } else if (raw.startsWith('~/') || raw.startsWith('~\\')) {
+    raw = path.join(HOME, raw.slice(2));
+  } else if (raw.startsWith('file://')) {
     try {
-      raw = decodeURIComponent(raw.replace(/^file:\/\//, ''));
+      raw = decodeURIComponent(raw.replace(/^file:\/\/(?:localhost)?/i, ''));
       if (/^\/[A-Za-z]:/.test(raw)) raw = raw.slice(1);
     } catch {
-      raw = raw.replace(/^file:\/\//, '');
+      raw = raw.replace(/^file:\/\/(?:localhost)?/i, '');
+      if (/^\/[A-Za-z]:/.test(raw)) raw = raw.slice(1);
     }
   }
   let norm = raw.replace(/\\/g, '/').replace(/\/+/g, '/');
@@ -506,17 +589,8 @@ function matchesCwdPrefix(rawPath, prefix) {
 }
 
 function normalizeRepoName(rawPathOrProject) {
-  let raw = String(rawPathOrProject || '').trim();
-  if (!raw) return 'general';
-  if (raw.startsWith('file://')) {
-    try {
-      raw = decodeURIComponent(raw.replace(/^file:\/\//, ''));
-      if (/^\/[A-Za-z]:/.test(raw)) raw = raw.slice(1);
-    } catch {
-      raw = raw.replace(/^file:\/\//, '');
-    }
-  }
-  const norm = raw.replace(/\\/g, '/');
+  const norm = normalizeFsPath(rawPathOrProject);
+  if (!norm) return 'general';
   // Fold `<repo>-worktrees/<branch>` to `<repo>`
   const wtMatch = norm.match(/([^/]+)-worktrees(?:\/|$)/);
   if (wtMatch) return wtMatch[1];
@@ -767,13 +841,40 @@ function shouldSkipKvCandidate(keyName, rawVal, isQuoted) {
   return false;
 }
 
+const KV_KEY_PATTERN =
+  '(?:[A-Za-z0-9_.-]{0,40}?(?:password|passwd|pwd|passphrase|secret|secret[_-]?key|api[_-]?key|apikey|access[_-]?key[_-]?secret|secret[_-]?access[_-]?key|private[_-]?key|client[_-]?secret|app[_-]?secret|jwt[_-]?secret|signing[_-]?secret|webhook[_-]?secret|encryption[_-]?key|master[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|ingest[_-]?token|session[_-]?token|bot[_-]?token)|初始密码|登录密码|数据库密码|管理员密码|新密码|原密码|密码|口令|密钥|秘钥|私钥|访问令牌)';
+
+const QUOTED_KV_RE = new RegExp(
+  `((?:^|[^A-Za-z0-9_])["']?(${KV_KEY_PATTERN})["']?\\s*(?:[:=：]|=>)\\s*)(["'\`])(?!\\[REDACTED)([^"'\\r\\n\`]{3,256})\\3`,
+  'gim',
+);
+
+const UNQUOTED_KV_RE = new RegExp(
+  `((?:^|[\\s,;({\\[，。；：、！？（）【】《》])(${KV_KEY_PATTERN})(?:\\s*(?:[:=：])|\\s+(?:是|为)\\s+)\\s*)(?!["'\`\\[\\{]|\\[REDACTED)([^\\s"',;)}\\]，。；、！？（）【】\\r\\n]{3,180})`,
+  'gim',
+);
+
+function safeSliceAfterRedaction(text, maxLen) {
+  if (!text || text.length <= maxLen) return text || '';
+  const cut = text.slice(0, maxLen);
+  const lastOpen = cut.lastIndexOf('[REDACTED:');
+  if (lastOpen !== -1 && cut.indexOf(']', lastOpen) === -1) {
+    const closeInFull = text.indexOf(']', lastOpen);
+    if (closeInFull !== -1 && closeInFull - lastOpen <= 40) {
+      return text.slice(0, closeInFull + 1);
+    }
+    return cut.slice(0, lastOpen);
+  }
+  return cut;
+}
+
 /**
  * Exhaustively redact secrets, credentials, tokens, connection strings, private keys, and PII.
  * Designed to be strictly idempotent (`redactSensitiveText(res.text).count === 0`).
  */
 export function redactSensitiveText(input) {
   if (typeof input !== 'string' || !input) {
-    return { text: input || '', count: 0, categories: [] };
+    return { text: '', count: 0, categories: [] };
   }
 
   let s = input;
@@ -784,89 +885,112 @@ export function redactSensitiveText(input) {
     cats.add(cat);
   };
 
-  // 1. Asymmetric Private Key Blocks (PEM / PGP / PuTTY / escaped JSON PEM)
-  s = s.replace(
-    /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?:\s+BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?:\s+BLOCK)?-----/g,
-    () => {
-      hit('PRIVATE_KEY');
-      return '[REDACTED:PRIVATE_KEY]';
-    },
-  );
-  s = s.replace(
-    /Private-Lines:\s*\d+\r?\n(?:[A-Za-z0-9+/=]{16,}\r?\n)+/g,
-    () => {
-      hit('PRIVATE_KEY');
-      return 'Private-Lines: [REDACTED:PUTTY_PRIVATE_KEY]\n';
-    },
-  );
+  // 1. Asymmetric Private Key Blocks (PEM / PGP / PuTTY / escaped JSON PEM / truncated PEM)
+  if (s.includes('-----BEGIN ')) {
+    s = s.replace(
+      /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?:\s+BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?:\s+BLOCK)?-----/g,
+      () => {
+        hit('PRIVATE_KEY');
+        return '[REDACTED:PRIVATE_KEY]';
+      },
+    );
+    // Fallback for truncated PEM private keys missing the END footer (e.g. cut at truncation boundary)
+    s = s.replace(
+      /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?:\s+BLOCK)?-----[\s\S]*$/g,
+      () => {
+        hit('PRIVATE_KEY');
+        return '[REDACTED:PRIVATE_KEY]';
+      },
+    );
+  }
+  if (s.includes('Private-Lines:')) {
+    s = s.replace(
+      /Private-Lines:\s*\d+\r?\n(?:[A-Za-z0-9+/=]{16,}\r?\n)+/g,
+      () => {
+        hit('PRIVATE_KEY');
+        return 'Private-Lines: [REDACTED:PUTTY_PRIVATE_KEY]\n';
+      },
+    );
+  }
 
   // 2. URI / DSN / JDBC / Connection Strings with embedded credentials
-  s = s.replace(
-    /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s:@'"`]+:)(?!\[REDACTED)([^@\s/'"`]{2,})(@)/g,
-    (_, p1, _pw, p3) => {
-      hit('URI_CREDENTIAL');
-      return `${p1}[REDACTED:URI_PASSWORD]${p3}`;
-    },
-  );
-  s = s.replace(
-    /([?&](?:password|passwd|pwd|secret|client_secret|app_secret|access_token|refresh_token|api_key|apikey|ingest_token|token|sig|AccountKey|SharedAccessKey)=)(?!\[REDACTED)([^&\s'"`#]{3,})/gi,
-    (_, p1, val) => {
-      if (/^(?:\$\{[A-Za-z0-9_]+\}|<[^>]+>|\*+)$/.test(val)) return `${p1}${val}`;
-      hit('URI_CREDENTIAL');
-      return `${p1}[REDACTED:URL_SECRET]`;
-    },
-  );
-  s = s.replace(
-    /(\b(?:AccountKey|SharedAccessKey)\s*=\s*)(?!\[REDACTED)([A-Za-z0-9+/=]{20,})/gi,
-    (_, p1) => {
-      hit('CLOUD_KEY');
-      return `${p1}[REDACTED:CLOUD_KEY]`;
-    },
-  );
-  s = s.replace(
-    /((?:Server|Data\s+Source|Host)\s*=\s*[^;\r\n]{2,};[^\r\n]*?\b(?:Password|Pwd)\s*=\s*)(?!\[REDACTED)([^;\r\n'"`]{2,})/gi,
-    (_, p1) => {
-      hit('URI_CREDENTIAL');
-      return `${p1}[REDACTED:DB_PASSWORD]`;
-    },
-  );
+  const hasScheme = s.includes('://');
+  if (hasScheme) {
+    s = s.replace(
+      /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s:@'"`]+:)(?!\[REDACTED)([^@\s/'"`]{2,})(@)/g,
+      (_, p1, _pw, p3) => {
+        hit('URI_CREDENTIAL');
+        return `${p1}[REDACTED:URI_PASSWORD]${p3}`;
+      },
+    );
+  }
+  if (s.includes('=') && (s.includes('?') || s.includes('&'))) {
+    s = s.replace(
+      /([?&](?:password|passwd|pwd|secret|client_secret|app_secret|access_token|refresh_token|api_key|apikey|ingest_token|token|sig|AccountKey|SharedAccessKey)=)(?!\[REDACTED)([^&\s'"`#]{3,})/gi,
+      (_, p1, val) => {
+        if (/^(?:\$\{[A-Za-z0-9_]+\}|<[^>]+>|\*+)$/.test(val)) return `${p1}${val}`;
+        hit('URI_CREDENTIAL');
+        return `${p1}[REDACTED:URL_SECRET]`;
+      },
+    );
+  }
+  if (s.includes('=')) {
+    s = s.replace(
+      /(\b(?:AccountKey|SharedAccessKey)\s*=\s*)(?!\[REDACTED)([A-Za-z0-9+/=]{20,})/gi,
+      (_, p1) => {
+        hit('CLOUD_KEY');
+        return `${p1}[REDACTED:CLOUD_KEY]`;
+      },
+    );
+    if (s.includes(';')) {
+      s = s.replace(
+        /((?:Server|Data\s+Source|Host)\s*=\s*[^;\r\n]{2,};[^\r\n]*?\b(?:Password|Pwd)\s*=\s*)(?!\[REDACTED)([^;\r\n'"`]{2,})/gi,
+        (_, p1) => {
+          hit('URI_CREDENTIAL');
+          return `${p1}[REDACTED:DB_PASSWORD]`;
+        },
+      );
+    }
+  }
 
   // 3. Enterprise IM Webhooks (Feishu / Lark / DingTalk / WeCom / Slack / Discord)
-  s = s.replace(
-    /(https?:\/\/open\.(?:feishu\.cn|larksuite\.com)\/open-apis\/bot\/v2\/hook\/)(?!\[REDACTED)[A-Za-z0-9_-]{12,}/gi,
-    (_, p1) => {
-      hit('IM_WEBHOOK');
-      return `${p1}[REDACTED:FEISHU_HOOK]`;
-    },
-  );
-  s = s.replace(
-    /(https?:\/\/oapi\.dingtalk\.com\/robot\/send\?access_token=)(?!\[REDACTED)[A-Za-z0-9_-]{12,}/gi,
-    (_, p1) => {
-      hit('IM_WEBHOOK');
-      return `${p1}[REDACTED:DINGTALK_TOKEN]`;
-    },
-  );
-  s = s.replace(
-    /(https?:\/\/qyapi\.weixin\.qq\.com\/cgi-bin\/webhook\/send\?key=)(?!\[REDACTED)[A-Za-z0-9-]{12,}/gi,
-    (_, p1) => {
-      hit('IM_WEBHOOK');
-      return `${p1}[REDACTED:WECOM_KEY]`;
-    },
-  );
-  s = s.replace(
-    /(https?:\/\/hooks\.slack\.com\/services\/)(?!\[REDACTED)T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]+/g,
-    (_, p1) => {
-      hit('IM_WEBHOOK');
-      return `${p1}[REDACTED:SLACK_WEBHOOK]`;
-    },
-  );
-  s = s.replace(
-    /(https?:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/)(?!\[REDACTED)[A-Za-z0-9_-]+/gi,
-    (_, p1) => {
-      hit('IM_WEBHOOK');
-      return `${p1}[REDACTED:DISCORD_WEBHOOK]`;
-    },
-  );
+  if (hasScheme) {
+    s = s.replace(
+      /(https?:\/\/open\.(?:feishu\.cn|larksuite\.com)\/open-apis\/bot\/v2\/hook\/)(?!\[REDACTED)[A-Za-z0-9_-]{12,}/gi,
+      (_, p1) => {
+        hit('IM_WEBHOOK');
+        return `${p1}[REDACTED:FEISHU_HOOK]`;
+      },
+    );
+    s = s.replace(
+      /(https?:\/\/oapi\.dingtalk\.com\/robot\/send\?access_token=)(?!\[REDACTED)[A-Za-z0-9_-]{12,}/gi,
+      (_, p1) => {
+        hit('IM_WEBHOOK');
+        return `${p1}[REDACTED:DINGTALK_TOKEN]`;
+      },
+    );
+    s = s.replace(
+      /(https?:\/\/qyapi\.weixin\.qq\.com\/cgi-bin\/webhook\/send\?key=)(?!\[REDACTED)[A-Za-z0-9-]{12,}/gi,
+      (_, p1) => {
+        hit('IM_WEBHOOK');
+        return `${p1}[REDACTED:WECOM_KEY]`;
+      },
+    );
+    s = s.replace(
+      /(https?:\/\/hooks\.slack\.com\/services\/)(?!\[REDACTED)T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]+/g,
+      (_, p1) => {
+        hit('IM_WEBHOOK');
+        return `${p1}[REDACTED:SLACK_WEBHOOK]`;
+      },
+    );
+    s = s.replace(
+      /(https?:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/)(?!\[REDACTED)[A-Za-z0-9_-]+/gi,
+      (_, p1) => {
+        hit('IM_WEBHOOK');
+        return `${p1}[REDACTED:DISCORD_WEBHOOK]`;
+      },
+    );
+  }
 
   // 4. AI / LLM Provider API Keys (OpenAI, Anthropic, Gemini, OpenRouter, Groq, xAI, HF, DeepSeek, Bailian, Zhipu, Coze, Dify, etc.)
   s = s.replace(
@@ -894,16 +1018,20 @@ export function redactSensitiveText(input) {
       return '[REDACTED:TOKEN]';
     },
   );
-  s = s.replace(/(_authToken\s*=\s*)(?!\[REDACTED)([^\s'"`]+)/g, (_, p1) => {
-    hit('PLATFORM_TOKEN');
-    return `${p1}[REDACTED:NPM_TOKEN]`;
-  });
+  if (s.includes('_authToken')) {
+    s = s.replace(/(_authToken\s*=\s*)(?!\[REDACTED)([^\s'"`]+)/g, (_, p1) => {
+      hit('PLATFORM_TOKEN');
+      return `${p1}[REDACTED:NPM_TOKEN]`;
+    });
+  }
 
   // 7. JWTs, HTTP Auth Headers, Cookies & CLI Password Flags
-  s = s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, () => {
-    hit('JWT');
-    return '[REDACTED:JWT]';
-  });
+  if (s.includes('eyJ')) {
+    s = s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, () => {
+      hit('JWT');
+      return '[REDACTED:JWT]';
+    });
+  }
   s = s.replace(
     /(\b(?:Proxy-)?Authorization\s*[:=]\s*["']?(?:Bearer|Basic|Token|Digest|ApiKey)\s+)(?!\[REDACTED)([A-Za-z0-9._~+/=-]{8,})/gi,
     (_, p1) => {
@@ -911,72 +1039,79 @@ export function redactSensitiveText(input) {
       return `${p1}[REDACTED:AUTH_TOKEN]`;
     },
   );
-  s = s.replace(/(\bBearer\s+)(?!\[REDACTED)([A-Za-z0-9._~+/-]{16,}=*)/g, (_, p1) => {
-    hit('AUTH_HEADER');
-    return `${p1}[REDACTED:BEARER_TOKEN]`;
-  });
-  s = s.replace(
-    /(\b(?:X-API-Key|X-Auth-Token|X-Access-Token|X-Ingest-Token)\s*:\s*["']?)(?!\[REDACTED)([^\s'"`\r\n]{8,})/gi,
-    (_, p1) => {
+  if (s.includes('Bearer')) {
+    s = s.replace(/(\bBearer\s+)(?!\[REDACTED)([A-Za-z0-9._~+/-]{16,}=*)/g, (_, p1) => {
       hit('AUTH_HEADER');
-      return `${p1}[REDACTED:HEADER_TOKEN]`;
-    },
-  );
-  s = s.replace(/(\b(?:Set-)?Cookie\s*:\s*)(?!\[REDACTED)([^\r\n'"`]{12,})/gi, (_, p1) => {
-    hit('COOKIE');
-    return `${p1}[REDACTED:COOKIE]`;
-  });
+      return `${p1}[REDACTED:BEARER_TOKEN]`;
+    });
+  }
+  if (s.includes(':')) {
+    s = s.replace(
+      /(\b(?:X-API-Key|X-Auth-Token|X-Access-Token|X-Ingest-Token)\s*:\s*["']?)(?!\[REDACTED)([^\s'"`\r\n]{8,})/gi,
+      (_, p1) => {
+        hit('AUTH_HEADER');
+        return `${p1}[REDACTED:HEADER_TOKEN]`;
+      },
+    );
+    s = s.replace(/(\b(?:Set-)?Cookie\s*:\s*)(?!\[REDACTED)([^\r\n'"`]{12,})/gi, (_, p1) => {
+      hit('COOKIE');
+      return `${p1}[REDACTED:COOKIE]`;
+    });
+  }
   // Shell / CLI password & secret flags
-  s = s.replace(/(\bsshpass\s+-p\s*["']?)(?!\[REDACTED)([^\s'"`]+)/g, (_, p1) => {
-    hit('CLI_SECRET');
-    return `${p1}[REDACTED:SSH_PASSWORD]`;
-  });
-  s = s.replace(/(\bcurl\b[^\r\n]*?\s(?:-u|--user)\s+["']?[^:\s'"`]+:)(?!\[REDACTED)([^\s'"`]+)/g, (_, p1) => {
-    hit('CLI_SECRET');
-    return `${p1}[REDACTED:BASIC_AUTH]`;
-  });
-  s = s.replace(/(\b(?:mysql|mysqldump|mariadb)\b[^\r\n]*?\s-p)(?!\[REDACTED|\s)([^\s'"`]+)/g, (_, p1) => {
-    hit('CLI_SECRET');
-    return `${p1}[REDACTED:DB_PASSWORD]`;
-  });
-  s = s.replace(/(\bredis-cli\b[^\r\n]*?\s-a\s+["']?)(?!\[REDACTED)([^\s'"`]+)/g, (_, p1) => {
-    hit('CLI_SECRET');
-    return `${p1}[REDACTED:REDIS_PASSWORD]`;
-  });
-  s = s.replace(/(\b(?:docker|podman|helm)\s+login\b[^\r\n]*?\s(?:-p|--password)\s+["']?)(?!\[REDACTED)([^\s'"`]+)/g, (_, p1) => {
-    hit('CLI_SECRET');
-    return `${p1}[REDACTED:REGISTRY_PASSWORD]`;
-  });
+  if (s.includes('sshpass')) {
+    s = s.replace(/(\bsshpass\s+-p\s*["']?)(?!\[REDACTED)([^\s'"`]+)/g, (_, p1) => {
+      hit('CLI_SECRET');
+      return `${p1}[REDACTED:SSH_PASSWORD]`;
+    });
+  }
+  if (s.includes('curl')) {
+    s = s.replace(/(\bcurl\b[^\r\n]*?\s(?:-u|--user)\s+["']?[^:\s'"`]+:)(?!\[REDACTED)([^\s'"`]+)/g, (_, p1) => {
+      hit('CLI_SECRET');
+      return `${p1}[REDACTED:BASIC_AUTH]`;
+    });
+  }
+  if (s.includes('-p')) {
+    s = s.replace(/(\b(?:mysql|mysqldump|mariadb)\b[^\r\n]*?\s-p)(?!\[REDACTED|\s)([^\s'"`]+)/g, (_, p1) => {
+      hit('CLI_SECRET');
+      return `${p1}[REDACTED:DB_PASSWORD]`;
+    });
+  }
+  if (s.includes('redis-cli')) {
+    s = s.replace(/(\bredis-cli\b[^\r\n]*?\s-a\s+["']?)(?!\[REDACTED)([^\s'"`]+)/g, (_, p1) => {
+      hit('CLI_SECRET');
+      return `${p1}[REDACTED:REDIS_PASSWORD]`;
+    });
+  }
+  if (s.includes('login')) {
+    s = s.replace(/(\b(?:docker|podman|helm)\s+login\b[^\r\n]*?\s(?:-p|--password)\s+["']?)(?!\[REDACTED)([^\s'"`]+)/g, (_, p1) => {
+      hit('CLI_SECRET');
+      return `${p1}[REDACTED:REGISTRY_PASSWORD]`;
+    });
+  }
   // Shell fallback defaults `${SECRET_VAR:-actualSecret}`
-  s = s.replace(
-    /(\$\{[A-Za-z0-9_]*(?:PASSWORD|PASSWD|PWD|SECRET|TOKEN|API_KEY|PRIVATE_KEY)[A-Za-z0-9_]*:-)(?!\[REDACTED)([^}\s]+)(\})/gi,
-    (_, p1, _v, p3) => {
-      hit('CREDENTIAL');
-      return `${p1}[REDACTED:DEFAULT_SECRET]${p3}`;
-    },
-  );
+  if (s.includes(':-')) {
+    s = s.replace(
+      /(\$\{[A-Za-z0-9_]*(?:PASSWORD|PASSWD|PWD|SECRET|TOKEN|API_KEY|PRIVATE_KEY)[A-Za-z0-9_]*:-)(?!\[REDACTED)([^}\s]+)(\})/gi,
+      (_, p1, _v, p3) => {
+        hit('CREDENTIAL');
+        return `${p1}[REDACTED:DEFAULT_SECRET]${p3}`;
+      },
+    );
+  }
 
   // 8. Generic Key-Value Credential Assignments (English + Chinese: .env, JSON, YAML, TOML, Code, Prose)
   // 8a. Quoted values: `password = "xxx"`, `"clientSecret": 'xxx'`, `密码: "xxx"`
-  const kvKeyPattern =
-    '(?:[A-Za-z0-9_.-]{0,40}?(?:password|passwd|pwd|passphrase|secret|secret[_-]?key|api[_-]?key|apikey|access[_-]?key[_-]?secret|secret[_-]?access[_-]?key|private[_-]?key|client[_-]?secret|app[_-]?secret|jwt[_-]?secret|signing[_-]?secret|webhook[_-]?secret|encryption[_-]?key|master[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|ingest[_-]?token|session[_-]?token|bot[_-]?token)|初始密码|登录密码|数据库密码|管理员密码|新密码|原密码|密码|口令|密钥|秘钥|私钥|访问令牌)';
-
-  const quotedKvRe = new RegExp(
-    `((?:^|[^A-Za-z0-9_])["']?(${kvKeyPattern})["']?\\s*(?:[:=：]|=>)\\s*)(["'\`])(?!\\[REDACTED)([^"'\\r\\n\`]{3,256})\\3`,
-    'gim',
-  );
-  s = s.replace(quotedKvRe, (full, prefix, keyName, quote, val) => {
+  QUOTED_KV_RE.lastIndex = 0;
+  s = s.replace(QUOTED_KV_RE, (full, prefix, keyName, quote, val) => {
     if (shouldSkipKvCandidate(keyName, val, true)) return full;
     hit('CREDENTIAL');
     return `${prefix}${quote}[REDACTED:CREDENTIAL]${quote}`;
   });
 
   // 8b. Unquoted values: `.env` `DB_PASSWORD=xxx`, YAML `password: xxx`, Chinese `密码：Abc12345` / `密码是 123456`
-  const unquotedKvRe = new RegExp(
-    `((?:^|[\\s,;({\\[，。；：、！？（）【】《》])(${kvKeyPattern})(?:\\s*(?:[:=：])|\\s+(?:是|为)\\s+)\\s*)(?!["'\`\\[\\{]|\\[REDACTED)([^\\s"',;)}\\]，。；、！？（）【】\\r\\n]{3,180})`,
-    'gim',
-  );
-  s = s.replace(unquotedKvRe, (full, prefix, keyName, val) => {
+  UNQUOTED_KV_RE.lastIndex = 0;
+  s = s.replace(UNQUOTED_KV_RE, (full, prefix, keyName, val) => {
     if (shouldSkipKvCandidate(keyName, val, false)) return full;
     hit('CREDENTIAL');
     return `${prefix}[REDACTED:CREDENTIAL]`;
@@ -1009,24 +1144,26 @@ export function redactSensitiveText(input) {
   );
 
   // 9d. Email Addresses (preserving first char + domain, skipping technical placeholders & @2x.png asset names)
-  s = s.replace(
-    /(?<![A-Za-z0-9._%+-])([A-Za-z0-9])[A-Za-z0-9._%+-]{1,63}@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.([A-Za-z]{2,12}))\b/g,
-    (full, firstChar, domain, tld) => {
-      const domLow = domain.toLowerCase();
-      if (SAFE_EMAIL_DOMAINS.has(domLow) || ASSET_EXT_SET.has(tld.toLowerCase())) return full;
-      hit('PII_EMAIL');
-      return `${firstChar}***@${domain}`;
-    },
-  );
+  if (s.includes('@')) {
+    s = s.replace(
+      /(?<![A-Za-z0-9._%+-])([A-Za-z0-9])[A-Za-z0-9._%+-]{1,63}@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.([A-Za-z]{2,12}))\b/g,
+      (full, firstChar, domain, tld) => {
+        const domLow = domain.toLowerCase();
+        if (SAFE_EMAIL_DOMAINS.has(domLow) || ASSET_EXT_SET.has(tld.toLowerCase())) return full;
+        hit('PII_EMAIL');
+        return `${firstChar}***@${domain}`;
+      },
+    );
 
-  // 9e. SSH user@IPv4 & Private/Sensitive Server IPv4
-  s = s.replace(
-    /\b([a-zA-Z_][a-zA-Z0-9_.-]{0,30}@)(?!127\.0\.0\.1\b|0\.0\.0\.0\b)((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})\b/g,
-    (_, userAt) => {
-      hit('INFRA_IP');
-      return `${userAt}[REDACTED:SSH_IP]`;
-    },
-  );
+    // 9e. SSH user@IPv4 & Private/Sensitive Server IPv4
+    s = s.replace(
+      /\b([a-zA-Z_][a-zA-Z0-9_.-]{0,30}@)(?!127\.0\.0\.1\b|0\.0\.0\.0\b)((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})\b/g,
+      (_, userAt) => {
+        hit('INFRA_IP');
+        return `${userAt}[REDACTED:SSH_IP]`;
+      },
+    );
+  }
   // Public IPv4 attached to sensitive DB / SSH / Admin ports
   s = s.replace(
     /(?<![\d.vV])(?!127\.0\.0\.1\b|0\.0\.0\.0\b)((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]\d?)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})(:(?:22|3306|5432|6379|27017|9200|5672|1433|1521|3389)\b)/g,
@@ -1091,6 +1228,7 @@ function buildTurnRecords(rawTurns, meta, startCn, sealedWeeks, weeksMap, seenTu
   const pref = agentPrefix(meta.agent);
   const shortSid = meta.shortId || shortHash(meta.sessionId);
   let prevEndMs = 0;
+  let droppedAfterEnd = false;
 
   rawTurns.forEach((t, idx) => {
     if (!t.time) return;
@@ -1104,7 +1242,12 @@ function buildTurnRecords(rawTurns, meta, startCn, sealedWeeks, weeksMap, seenTu
       if (!turnFilterStats.minDate || dStr < turnFilterStats.minDate) turnFilterStats.minDate = dStr;
       if (!turnFilterStats.maxDate || dStr > turnFilterStats.maxDate) turnFilterStats.maxDate = dStr;
     }
-    if (t.time < startCn || (activeEndCn && t.time > activeEndCn)) {
+    if (activeEndCn && t.time > activeEndCn) {
+      droppedAfterEnd = true;
+      turnFilterStats.outOfRange += 1;
+      return;
+    }
+    if (t.time < startCn) {
       turnFilterStats.outOfRange += 1;
       return;
     }
@@ -1134,12 +1277,12 @@ function buildTurnRecords(rawTurns, meta, startCn, sealedWeeks, weeksMap, seenTu
       rawFinalOut = `${outs[outs.length - 2]}\n\n---\n\n${rawFinalOut}`;
     }
 
-    // Client-side pre-upload secret & PII redaction (plaintext secrets NEVER leave local machine!)
+    // Client-side pre-upload secret & PII redaction BEFORE truncation (plaintext secrets NEVER leave local machine!)
     const redP = redactSensitiveText(rawDisplayPrompt);
-    const redO = redactSensitiveText(rawFinalOut.slice(0, 14000));
+    const redO = redactSensitiveText(rawFinalOut);
     const redQa = qaShortRaw ? redactSensitiveText(qaShortRaw).text : null;
-    const displayPrompt = redP.text;
-    const finalOut = redO.text;
+    const displayPrompt = safeSliceAfterRedaction(redP.text, 6000);
+    const finalOut = safeSliceAfterRedaction(redO.text, 14000);
     const redactedCount = redP.count + redO.count;
     totalRedactedHits += redactedCount;
 
@@ -1179,7 +1322,54 @@ function buildTurnRecords(rawTurns, meta, startCn, sealedWeeks, weeksMap, seenTu
     });
   });
 
-  return out;
+  return { built: out, droppedAfterEnd };
+}
+
+function commitSessionTurns(
+  ctx,
+  {
+    sessionId,
+    shortId,
+    repo,
+    agent,
+    mode = 'single',
+    childCount = 0,
+    startedCn = '',
+    endedCn = '',
+    msgCount = 0,
+    turns = [],
+    nativeMtime = 0,
+    filterTurns = null,
+  },
+) {
+  const { built, droppedAfterEnd } = buildTurnRecords(
+    turns,
+    { sessionId, shortId, repo, agent, mode },
+    ctx.startCn,
+    ctx.sealedWeeks,
+    ctx.weeksMap,
+    ctx.seenTurnIds,
+  );
+  const finalTurns = typeof filterTurns === 'function' ? filterTurns(built) : built;
+  if (finalTurns.length > 0) {
+    ctx.turnsToPush.push(...finalTurns);
+  }
+  // Never advance session watermark to full native_mtime if turns were truncated by --until or nothing was emitted
+  const truncatedByUntil = droppedAfterEnd || Boolean(ctx.endCn && endedCn && endedCn > ctx.endCn);
+  if (finalTurns.length > 0 && !truncatedByUntil) {
+    ctx.recordWatermark(sessionId, {
+      repo,
+      agent,
+      mode,
+      child_count: childCount,
+      started_cn: startedCn,
+      ended_cn: endedCn,
+      message_count: msgCount,
+      extracted_turns: turns.length,
+      native_mtime: nativeMtime,
+    });
+  }
+  return finalTurns.length;
 }
 
 // ---------------------------------------------------------------------------
@@ -1208,7 +1398,6 @@ function parseCodexSessionFile(fp) {
   let outTok = 0;
   let totTok = 0;
   let msgCount = 0;
-  let toolCalls = 0;
   const turns = [];
   let cur = null;
 
@@ -1260,7 +1449,7 @@ function parseCodexSessionFile(fp) {
         msgCount += 1;
         const msg = cleanUserPrompt(payload.message || '');
         if (msg) {
-          const clipped = msg.slice(0, 6000);
+          const clipped = msg.slice(0, MAX_RAW_CAPTURE_CHARS);
           if (!cur || cur.prompt !== clipped) {
             if (cur) turns.push(cur);
             const cn = toCnStr(ms);
@@ -1271,21 +1460,20 @@ function parseCodexSessionFile(fp) {
         msgCount += 1;
         const txt = String(payload.message || '').trim();
         if (txt && cur) {
-          cur.outputs.push(txt.slice(0, 14000));
+          cur.outputs.push(txt.slice(0, MAX_RAW_CAPTURE_CHARS));
           if (ms) cur.endTime = toCnStr(ms);
         }
       }
     } else if (otype === 'response_item') {
       const rtype = payload.type;
       if (rtype === 'function_call' || rtype === 'custom_tool_call') {
-        toolCalls += 1;
         msgCount += 1;
         if (cur) cur.toolCalls += 1;
       } else if (rtype === 'message' && payload.role === 'user') {
         msgCount += 1;
         const msg = cleanUserPrompt(extractTextFromBlocks(payload.content));
         if (msg) {
-          const clipped = msg.slice(0, 6000);
+          const clipped = msg.slice(0, MAX_RAW_CAPTURE_CHARS);
           if (!cur || cur.prompt !== clipped) {
             if (cur) turns.push(cur);
             const cn = toCnStr(ms);
@@ -1295,9 +1483,12 @@ function parseCodexSessionFile(fp) {
       } else if (rtype === 'message' && payload.role === 'assistant' && cur) {
         msgCount += 1;
         const txt = extractTextFromBlocks(payload.content);
-        if (txt && (!cur.outputs.length || cur.outputs[cur.outputs.length - 1] !== txt.slice(0, 14000))) {
-          cur.outputs.push(txt.slice(0, 14000));
-          if (ms) cur.endTime = toCnStr(ms);
+        if (txt) {
+          const clippedOut = txt.slice(0, MAX_RAW_CAPTURE_CHARS);
+          if (!cur.outputs.length || cur.outputs[cur.outputs.length - 1] !== clippedOut) {
+            cur.outputs.push(clippedOut);
+            if (ms) cur.endTime = toCnStr(ms);
+          }
         }
       }
     }
@@ -1315,7 +1506,6 @@ function parseCodexSessionFile(fp) {
     endedCn: toCnStr(endedMs || startedMs),
     mtime,
     msgCount,
-    toolCalls,
     turns,
     inputTokens: inTok,
     cachedTokens: cacheTok,
@@ -1377,7 +1567,7 @@ function collectCodex(dirs, ctx) {
       mode,
       started_cn: s.startedCn,
       ended_cn: s.endedCn,
-      title: makeTitle(s.turns[0]?.prompt || s.uuid),
+      title: makeTitle(redactSensitiveText(s.turns[0]?.prompt || s.uuid).text),
       user_turns: s.turns.length,
       child_count: children.length,
       parent_msgs: s.msgCount,
@@ -1405,25 +1595,18 @@ function collectCodex(dirs, ctx) {
       continue;
     }
 
-    const turns = buildTurnRecords(
-      s.turns,
-      { sessionId: s.sessionId, shortId: s.uuid.slice(0, 8), repo: s.repo, agent: 'codex', mode },
-      ctx.startCn,
-      ctx.sealedWeeks,
-      ctx.weeksMap,
-      ctx.seenTurnIds,
-    );
-    ctx.turnsToPush.push(...turns);
-    ctx.recordWatermark(s.sessionId, {
+    commitSessionTurns(ctx, {
+      sessionId: s.sessionId,
+      shortId: s.uuid.slice(0, 8),
       repo: s.repo,
       agent: 'codex',
       mode,
-      child_count: children.length,
-      started_cn: s.startedCn,
-      ended_cn: s.endedCn,
-      message_count: s.msgCount,
-      extracted_turns: s.turns.length,
-      native_mtime: s.mtime,
+      childCount: children.length,
+      startedCn: s.startedCn,
+      endedCn: s.endedCn,
+      msgCount: s.msgCount,
+      turns: s.turns,
+      nativeMtime: s.mtime,
     });
   }
 
@@ -1453,7 +1636,6 @@ function parseAntigravityTranscript(tf, startMs) {
   let workTok = 0;
   let proseTok = 0;
   let orchSteps = 0;
-  let workSteps = 0;
   let orchSec = 0;
   let workSec = 0;
   let totalIn = 0;
@@ -1497,7 +1679,7 @@ function parseAntigravityTranscript(tf, startMs) {
           if (!firstPrompt) firstPrompt = cleaned.slice(0, 200);
           if (cur) turns.push(cur);
           const cn = toCnStr(ms);
-          cur = { time: cn, endTime: cn, prompt: cleaned.slice(0, 6000), outputs: [], toolCalls: 0 };
+          cur = { time: cn, endTime: cn, prompt: cleaned.slice(0, MAX_RAW_CAPTURE_CHARS), outputs: [], toolCalls: 0 };
         }
       }
     } else if (st === 'GENERIC' && content.includes('conversationId')) {
@@ -1509,7 +1691,7 @@ function parseAntigravityTranscript(tf, startMs) {
       if (cur) {
         cur.toolCalls += tcs.length;
         const txt = String(s.response || s.content || '').trim();
-        if (txt) cur.outputs.push(txt.slice(0, 14000));
+        if (txt) cur.outputs.push(txt.slice(0, MAX_RAW_CAPTURE_CHARS));
         if (ms) cur.endTime = toCnStr(ms);
       }
 
@@ -1535,7 +1717,6 @@ function parseAntigravityTranscript(tf, startMs) {
         } else {
           cat = 'work';
           workTok += tot;
-          workSteps += 1;
         }
         if (ms && prevMs && ms >= prevMs && ms - prevMs <= 600_000) {
           if (cat === 'orch') orchSec += (ms - prevMs) / 1000;
@@ -1565,7 +1746,6 @@ function parseAntigravityTranscript(tf, startMs) {
     workTok,
     proseTok,
     orchSteps,
-    workSteps,
     totalTokens: totalIn + totalCache + totalOut,
     cacheTokens: totalCache,
     orchMin: Math.round((orchSec / 60) * 10) / 10,
@@ -1583,8 +1763,9 @@ function collectAntigravity(roots, ctx) {
     const childrenByParent = new Map();
     const sumDbPath = path.join(root.dir, 'conversation_summaries.db');
     if (fs.existsSync(sumDbPath)) {
+      let db;
       try {
-        const db = new DatabaseSync(sumDbPath, { readOnly: true });
+        db = new DatabaseSync(sumDbPath, { readOnly: true });
         const rows = db
           .prepare(
             `SELECT conversation_id, title, step_count, last_modified_time, workspace_uris, parent_conversation_id
@@ -1594,16 +1775,13 @@ function collectAntigravity(roots, ctx) {
         for (const r of rows) {
           const cid = String(r.conversation_id || '').toLowerCase();
           if (!cid) continue;
-          let wsUri = '';
           let wsUris = [];
           if (r.workspace_uris) {
             try {
               const parsed = JSON.parse(String(r.workspace_uris));
               if (Array.isArray(parsed) && parsed.length) {
                 wsUris = parsed.map((u) => String(u || '')).filter(Boolean);
-                wsUri = wsUris[0] || '';
-              } else if (typeof parsed === 'string') {
-                wsUri = parsed;
+              } else if (typeof parsed === 'string' && parsed) {
                 wsUris = [parsed];
               }
             } catch {
@@ -1611,7 +1789,6 @@ function collectAntigravity(roots, ctx) {
                 .split(',')
                 .map((u) => u.trim())
                 .filter(Boolean);
-              wsUri = wsUris[0] || '';
             }
           }
           const parentId = r.parent_conversation_id ? String(r.parent_conversation_id).toLowerCase() : '';
@@ -1620,7 +1797,6 @@ function collectAntigravity(roots, ctx) {
             title: String(r.title || ''),
             stepCount: Number(r.step_count || 0),
             lastModifiedCn: toCnStr(r.last_modified_time),
-            wsUri,
             wsUris,
             parentId,
           });
@@ -1630,9 +1806,14 @@ function collectAntigravity(roots, ctx) {
             childrenByParent.set(parentId, arr);
           }
         }
-        db.close();
-      } catch {
-        // DB may be locked or absent on some installs; fall back to brain/ scan
+      } catch (err) {
+        console.warn(`⚠️ 读取 Antigravity 摘要库失败 (${sumDbPath}): ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        try {
+          db?.close();
+        } catch {
+          // ignore
+        }
       }
     }
 
@@ -1682,7 +1863,7 @@ function collectAntigravity(roots, ctx) {
       const lastCn = p.lastCn || meta?.lastModifiedCn || '';
       if (lastCn && lastCn < ctx.startCn && (!p.firstCn || p.firstCn < ctx.startCn)) continue;
 
-      const wsCandidates = meta?.wsUris?.length ? meta.wsUris : meta?.wsUri ? [meta.wsUri] : [];
+      const wsCandidates = meta?.wsUris || [];
       let wsUri = wsCandidates[0] || '';
       if (ctx.cwdPrefix) {
         const matched = wsCandidates.find((u) => ctx.matchesCwd(u));
@@ -1694,7 +1875,7 @@ function collectAntigravity(roots, ctx) {
       if (!ctx.claimSession(sessionId, cid)) continue;
 
       const repo = normalizeRepoName(wsUri);
-      ctx.registerProject(repo, wsUri.replace(/^file:\/\//, ''));
+      ctx.registerProject(repo, normalizeFsPath(wsUri));
 
       const childCids = (childrenByParent.get(cid) || []).filter((x) => x !== cid);
       const mode = childCids.length > 0 ? 'swarm' : 'single';
@@ -1737,25 +1918,18 @@ function collectAntigravity(roots, ctx) {
         continue;
       }
 
-      const turns = buildTurnRecords(
-        p.turns,
-        { sessionId, shortId: cid.slice(0, 8), repo, agent: root.agent, mode },
-        ctx.startCn,
-        ctx.sealedWeeks,
-        ctx.weeksMap,
-        ctx.seenTurnIds,
-      );
-      ctx.turnsToPush.push(...turns);
-      ctx.recordWatermark(sessionId, {
+      commitSessionTurns(ctx, {
+        sessionId,
+        shortId: cid.slice(0, 8),
         repo,
         agent: root.agent,
         mode,
-        child_count: childCids.length,
-        started_cn: p.firstCn,
-        ended_cn: lastCn,
-        message_count: msgCount,
-        extracted_turns: p.turns.length,
-        native_mtime: p.mtime,
+        childCount: childCids.length,
+        startedCn: p.firstCn,
+        endedCn: lastCn,
+        msgCount,
+        turns: p.turns,
+        nativeMtime: p.mtime,
       });
     }
   }
@@ -1782,6 +1956,12 @@ function collectClaudeCode(dirs, ctx) {
     const mtime = Math.floor(stat.mtimeMs / 1000);
     const rawUuid = (path.basename(fp, '.jsonl').match(UUID_RE)?.[0] || path.basename(fp, '.jsonl')).toLowerCase();
     const sessionId = `claude:${rawUuid}`;
+
+    if (ctx.canSkipByMtimeBeforeRead(sessionId, mtime, rawUuid)) {
+      ctx.claimSession(sessionId, rawUuid);
+      ctx.skippedUnchanged += 1;
+      continue;
+    }
 
     let text;
     try {
@@ -1820,7 +2000,7 @@ function collectClaudeCode(dirs, ctx) {
         if (txt) {
           if (cur) turns.push(cur);
           const cn = toCnStr(ms);
-          cur = { time: cn, endTime: cn, prompt: txt.slice(0, 6000), outputs: [], toolCalls: 0 };
+          cur = { time: cn, endTime: cn, prompt: txt.slice(0, MAX_RAW_CAPTURE_CHARS), outputs: [], toolCalls: 0 };
         }
       } else if (o.type === 'assistant' && o.message && cur) {
         msgCount += 1;
@@ -1830,7 +2010,7 @@ function collectClaudeCode(dirs, ctx) {
         }
         const txt = extractTextFromBlocks(o.message.content);
         if (txt) {
-          cur.outputs.push(txt.slice(0, 14000));
+          cur.outputs.push(txt.slice(0, MAX_RAW_CAPTURE_CHARS));
           if (ms) cur.endTime = toCnStr(ms);
         }
       }
@@ -1852,25 +2032,16 @@ function collectClaudeCode(dirs, ctx) {
       continue;
     }
 
-    const built = buildTurnRecords(
-      turns,
-      { sessionId, shortId: rawUuid.slice(0, 8), repo, agent: 'claude', mode: 'single' },
-      ctx.startCn,
-      ctx.sealedWeeks,
-      ctx.weeksMap,
-      ctx.seenTurnIds,
-    );
-    ctx.turnsToPush.push(...built);
-    ctx.recordWatermark(sessionId, {
+    commitSessionTurns(ctx, {
+      sessionId,
+      shortId: rawUuid.slice(0, 8),
       repo,
       agent: 'claude',
-      mode: 'single',
-      child_count: 0,
-      started_cn: startedCn,
-      ended_cn: endedCn,
-      message_count: msgCount,
-      extracted_turns: turns.length,
-      native_mtime: mtime,
+      startedCn,
+      endedCn,
+      msgCount,
+      turns,
+      nativeMtime: mtime,
     });
   }
 }
@@ -1893,6 +2064,12 @@ function collectWorkBuddy(dirs, ctx) {
     const mtime = Math.floor(stat.mtimeMs / 1000);
     const rawId = (path.basename(fp, '.jsonl').match(UUID_RE)?.[0] || path.basename(fp, '.jsonl')).toLowerCase();
     const sessionId = `workbuddy:${rawId}`;
+
+    if (ctx.canSkipByMtimeBeforeRead(sessionId, mtime)) {
+      ctx.claimSession(sessionId, rawId);
+      ctx.skippedUnchanged += 1;
+      continue;
+    }
 
     let text;
     try {
@@ -1931,7 +2108,7 @@ function collectWorkBuddy(dirs, ctx) {
           if (txt) {
             if (cur) turns.push(cur);
             const cn = toCnStr(ms);
-            cur = { time: cn, endTime: cn, prompt: txt.slice(0, 6000), outputs: [], toolCalls: 0 };
+            cur = { time: cn, endTime: cn, prompt: txt.slice(0, MAX_RAW_CAPTURE_CHARS), outputs: [], toolCalls: 0 };
           }
         } else if (role === 'assistant' && cur) {
           msgCount += 1;
@@ -1943,7 +2120,7 @@ function collectWorkBuddy(dirs, ctx) {
           }
           const txt = extractTextFromBlocks(o.content);
           if (txt) {
-            cur.outputs.push(txt.slice(0, 14000));
+            cur.outputs.push(txt.slice(0, MAX_RAW_CAPTURE_CHARS));
             if (ms) cur.endTime = toCnStr(ms);
           }
         }
@@ -1968,25 +2145,16 @@ function collectWorkBuddy(dirs, ctx) {
       continue;
     }
 
-    const built = buildTurnRecords(
-      turns,
-      { sessionId, shortId: rawId.slice(0, 8), repo, agent: 'workbuddy', mode: 'single' },
-      ctx.startCn,
-      ctx.sealedWeeks,
-      ctx.weeksMap,
-      ctx.seenTurnIds,
-    );
-    ctx.turnsToPush.push(...built);
-    ctx.recordWatermark(sessionId, {
+    commitSessionTurns(ctx, {
+      sessionId,
+      shortId: rawId.slice(0, 8),
       repo,
       agent: 'workbuddy',
-      mode: 'single',
-      child_count: 0,
-      started_cn: startedCn,
-      ended_cn: endedCn,
-      message_count: msgCount,
-      extracted_turns: turns.length,
-      native_mtime: mtime,
+      startedCn,
+      endedCn,
+      msgCount,
+      turns,
+      nativeMtime: mtime,
     });
   }
 }
@@ -2013,6 +2181,15 @@ function collectDeepSeekHarness(dirs, ctx) {
       continue;
     }
     const mtime = Math.floor(stat.mtimeMs / 1000);
+    const dirId = path.basename(path.dirname(fp)).toLowerCase();
+    const candidateUuid = (dirId.match(UUID_RE)?.[0] || dirId).toLowerCase();
+    const candidateSessionId = `deepseek-harness:${dirId}`;
+    if (ctx.canSkipByMtimeBeforeRead(candidateSessionId, mtime)) {
+      ctx.claimSession(candidateSessionId, candidateUuid);
+      ctx.skippedUnchanged += 1;
+      continue;
+    }
+
     const rawText = readPossiblyZstdText(fp);
     if (!rawText) continue;
 
@@ -2050,14 +2227,14 @@ function collectDeepSeekHarness(dirs, ctx) {
         if (txt) {
           if (cur) turns.push(cur);
           const cn = toCnStr(ms);
-          cur = { time: cn, endTime: cn, prompt: txt.slice(0, 6000), outputs: [], toolCalls: 0 };
+          cur = { time: cn, endTime: cn, prompt: txt.slice(0, MAX_RAW_CAPTURE_CHARS), outputs: [], toolCalls: 0 };
         }
       } else if (o.type === 'assistant/message' && cur) {
         msgCount += 1;
         const content = o.data?.message?.content ?? o.data?.content;
         const txt = extractTextFromBlocks(content);
         if (txt) {
-          cur.outputs.push(txt.slice(0, 14000));
+          cur.outputs.push(txt.slice(0, MAX_RAW_CAPTURE_CHARS));
           if (ms) cur.endTime = toCnStr(ms);
         }
       } else if (o.type === 'tool/call' && cur) {
@@ -2086,25 +2263,16 @@ function collectDeepSeekHarness(dirs, ctx) {
       continue;
     }
 
-    const built = buildTurnRecords(
-      turns,
-      { sessionId, shortId: uuidOnly.slice(0, 8), repo, agent: 'deepseek-harness', mode: 'single' },
-      ctx.startCn,
-      ctx.sealedWeeks,
-      ctx.weeksMap,
-      ctx.seenTurnIds,
-    );
-    ctx.turnsToPush.push(...built);
-    ctx.recordWatermark(sessionId, {
+    commitSessionTurns(ctx, {
+      sessionId,
+      shortId: uuidOnly.slice(0, 8),
       repo,
       agent: 'deepseek-harness',
-      mode: 'single',
-      child_count: 0,
-      started_cn: startedCn,
-      ended_cn: endedCn,
-      message_count: msgCount,
-      extracted_turns: turns.length,
-      native_mtime: mtime,
+      startedCn,
+      endedCn,
+      msgCount,
+      turns,
+      nativeMtime: mtime,
     });
   }
 }
@@ -2139,11 +2307,25 @@ function collectDoubaoWork(dirs, ctx) {
     const rawId = shortHash(fp);
     const sessionId = `doubaowork:${rawId}`;
 
+    if (ctx.canSkipByMtimeBeforeRead(sessionId, mtime)) {
+      ctx.claimSession(sessionId, rawId);
+      ctx.skippedUnchanged += 1;
+      continue;
+    }
+
     let items = [];
     try {
       const txt = fs.readFileSync(fp, 'utf8');
-      if (fp.endsWith('.jsonl')) {
-        items = txt.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+      if (fp.toLowerCase().endsWith('.jsonl')) {
+        for (const l of txt.split('\n')) {
+          const trimmed = l.trim();
+          if (!trimmed) continue;
+          try {
+            items.push(JSON.parse(trimmed));
+          } catch {
+            // tolerate single malformed JSONL line
+          }
+        }
       } else {
         const parsed = JSON.parse(txt);
         if (Array.isArray(parsed)) items = parsed;
@@ -2178,11 +2360,11 @@ function collectDoubaoWork(dirs, ctx) {
         if (cleaned) {
           if (cur) turns.push(cur);
           const cn = toCnStr(ms);
-          cur = { time: cn, endTime: cn, prompt: cleaned.slice(0, 6000), outputs: [], toolCalls: 0 };
+          cur = { time: cn, endTime: cn, prompt: cleaned.slice(0, MAX_RAW_CAPTURE_CHARS), outputs: [], toolCalls: 0 };
         }
       } else if ((role === 'assistant' || role === 'ai' || role === 'bot' || role === 'model') && cur) {
         msgCount += 1;
-        cur.outputs.push(content.slice(0, 14000));
+        cur.outputs.push(content.slice(0, MAX_RAW_CAPTURE_CHARS));
         cur.endTime = toCnStr(ms);
       }
     }
@@ -2203,25 +2385,16 @@ function collectDoubaoWork(dirs, ctx) {
       continue;
     }
 
-    const built = buildTurnRecords(
-      turns,
-      { sessionId, shortId: rawId, repo, agent: 'doubaowork', mode: 'single' },
-      ctx.startCn,
-      ctx.sealedWeeks,
-      ctx.weeksMap,
-      ctx.seenTurnIds,
-    );
-    ctx.turnsToPush.push(...built);
-    ctx.recordWatermark(sessionId, {
+    commitSessionTurns(ctx, {
+      sessionId,
+      shortId: rawId,
       repo,
       agent: 'doubaowork',
-      mode: 'single',
-      child_count: 0,
-      started_cn: startedCn,
-      ended_cn: endedCn,
-      message_count: msgCount,
-      extracted_turns: turns.length,
-      native_mtime: mtime,
+      startedCn,
+      endedCn,
+      msgCount,
+      turns,
+      nativeMtime: mtime,
     });
   }
 }
@@ -2269,11 +2442,11 @@ function extractTurnsFromIdeMessages(messages, fallbackMs) {
       if (cleaned) {
         if (cur) turns.push(cur);
         const cn = toCnStr(ms);
-        cur = { time: cn, endTime: cn, prompt: cleaned.slice(0, 6000), outputs: [], toolCalls: 0 };
+        cur = { time: cn, endTime: cn, prompt: cleaned.slice(0, MAX_RAW_CAPTURE_CHARS), outputs: [], toolCalls: 0 };
       }
     } else if (isAi && cur) {
       msgCount += 1;
-      cur.outputs.push(text.slice(0, 14000));
+      cur.outputs.push(text.slice(0, MAX_RAW_CAPTURE_CHARS));
       if (ms) cur.endTime = toCnStr(ms);
     }
   }
@@ -2331,6 +2504,7 @@ function collectVscdbIde(userDirs, agentName, ctx) {
         const compRows = db
           .prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'")
           .all();
+        const bubbleStmt = db.prepare('SELECT value FROM cursorDiskKV WHERE key = ?');
         for (const row of compRows) {
           let comp;
           try {
@@ -2342,16 +2516,14 @@ function collectVscdbIde(userDirs, agentName, ctx) {
           const wsPath = comp.workspaceUri || comp.cwd || target.localPath || '';
           if (!ctx.matchesCwd(wsPath)) continue;
           const sessionId = `${agentName}:${cid}`;
-          if (!ctx.claimSession(sessionId, cid)) continue;
+          if (ctx.isSessionClaimed(sessionId, cid)) continue;
 
           let bubbles = Array.isArray(comp.conversation) ? comp.conversation : [];
           if (!bubbles.length && Array.isArray(comp.fullConversationHeadersOnly)) {
             bubbles = comp.fullConversationHeadersOnly
               .map((h) => {
                 try {
-                  const br = db
-                    .prepare('SELECT value FROM cursorDiskKV WHERE key = ?')
-                    .get(`bubbleId:${cid}:${h.bubbleId}`);
+                  const br = bubbleStmt.get(`bubbleId:${cid}:${h.bubbleId}`);
                   return br?.value ? JSON.parse(String(br.value)) : null;
                 } catch {
                   return null;
@@ -2367,32 +2539,26 @@ function collectVscdbIde(userDirs, agentName, ctx) {
           if (endedCn && endedCn < ctx.startCn && startedCn < ctx.startCn) continue;
           if (ctx.endCn && startedCn > ctx.endCn) continue;
 
+          // Claim ONLY after confirming non-empty turns so 0-turn globalStorage shells never swallow real workspace sessions
+          if (!ctx.claimSession(sessionId, cid)) continue;
+
           const repo = normalizeRepoName(comp.workspaceUri || comp.cwd || target.repo || agentName);
-          ctx.registerProject(repo, target.localPath);
+          ctx.registerProject(repo, normalizeFsPath(wsPath || target.localPath));
           if (ctx.isUnchanged(sessionId, parsed.msgCount, mtime)) {
             ctx.skippedUnchanged += 1;
             continue;
           }
 
-          const built = buildTurnRecords(
-            parsed.turns,
-            { sessionId, shortId: shortHash(cid), repo, agent: agentName, mode: 'single' },
-            ctx.startCn,
-            ctx.sealedWeeks,
-            ctx.weeksMap,
-            ctx.seenTurnIds,
-          );
-          ctx.turnsToPush.push(...built);
-          ctx.recordWatermark(sessionId, {
+          commitSessionTurns(ctx, {
+            sessionId,
+            shortId: shortHash(cid),
             repo,
             agent: agentName,
-            mode: 'single',
-            child_count: 0,
-            started_cn: startedCn,
-            ended_cn: endedCn,
-            message_count: parsed.msgCount,
-            extracted_turns: parsed.turns.length,
-            native_mtime: mtime,
+            startedCn,
+            endedCn,
+            msgCount: parsed.msgCount,
+            turns: parsed.turns,
+            nativeMtime: mtime,
           });
         }
       }
@@ -2460,46 +2626,38 @@ function collectVscdbIde(userDirs, agentName, ctx) {
           for (const b of buckets) {
             if (!ctx.matchesCwd(target.localPath)) continue;
             const sessionId = `${agentName}:${b.id}`;
-            if (!ctx.claimSession(sessionId, b.id)) continue;
+            if (ctx.isSessionClaimed(sessionId, b.id)) continue;
             const parsed = extractTurnsFromIdeMessages(b.msgs, toMs(b.ts) || stat.mtimeMs);
             if (!parsed.turns.length) continue;
             const startedCn = toCnStr(parsed.firstMs || stat.mtimeMs);
             const endedCn = toCnStr(parsed.lastMs || parsed.firstMs || stat.mtimeMs);
             if (endedCn && endedCn < ctx.startCn && startedCn < ctx.startCn) continue;
             if (ctx.endCn && startedCn > ctx.endCn) continue;
+            if (!ctx.claimSession(sessionId, b.id)) continue;
 
             const repo = target.repo || agentName;
-            ctx.registerProject(repo, target.localPath);
+            ctx.registerProject(repo, normalizeFsPath(target.localPath));
             if (ctx.isUnchanged(sessionId, parsed.msgCount, mtime)) {
               ctx.skippedUnchanged += 1;
               continue;
             }
 
-            const built = buildTurnRecords(
-              parsed.turns,
-              { sessionId, shortId: shortHash(b.id), repo, agent: agentName, mode: 'single' },
-              ctx.startCn,
-              ctx.sealedWeeks,
-              ctx.weeksMap,
-              ctx.seenTurnIds,
-            );
-            ctx.turnsToPush.push(...built);
-            ctx.recordWatermark(sessionId, {
+            commitSessionTurns(ctx, {
+              sessionId,
+              shortId: shortHash(b.id),
               repo,
               agent: agentName,
-              mode: 'single',
-              child_count: 0,
-              started_cn: startedCn,
-              ended_cn: endedCn,
-              message_count: parsed.msgCount,
-              extracted_turns: parsed.turns.length,
-              native_mtime: mtime,
+              startedCn,
+              endedCn,
+              msgCount: parsed.msgCount,
+              turns: parsed.turns,
+              nativeMtime: mtime,
             });
           }
         }
       }
-    } catch {
-      // ignore unreadable tables
+    } catch (err) {
+      console.warn(`⚠️ 读取 ${agentName} 状态库失败 (${target.dbPath}): ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       try {
         db.close();
@@ -2521,8 +2679,9 @@ function collectOrca(candidates, ctx) {
   const runs = [];
   const dispatches = [];
   const botRequests = [];
+  let db;
   try {
-    const db = new DatabaseSync(orcaPath, { readOnly: true });
+    db = new DatabaseSync(orcaPath, { readOnly: true });
     const runRepoMap = new Map();
     const runPathMap = new Map();
     for (const r of db.prepare('SELECT id, objective, created_at FROM runs ORDER BY created_at ASC').all()) {
@@ -2565,12 +2724,12 @@ function collectOrca(candidates, ctx) {
       const durSec = Math.max(60, Math.floor((endMs - startMs) / 1000));
       const durMin = Math.round((durSec / 60) * 10) / 10;
       const redTitle = redactSensitiveText(String(d.task_title || d.display_name || d.task_id || '').trim());
-      const redSpec = redactSensitiveText(String(d.spec || '').trim().slice(0, 5000));
-      const redRes = redactSensitiveText(String(d.task_result || d.progress_note || '').trim().slice(0, 8000));
+      const redSpec = redactSensitiveText(String(d.spec || '').trim().slice(0, MAX_RAW_CAPTURE_CHARS));
+      const redRes = redactSensitiveText(String(d.task_result || d.progress_note || '').trim().slice(0, MAX_RAW_CAPTURE_CHARS));
       totalRedactedHits += redTitle.count + redSpec.count + redRes.count;
       const title = redTitle.text;
-      const spec = redSpec.text;
-      const res = redRes.text;
+      const spec = safeSliceAfterRedaction(redSpec.text, 5000);
+      const res = safeSliceAfterRedaction(redRes.text, 8000);
       const status = String(d.dispatch_status || d.task_status || 'completed');
       const runPath = runPathMap.get(String(d.run_id)) || '';
       if (!ctx.matchesCwd(runPath)) continue;
@@ -2640,9 +2799,9 @@ function collectOrca(candidates, ctx) {
             rec = {};
           }
           const durSec = Math.max(0, Math.floor((endMs - startMs) / 1000));
-          const reqRed = redactSensitiveText(String(rec.request || '').trim().slice(0, 220));
+          const reqRed = redactSensitiveText(String(rec.request || '').trim().slice(0, MAX_RAW_CAPTURE_CHARS));
           totalRedactedHits += reqRed.count;
-          const reqText = reqRed.text;
+          const reqText = safeSliceAfterRedaction(reqRed.text, 220);
           const botPath = String(rec.cwd || rec.workspace || rec.workspacePath || '');
           if (ctx.cwdPrefix && !ctx.matchesCwd(botPath)) continue;
           botRequests.push({
@@ -2656,17 +2815,21 @@ function collectOrca(candidates, ctx) {
             outcome: String(b.outcome || 'pending'),
             duration_sec: durSec,
             prompt_chars: reqText.length,
-            request_preview: reqText.slice(0, 220),
+            request_preview: reqText,
           });
         }
       }
     } catch {
       // ignore if bot_requests table schema differs
     }
-
-    db.close();
-  } catch {
-    // ignore if unreadable
+  } catch (err) {
+    console.warn(`⚠️ 读取 Orca 数据库失败 (${orcaPath}): ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
   }
 
   return { runs, dispatches, botRequests };
@@ -2764,6 +2927,7 @@ function collectAgentsViewFallback(candidates, ctx, nativeContentSigs) {
       const startedCn = toCnStr(s.started_at);
       const endedCn = toCnStr(s.ended_at || s.started_at);
       if (endedCn && endedCn < ctx.startCn && startedCn < ctx.startCn) continue;
+      if (ctx.endCn && startedCn && startedCn > ctx.endCn) continue;
 
       const msgCount = Number(s.message_count || 0);
       const mtime = Math.floor(Number(s.file_mtime || 0));
@@ -2794,13 +2958,13 @@ function collectAgentsViewFallback(candidates, ctx, nativeContentSigs) {
           const cleaned = cleanUserPrompt(rawText);
           if (cleaned) {
             if (cur) turns.push(cur);
-            cur = { time: cn, endTime: cn, prompt: cleaned.slice(0, 6000), outputs: [], toolCalls: 0 };
+            cur = { time: cn, endTime: cn, prompt: cleaned.slice(0, MAX_RAW_CAPTURE_CHARS), outputs: [], toolCalls: 0 };
           }
         } else if (role === 'assistant' && cur) {
           if (Number(m.has_tool_use || 0) === 1) cur.toolCalls += 1;
           const cleanOut = rawText.replace(/^\[Thinking\][\s\S]*?(?=\n\n|$)/i, '').trim();
           if (cleanOut) {
-            cur.outputs.push(cleanOut.slice(0, 14000));
+            cur.outputs.push(cleanOut.slice(0, MAX_RAW_CAPTURE_CHARS));
             if (cn) cur.endTime = cn;
           }
         }
@@ -2808,50 +2972,34 @@ function collectAgentsViewFallback(candidates, ctx, nativeContentSigs) {
       if (cur) turns.push(cur);
       if (!turns.length) continue;
 
-      const built = buildTurnRecords(
-        turns,
-        {
-          sessionId: canonicalId,
-          shortId: (uuidMatch || shortHash(rawId)).slice(0, 8),
-          repo,
-          agent,
-          mode: 'single',
-        },
-        ctx.startCn,
-        ctx.sealedWeeks,
-        ctx.weeksMap,
-        ctx.seenTurnIds,
-      );
-
       // Layer 2 Dedup: skip any individual turn whose (agent, minute, promptHash) already exists from native logs!
-      const uniqueBuilt = [];
-      for (const bt of built) {
-        const sig = makeTurnContentSig(bt.agent, bt.time, bt.prompt);
-        if (nativeContentSigs.has(sig)) {
-          skippedDupTurns += 1;
-          continue;
-        }
-        nativeContentSigs.add(sig);
-        uniqueBuilt.push(bt);
-      }
-
-      if (uniqueBuilt.length) {
-        ctx.turnsToPush.push(...uniqueBuilt);
-        ctx.recordWatermark(canonicalId, {
-          repo,
-          agent,
-          mode: 'single',
-          child_count: 0,
-          started_cn: startedCn,
-          ended_cn: endedCn,
-          message_count: msgCount,
-          extracted_turns: turns.length,
-          native_mtime: mtime,
-        });
-      }
+      commitSessionTurns(ctx, {
+        sessionId: canonicalId,
+        shortId: (uuidMatch || shortHash(rawId)).slice(0, 8),
+        repo,
+        agent,
+        startedCn,
+        endedCn,
+        msgCount,
+        turns,
+        nativeMtime: mtime,
+        filterTurns: (built) => {
+          const uniqueBuilt = [];
+          for (const bt of built) {
+            const sig = makeTurnContentSig(bt.agent, bt.time, bt.prompt);
+            if (nativeContentSigs.has(sig)) {
+              skippedDupTurns += 1;
+              continue;
+            }
+            nativeContentSigs.add(sig);
+            uniqueBuilt.push(bt);
+          }
+          return uniqueBuilt;
+        },
+      });
     }
-  } catch {
-    // ignore unreadable schema
+  } catch (err) {
+    console.warn(`⚠️ 读取 AgentsView 历史库失败 (${avPath}): ${err instanceof Error ? err.message : String(err)}`);
   } finally {
     try {
       db.close();
@@ -2867,13 +3015,34 @@ function collectAgentsViewFallback(candidates, ctx, nativeContentSigs) {
 // Auth & Hardware Identity
 // ---------------------------------------------------------------------------
 
+function buildServerApiUrl(rawUrl, apiEndpointPath) {
+  const u = rawUrl instanceof URL ? new URL(rawUrl.toString()) : new URL(String(rawUrl));
+  const token = u.searchParams.get('token') || process.env.MY_AI_LIFE_TOKEN || '';
+  const machine = u.searchParams.get('machine') || '';
+  const pathname = u.pathname || '/';
+  const apiIdx = pathname.search(/\/api(?:\/|$)/);
+  let prefix = apiIdx >= 0 ? pathname.slice(0, apiIdx) : pathname;
+  prefix = prefix.replace(/\/+$/, '');
+  const normalizedEndpoint = apiEndpointPath.startsWith('/') ? apiEndpointPath : `/${apiEndpointPath}`;
+  const target = new URL(u.origin);
+  target.pathname = `${prefix}${normalizedEndpoint}`;
+  return { url: target, token, machine };
+}
+
 async function resolveIngestUrl(cliUrl, { persist = true } = {}) {
   if (cliUrl) {
     if (persist) saveAgentConfig({ ingestUrl: cliUrl });
     return cliUrl;
   }
+  const envUrl = String(process.env.MY_AI_LIFE_URL || '').trim();
+  if (envUrl) return envUrl;
   const cfg = loadAgentConfig();
   if (cfg.ingestUrl) return cfg.ingestUrl;
+  if (!process.stdin.isTTY) {
+    throw new Error(
+      '非交互终端中缺少授权上传地址：请通过 --url "http://your-server-host:4190/api/ingest/push?token=mal_xxx" 或环境变量 MY_AI_LIFE_URL 指定上传地址（运行 --help 查看参数说明）',
+    );
+  }
   const answer = await askLine('请输入系统个人授权上传地址（如 http://your-server-host:4190/api/ingest/push?token=mal_xxx）：\n> ');
   if (!answer) {
     console.error('❌ 未输入授权上传地址，已退出。');
@@ -2908,6 +3077,7 @@ function readHardwareId() {
   const gen = `local:${crypto.randomUUID()}`;
   try {
     fs.writeFileSync(MACHINE_ID_FILE, gen, { mode: 0o600 });
+    tightenPrivateFilePerms(MACHINE_ID_FILE);
   } catch {
     // ignore
   }
@@ -2923,12 +3093,21 @@ function computeMachineIdentity() {
   return { host, platform, osUser, fingerprint };
 }
 
-function requestJson(urlObj, { method = 'GET', body = null, timeoutMs = 60_000 } = {}) {
+function requestJson(urlObj, { method = 'GET', body = null, timeoutMs = 60_000, token = '' } = {}) {
   return new Promise((resolve, reject) => {
-    const isHttps = urlObj.protocol === 'https:';
+    const reqUrl = new URL(urlObj.toString());
+    const effectiveToken = String(token || reqUrl.searchParams.get('token') || '').trim();
+    if (effectiveToken) {
+      reqUrl.searchParams.delete('token');
+    }
+
+    const isHttps = reqUrl.protocol === 'https:';
     const lib = isHttps ? https : http;
     const payloadBuf = body !== null ? Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8') : null;
     const headers = { Accept: 'application/json' };
+    if (effectiveToken) {
+      headers['X-Ingest-Token'] = effectiveToken;
+    }
     if (payloadBuf) {
       headers['Content-Type'] = 'application/json; charset=utf-8';
       headers['Content-Length'] = String(payloadBuf.byteLength);
@@ -2936,13 +3115,13 @@ function requestJson(urlObj, { method = 'GET', body = null, timeoutMs = 60_000 }
 
     const req = lib.request(
       {
-        protocol: urlObj.protocol,
-        hostname: urlObj.hostname,
-        port: urlObj.port || (isHttps ? 443 : 80),
-        path: `${urlObj.pathname}${urlObj.search}`,
+        protocol: reqUrl.protocol,
+        hostname: reqUrl.hostname,
+        port: reqUrl.port || (isHttps ? 443 : 80),
+        path: `${reqUrl.pathname}${reqUrl.search}`,
         method,
         headers,
-        timeout: timeoutMs,
+        signal: AbortSignal.timeout(timeoutMs),
       },
       (res) => {
         const chunks = [];
@@ -2960,10 +3139,13 @@ function requestJson(urlObj, { method = 'GET', body = null, timeoutMs = 60_000 }
       },
     );
 
-    req.on('timeout', () => {
-      req.destroy(Object.assign(new Error(`连接超时 (${Math.round(timeoutMs / 1000)}s)`), { code: 'ETIMEDOUT' }));
+    req.on('error', (err) => {
+      if (err && (err.name === 'TimeoutError' || err.name === 'AbortError' || err.code === 'ABORT_ERR')) {
+        reject(Object.assign(new Error(`连接超时 (${Math.round(timeoutMs / 1000)}s)`), { code: 'ETIMEDOUT', cause: err }));
+        return;
+      }
+      reject(err);
     });
-    req.on('error', (err) => reject(err));
     if (payloadBuf) req.write(payloadBuf);
     req.end();
   });
@@ -2975,9 +3157,14 @@ function requestJson(urlObj, { method = 'GET', body = null, timeoutMs = 60_000 }
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) {
+    printCliHelp();
+    process.exit(0);
+  }
   const identity = computeMachineIdentity();
 
   let pushUrl = null;
+  let ingestToken = '';
   let sealedWeeks = new Set();
   let remoteWm = {};
   let resolvedMachineCode = 'default';
@@ -2985,18 +3172,18 @@ async function main() {
   if (!opts.dryRun || opts.url) {
     const pushUrlStr = await resolveIngestUrl(opts.url, { persist: !opts.cwdPrefix });
     if (pushUrlStr) {
-      pushUrl = new URL(pushUrlStr);
-      const token = pushUrl.searchParams.get('token') || '';
-      const machineParam = pushUrl.searchParams.get('machine') || '';
-      if (!token) {
-        console.error('❌ 上传地址中缺少 ?token=xxx 参数');
+      const pushEp = buildServerApiUrl(pushUrlStr, '/api/ingest/push');
+      const wmEp = buildServerApiUrl(pushUrlStr, '/api/ingest/watermark');
+      ingestToken = pushEp.token;
+      const machineParam = pushEp.machine;
+      if (!ingestToken) {
+        console.error('❌ 上传地址中缺少 ?token=xxx 参数（也可设置 MY_AI_LIFE_TOKEN 环境变量）');
         process.exit(1);
       }
+      pushUrl = pushEp.url;
+      if (machineParam) pushUrl.searchParams.set('machine', machineParam);
 
-      const wmUrl = new URL(pushUrl.toString());
-      wmUrl.pathname = wmUrl.pathname.replace(/\/api\/ingest\/push\/?$/, '/api/ingest/watermark');
-      wmUrl.search = '';
-      wmUrl.searchParams.set('token', token);
+      const wmUrl = wmEp.url;
       if (machineParam) wmUrl.searchParams.set('machine', machineParam);
       wmUrl.searchParams.set('fingerprint', identity.fingerprint);
       wmUrl.searchParams.set('host', identity.host);
@@ -3005,7 +3192,7 @@ async function main() {
 
       console.log(`🔗 正在连接服务器校验设备并获取增量水位线: ${wmUrl.origin}${wmUrl.pathname} ...`);
       console.log(`💻 本机标识: ${identity.host} (${identity.platform}) · 指纹 ${identity.fingerprint.slice(0, 10)}...`);
-      const wmRes = await requestJson(wmUrl, { method: 'GET', timeoutMs: 15_000 });
+      const wmRes = await requestJson(wmUrl, { method: 'GET', timeoutMs: 15_000, token: ingestToken });
       const wmData = wmRes.data;
       if (!wmRes.ok) {
         if (wmRes.status === 409 || wmData.code === 'MACHINE_MISMATCH') {
@@ -3152,6 +3339,9 @@ async function main() {
     until: untilDate,
     startCn: `${sinceDate} 00:00:00`,
     endCn: activeEndCn,
+    force: opts.force,
+    rebuild: opts.rebuild,
+    sinceExplicit: Boolean(opts.since),
     cwdPrefix: normalizedCwdPrefix,
     sealedWeeks,
     remoteWm,
@@ -3164,13 +3354,30 @@ async function main() {
     matchesCwd(rawPath) {
       return matchesCwdPrefix(rawPath, normalizedCwdPrefix);
     },
+    isSessionClaimed(canonicalId, rawKey) {
+      const k1 = String(canonicalId || '').toLowerCase();
+      const rawNorm = String(rawKey || '').trim().toLowerCase();
+      const k2 = STRICT_UUID_RE.test(rawNorm) ? `raw:${rawNorm}` : '';
+      return seenSessionKeys.has(k1) || Boolean(k2 && seenSessionKeys.has(k2));
+    },
     claimSession(canonicalId, rawKey) {
-      const k1 = canonicalId.toLowerCase();
-      const k2 = rawKey ? `raw:${rawKey.toLowerCase()}` : '';
+      const k1 = String(canonicalId || '').toLowerCase();
+      const rawNorm = String(rawKey || '').trim().toLowerCase();
+      const k2 = STRICT_UUID_RE.test(rawNorm) ? `raw:${rawNorm}` : '';
       if (seenSessionKeys.has(k1) || (k2 && seenSessionKeys.has(k2))) return false;
       seenSessionKeys.add(k1);
       if (k2) seenSessionKeys.add(k2);
       return true;
+    },
+    canSkipByMtimeBeforeRead(sessionId, nativeMtime, altSessionId = '') {
+      if (opts.force || opts.rebuild || Boolean(opts.since)) return false;
+      if (!nativeMtime || nativeMtime <= 0) return false;
+      const prev =
+        remoteWm[sessionId] ||
+        localLedger.sessions[sessionId] ||
+        (altSessionId ? remoteWm[altSessionId] || localLedger.sessions[altSessionId] : null);
+      if (!prev) return false;
+      return Number(prev.nativeMtime || 0) >= nativeMtime;
     },
     isUnchanged(sessionId, msgCount, nativeMtime) {
       const prev = remoteWm[sessionId] || (!opts.force && !opts.rebuild && !opts.since ? localLedger.sessions[sessionId] : null);
@@ -3383,7 +3590,7 @@ async function main() {
     });
   }
 
-  // Link Orca dispatches to nearest preceding Codex turn
+  // Link Orca dispatches to nearest preceding Codex turn within ORCA_PARENT_MAX_GAP_MS (4h)
   ctx.turnsToPush.sort((a, b) => a.time.localeCompare(b.time));
   const codexByRepo = new Map();
   for (const t of ctx.turnsToPush) {
@@ -3401,8 +3608,12 @@ async function main() {
       else break;
     }
     if (best) {
-      od.parent_turn_id = best.id;
-      best.mode = 'orca_coordinator';
+      const odMs = Date.parse(od.time.replace(' ', 'T') + '+08:00');
+      const bestMs = Date.parse(best.time.replace(' ', 'T') + '+08:00');
+      if (Number.isFinite(odMs) && Number.isFinite(bestMs) && odMs >= bestMs && odMs - bestMs <= ORCA_PARENT_MAX_GAP_MS) {
+        od.parent_turn_id = best.id;
+        best.mode = 'orca_coordinator';
+      }
     }
   }
 
@@ -3455,6 +3666,112 @@ async function main() {
     byAgentCount[t.agent] = (byAgentCount[t.agent] || 0) + 1;
   }
 
+  // Single-pass O(N) aggregations for efficiency panels
+  const codexRepoAcc = new Map();
+  const getCodexRepoBucket = (r) => {
+    let b = codexRepoAcc.get(r);
+    if (!b) {
+      b = {
+        repo: r,
+        direct_sessions: 0,
+        subagent_sessions: 0,
+        subagent_children: 0,
+        direct_turns: 0,
+        subagent_turns: 0,
+        direct_tokens: 0,
+        subagent_tokens: 0,
+      };
+      codexRepoAcc.set(r, b);
+    }
+    return b;
+  };
+  for (const x of filteredCodexDirect) {
+    const b = getCodexRepoBucket(x.repo);
+    b.direct_sessions += 1;
+    b.direct_turns += x.user_turns;
+    b.direct_tokens += x.total_tokens;
+  }
+  for (const x of filteredCodexSub) {
+    const b = getCodexRepoBucket(x.repo);
+    b.subagent_sessions += 1;
+    b.subagent_children += x.child_count;
+    b.subagent_turns += x.user_turns;
+    b.subagent_tokens += x.total_tokens;
+  }
+  const codexByRepoSummary = [];
+  for (const r of ctx.projectsMap.keys()) {
+    const b = codexRepoAcc.get(r);
+    if (!b || b.direct_sessions + b.subagent_sessions === 0) continue;
+    codexByRepoSummary.push({
+      repo: r,
+      direct_sessions: b.direct_sessions,
+      subagent_sessions: b.subagent_sessions,
+      subagent_children: b.subagent_children,
+      direct_turns: b.direct_turns,
+      subagent_turns: b.subagent_turns,
+      direct_tokens_m: Math.round((b.direct_tokens / 1e6) * 1000) / 1000,
+      subagent_tokens_m: Math.round((b.subagent_tokens / 1e6) * 1000) / 1000,
+    });
+  }
+
+  let orcaTotalMin = 0;
+  let orcaAgyFit = 0;
+  let orcaOptimize = 0;
+  let orcaCodexDirect = 0;
+  const orcaRepoAcc = new Map();
+  for (const x of orca.dispatches) {
+    orcaTotalMin += x.duration_min;
+    if (x.verdict === 'agy_fit') orcaAgyFit += 1;
+    else if (x.verdict === 'optimize') orcaOptimize += 1;
+    else if (x.verdict === 'codex_direct') orcaCodexDirect += 1;
+    let b = orcaRepoAcc.get(x.repo);
+    if (!b) {
+      b = { repo: x.repo, dispatches: 0, duration_min: 0, agy_fit: 0, optimize: 0, codex_direct: 0 };
+      orcaRepoAcc.set(x.repo, b);
+    }
+    b.dispatches += 1;
+    b.duration_min += x.duration_min;
+    if (x.verdict === 'agy_fit') b.agy_fit += 1;
+    else if (x.verdict === 'optimize') b.optimize += 1;
+    else if (x.verdict === 'codex_direct') b.codex_direct += 1;
+  }
+  const orcaByRepoSummary = [...orcaRepoAcc.keys()].sort().map((r) => {
+    const b = orcaRepoAcc.get(r);
+    return {
+      repo: r,
+      dispatches: b.dispatches,
+      wall_hours: Math.round((b.duration_min / 60) * 10) / 10,
+      agy_fit: b.agy_fit,
+      optimize: b.optimize,
+      codex_direct: b.codex_direct,
+    };
+  });
+
+  let botAnswered = 0;
+  let botDurationSum = 0;
+  let botMaxDepth = 0;
+  const botPairAcc = new Map();
+  for (const x of orca.botRequests) {
+    if (x.outcome === 'answered') botAnswered += 1;
+    botDurationSum += x.duration_sec;
+    if (x.depth > botMaxDepth) botMaxDepth = x.depth;
+    const pair = `${x.from_bot} ➔ ${x.to_bot}`;
+    let b = botPairAcc.get(pair);
+    if (!b) {
+      b = { pair, count: 0, answered: 0, duration_sec: 0 };
+      botPairAcc.set(pair, b);
+    }
+    b.count += 1;
+    if (x.outcome === 'answered') b.answered += 1;
+    b.duration_sec += x.duration_sec;
+  }
+  const botByPairSummary = [...botPairAcc.values()].map((b) => ({
+    pair: b.pair,
+    count: b.count,
+    answered: b.answered,
+    avg_duration_sec: Math.round(b.duration_sec / Math.max(1, b.count)),
+  }));
+
   const payload = {
     sourceHost: identity.host,
     machineFingerprint: identity.fingerprint,
@@ -3470,18 +3787,7 @@ async function main() {
       codex_direct_vs_subagent: {
         direct: aggCodex(filteredCodexDirect),
         subagent: aggCodex(filteredCodexSub),
-        by_repo: [...ctx.projectsMap.keys()]
-          .map((r) => ({
-            repo: r,
-            direct_sessions: filteredCodexDirect.filter((x) => x.repo === r).length,
-            subagent_sessions: filteredCodexSub.filter((x) => x.repo === r).length,
-            subagent_children: filteredCodexSub.filter((x) => x.repo === r).reduce((a, x) => a + x.child_count, 0),
-            direct_turns: filteredCodexDirect.filter((x) => x.repo === r).reduce((a, x) => a + x.user_turns, 0),
-            subagent_turns: filteredCodexSub.filter((x) => x.repo === r).reduce((a, x) => a + x.user_turns, 0),
-            direct_tokens_m: Math.round((filteredCodexDirect.filter((x) => x.repo === r).reduce((a, x) => a + x.total_tokens, 0) / 1e6) * 1000) / 1000,
-            subagent_tokens_m: Math.round((filteredCodexSub.filter((x) => x.repo === r).reduce((a, x) => a + x.total_tokens, 0) / 1e6) * 1000) / 1000,
-          }))
-          .filter((x) => x.direct_sessions + x.subagent_sessions > 0),
+        by_repo: codexByRepoSummary,
         top_direct_sessions: filteredCodexDirect.sort((a, b) => b.total_msgs - a.total_msgs).slice(0, 12),
         top_subagent_sessions: filteredCodexSub.sort((a, b) => b.child_count - a.child_count).slice(0, 15),
       },
@@ -3506,19 +3812,12 @@ async function main() {
       orca_cross_harness: {
         runs: orca.runs,
         total_dispatches: orca.dispatches.length,
-        total_wall_hours: Math.round((orca.dispatches.reduce((a, x) => a + x.duration_min, 0) / 60) * 10) / 10,
-        avg_dispatch_min: Math.round((orca.dispatches.reduce((a, x) => a + x.duration_min, 0) / Math.max(1, orca.dispatches.length)) * 10) / 10,
-        agy_fit_count: orca.dispatches.filter((x) => x.verdict === 'agy_fit').length,
-        optimize_count: orca.dispatches.filter((x) => x.verdict === 'optimize').length,
-        codex_direct_count: orca.dispatches.filter((x) => x.verdict === 'codex_direct').length,
-        by_repo: [...new Set(orca.dispatches.map((x) => x.repo))].sort().map((r) => ({
-          repo: r,
-          dispatches: orca.dispatches.filter((x) => x.repo === r).length,
-          wall_hours: Math.round((orca.dispatches.filter((x) => x.repo === r).reduce((a, x) => a + x.duration_min, 0) / 60) * 10) / 10,
-          agy_fit: orca.dispatches.filter((x) => x.repo === r && x.verdict === 'agy_fit').length,
-          optimize: orca.dispatches.filter((x) => x.repo === r && x.verdict === 'optimize').length,
-          codex_direct: orca.dispatches.filter((x) => x.repo === r && x.verdict === 'codex_direct').length,
-        })),
+        total_wall_hours: Math.round((orcaTotalMin / 60) * 10) / 10,
+        avg_dispatch_min: Math.round((orcaTotalMin / Math.max(1, orca.dispatches.length)) * 10) / 10,
+        agy_fit_count: orcaAgyFit,
+        optimize_count: orcaOptimize,
+        codex_direct_count: orcaCodexDirect,
+        by_repo: orcaByRepoSummary,
         dispatches: orca.dispatches.map((d) => ({
           id: d.id, repo: d.repo, run_id: d.run_id, time: d.time, duration_min: d.duration_min,
           duration: d.duration, title: d.title, status: d.status, assignee_handle: d.assignee_handle,
@@ -3528,20 +3827,10 @@ async function main() {
       },
       orca_bot_orchestration: {
         total_requests: orca.botRequests.length,
-        answered_count: orca.botRequests.filter((x) => x.outcome === 'answered').length,
-        avg_duration_sec: Math.round(
-          orca.botRequests.reduce((a, x) => a + x.duration_sec, 0) / Math.max(1, orca.botRequests.length),
-        ),
-        max_depth: orca.botRequests.reduce((m, x) => Math.max(m, x.depth), 0),
-        by_pair: [...new Set(orca.botRequests.map((x) => `${x.from_bot} ➔ ${x.to_bot}`))].map((pair) => {
-          const grp = orca.botRequests.filter((x) => `${x.from_bot} ➔ ${x.to_bot}` === pair);
-          return {
-            pair,
-            count: grp.length,
-            answered: grp.filter((x) => x.outcome === 'answered').length,
-            avg_duration_sec: Math.round(grp.reduce((a, x) => a + x.duration_sec, 0) / Math.max(1, grp.length)),
-          };
-        }),
+        answered_count: botAnswered,
+        avg_duration_sec: Math.round(botDurationSum / Math.max(1, orca.botRequests.length)),
+        max_depth: botMaxDepth,
+        by_pair: botByPairSummary,
         requests: orca.botRequests.slice(-50),
       },
     },
@@ -3589,7 +3878,19 @@ async function main() {
     }
   }
 
-  const res = await requestJson(pushUrl, { method: 'POST', body: payload, timeoutMs: 120_000 });
+  const payloadJson = JSON.stringify(payload);
+  const payloadBytes = Buffer.byteLength(payloadJson, 'utf8');
+  if (payloadBytes > MAX_UPLOAD_BYTES) {
+    const sizeMb = (payloadBytes / (1024 * 1024)).toFixed(2);
+    const limitMb = (MAX_UPLOAD_BYTES / (1024 * 1024)).toFixed(2);
+    console.error(
+      `❌ 本次待上传数据体过大 (${sizeMb} MB > 上限 ${limitMb} MB)，已中止发送以保护封周与增量水位语义。`,
+    );
+    console.error('💡 请缩小 --since / --until 时间跨度（或使用 --agents / --repos 分批按时间段上传）。');
+    process.exit(1);
+  }
+
+  const res = await requestJson(pushUrl, { method: 'POST', body: payloadJson, timeoutMs: 120_000, token: ingestToken });
   const result = res.data;
   if (!res.ok) {
     console.error(`❌ 上传失败: ${result.error || res.status}`);
@@ -3619,14 +3920,21 @@ function parseSubcommandFlags(argv) {
   const flags = {};
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a.startsWith('--')) {
-      const key = a.slice(2);
-      const next = argv[i + 1];
-      if (next && !next.startsWith('--')) {
-        flags[key] = next;
-        i += 1;
+    if (a === '-h' || a === '--help') {
+      flags.help = 'true';
+    } else if (a.startsWith('--')) {
+      const eqIdx = a.indexOf('=');
+      if (eqIdx !== -1) {
+        flags[a.slice(2, eqIdx)] = a.slice(eqIdx + 1);
       } else {
-        flags[key] = 'true';
+        const key = a.slice(2);
+        const next = argv[i + 1];
+        if (next && !next.startsWith('--')) {
+          flags[key] = next;
+          i += 1;
+        } else {
+          flags[key] = 'true';
+        }
       }
     }
   }
@@ -3634,19 +3942,12 @@ function parseSubcommandFlags(argv) {
 }
 
 async function resolveApiEndpoint(baseEndpointPath, cliUrl) {
-  const rawUrl = await resolveIngestUrl(cliUrl || process.env.MY_AI_LIFE_URL || '', { persist: false });
-  const u = new URL(rawUrl);
-  const token = u.searchParams.get('token') || process.env.MY_AI_LIFE_TOKEN || '';
+  const rawUrl = await resolveIngestUrl(cliUrl || '', { persist: false });
+  const { url, token } = buildServerApiUrl(rawUrl, baseEndpointPath);
   if (!token) {
-    throw new Error('URL 中缺少 ?token=mal_xxx 授权参数');
+    throw new Error('URL 中缺少 ?token=mal_xxx 授权参数（也可通过 MY_AI_LIFE_TOKEN 环境变量提供）');
   }
-  // Support subpath deployments (e.g. /ai-life/api/ingest/push -> /ai-life/api/insights/...)
-  const idx = u.pathname.indexOf('/api/');
-  const prefix = idx > 0 ? u.pathname.slice(0, idx) : '';
-  const target = new URL(u.origin);
-  target.pathname = `${prefix}${baseEndpointPath}`;
-  target.searchParams.set('token', token);
-  return target;
+  return { url, token };
 }
 
 function buildCoachSkillMarkdown(scriptAbsPath) {
@@ -3764,9 +4065,13 @@ node "${scriptAbsPath}" insights push --file /tmp/mal-insights-report.json
 async function runInsightsCli(subArgs) {
   const action = subArgs[0] || 'pending';
   const flags = parseSubcommandFlags(subArgs.slice(1));
+  if (action === '--help' || action === '-h' || flags.help === 'true') {
+    printCliHelp();
+    process.exit(0);
+  }
 
   if (action === 'pending') {
-    const ep = await resolveApiEndpoint('/api/insights/pending', flags.url);
+    const { url: ep, token } = await resolveApiEndpoint('/api/insights/pending', flags.url);
     ep.searchParams.set('scope', flags.scope || 'self');
     ep.searchParams.set('period_type', flags['period-type'] || 'week');
     if (flags['period-key']) ep.searchParams.set('period_key', flags['period-key']);
@@ -3774,14 +4079,16 @@ async function runInsightsCli(subArgs) {
     if (flags['rule-version']) ep.searchParams.set('rule_version', flags['rule-version']);
     if (flags.force) ep.searchParams.set('force', '1');
 
-    const res = await requestJson(ep, { method: 'GET', timeoutMs: 30_000 });
+    const res = await requestJson(ep, { method: 'GET', timeoutMs: 30_000, token });
     if (!res.ok) {
       console.error(`❌ 获取待分析列表失败 (${res.status}): ${res.data?.error || JSON.stringify(res.data)}`);
       process.exit(1);
     }
     if (flags.out) {
-      fs.writeFileSync(path.resolve(flags.out), JSON.stringify(res.data, null, 2), 'utf8');
-      console.log(`✅ 已写入待分析队列 (${res.data.items?.length || 0} 项) 至 ${path.resolve(flags.out)}`);
+      const outPath = path.resolve(flags.out);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, JSON.stringify(res.data, null, 2), 'utf8');
+      console.log(`✅ 已写入待分析队列 (${res.data.items?.length || 0} 项) 至 ${outPath}`);
     } else {
       console.log(JSON.stringify(res.data, null, 2));
     }
@@ -3791,12 +4098,12 @@ async function runInsightsCli(subArgs) {
   if (action === 'pull') {
     const periodType = flags['period-type'] || 'week';
     const periodKey = flags['period-key'] || currentIsoWeek();
-    const ep = await resolveApiEndpoint('/api/insights/evidence-pack', flags.url);
+    const { url: ep, token } = await resolveApiEndpoint('/api/insights/evidence-pack', flags.url);
     ep.searchParams.set('period_type', periodType);
     ep.searchParams.set('period_key', periodKey);
     if (flags['user-id']) ep.searchParams.set('user_id', flags['user-id']);
 
-    const res = await requestJson(ep, { method: 'GET', timeoutMs: 60_000 });
+    const res = await requestJson(ep, { method: 'GET', timeoutMs: 60_000, token });
     if (!res.ok) {
       console.error(`❌ 拉取证据包失败 (${res.status}): ${res.data?.error || JSON.stringify(res.data)}`);
       process.exit(1);
@@ -3827,8 +4134,8 @@ async function runInsightsCli(subArgs) {
       process.exit(1);
     }
     const body = JSON.parse(rawJson);
-    const ep = await resolveApiEndpoint('/api/insights/submit', flags.url);
-    const res = await requestJson(ep, { method: 'POST', body, timeoutMs: 60_000 });
+    const { url: ep, token } = await resolveApiEndpoint('/api/insights/submit', flags.url);
+    const res = await requestJson(ep, { method: 'POST', body, timeoutMs: 60_000, token });
     if (!res.ok) {
       console.error(`❌ 回写诊断结果失败 (${res.status}): ${res.data?.error || JSON.stringify(res.data)}`);
       process.exit(1);
@@ -3884,11 +4191,20 @@ function runInstallSkillCli(subArgs) {
 
 async function cliEntry() {
   const argv = process.argv.slice(2);
+  if (argv[0] === '--help' || argv[0] === '-h') {
+    printCliHelp();
+    process.exit(0);
+  }
   if (argv[0] === 'insights') {
     await runInsightsCli(argv.slice(1));
     return;
   }
   if (argv[0] === 'install-skill') {
+    const flags = parseSubcommandFlags(argv.slice(1));
+    if (flags.help === 'true') {
+      printCliHelp();
+      process.exit(0);
+    }
     runInstallSkillCli(argv.slice(1));
     return;
   }
