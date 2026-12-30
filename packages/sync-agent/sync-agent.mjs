@@ -691,6 +691,11 @@ function agentPrefix(agent) {
 }
 
 let activeEndCn = '';
+let turnFilterStats = { outOfRange: 0, sealed: 0, minDate: '', maxDate: '' };
+
+function resetTurnFilterStats() {
+  turnFilterStats = { outOfRange: 0, sealed: 0, minDate: '', maxDate: '' };
+}
 
 function buildTurnRecords(rawTurns, meta, startCn, sealedWeeks, weeksMap, seenTurnIds) {
   const out = [];
@@ -699,10 +704,21 @@ function buildTurnRecords(rawTurns, meta, startCn, sealedWeeks, weeksMap, seenTu
   const shortSid = meta.shortId || shortHash(meta.sessionId);
 
   rawTurns.forEach((t, idx) => {
-    if (!t.time || t.time < startCn) return;
-    if (activeEndCn && t.time > activeEndCn) return;
+    if (!t.time) return;
+    const dStr = t.time.slice(0, 10);
+    if (dStr) {
+      if (!turnFilterStats.minDate || dStr < turnFilterStats.minDate) turnFilterStats.minDate = dStr;
+      if (!turnFilterStats.maxDate || dStr > turnFilterStats.maxDate) turnFilterStats.maxDate = dStr;
+    }
+    if (t.time < startCn || (activeEndCn && t.time > activeEndCn)) {
+      turnFilterStats.outOfRange += 1;
+      return;
+    }
     const wkInfo = isoWeekInfo(t.time);
-    if (sealedWeeks.has(wkInfo.isoWeek)) return;
+    if (sealedWeeks.has(wkInfo.isoWeek)) {
+      turnFilterStats.sealed += 1;
+      return;
+    }
 
     const turnId = `${pref}:${shortSid}:t${idx}`;
     if (seenTurnIds.has(turnId)) return;
@@ -2400,7 +2416,7 @@ async function main() {
         process.exit(1);
       }
 
-      sealedWeeks = opts.rebuild ? new Set() : new Set(wmData.sealedWeeks || []);
+      sealedWeeks = opts.rebuild || opts.force ? new Set() : new Set(wmData.sealedWeeks || []);
       // When explicit --since or --force is passed, bypass session mtime skip so missed turns can be scanned
       // (local pushed ledger still filters already-pushed turns unless --force / --rebuild is set).
       remoteWm = opts.rebuild || opts.force || Boolean(opts.since) ? {} : wmData.sessionWatermarks || {};
@@ -2571,14 +2587,23 @@ async function main() {
     `\n🔍 正在扫描已选平台原生日志（时间范围：${sinceDate} ~ ${untilDate}）...`,
   );
   const harnessStats = [];
+  let totalSealedSkipped = 0;
+  let totalOutOfRangeSkipped = 0;
   const runHarness = (label, fn) => {
     const beforeTurns = ctx.turnsToPush.length;
     const beforeSkipped = ctx.skippedUnchanged;
+    resetTurnFilterStats();
     const result = fn();
+    totalSealedSkipped += turnFilterStats.sealed;
+    totalOutOfRangeSkipped += turnFilterStats.outOfRange;
     harnessStats.push({
       label,
       turns: ctx.turnsToPush.length - beforeTurns,
       skippedSessions: ctx.skippedUnchanged - beforeSkipped,
+      sealedTurns: turnFilterStats.sealed,
+      outOfRangeTurns: turnFilterStats.outOfRange,
+      minDate: turnFilterStats.minDate,
+      maxDate: turnFilterStats.maxDate,
     });
     return result;
   };
@@ -2599,18 +2624,33 @@ async function main() {
     ? collectOrca(dirs.orcaDbCandidates, ctx)
     : { runs: [], dispatches: [], botRequests: [] };
 
-  // Print per-harness extraction breakdown immediately so colleagues can see exact counts!
+  // Print per-harness extraction breakdown immediately so colleagues can see exact counts & filter reasons!
   console.log(`\n📊 各 Harness 提取明细（${sinceDate} ~ ${untilDate}）：`);
   for (const st of harnessStats) {
-    const note = st.turns === 0 && st.skippedSessions === 0 ? '（该时间段内无匹配对话）' : '';
+    const extras = [];
+    if (st.sealedTurns > 0) extras.push(`🔒 已封存周跳过 ${st.sealedTurns} 轮`);
+    if (st.outOfRangeTurns > 0) {
+      const span = st.minDate && st.maxDate ? `，实际日志日期 ${st.minDate} ~ ${st.maxDate}` : '';
+      extras.push(`📅 超出所选时间段 ${st.outOfRangeTurns} 轮${span}`);
+    }
+    if (st.turns === 0 && st.skippedSessions === 0 && !extras.length) {
+      extras.push('该时间段内无匹配对话');
+    }
+    const suffix = extras.length ? `（${extras.join('；')}）` : '';
     console.log(
-      `   • ${st.label.padEnd(20)}: 提取 ${String(st.turns).padStart(4)} 轮对话 | 跳过未变更会话 ${st.skippedSessions} 个${note}`,
+      `   • ${st.label.padEnd(20)}: 提取 ${String(st.turns).padStart(4)} 轮对话 | 跳过未变更会话 ${st.skippedSessions} 个${suffix}`,
     );
   }
   if (selectedAgents.has('orca')) {
     console.log(
       `   • ${'Orca (含 Bot 编排)'.padEnd(18)}: 提取 ${String(orca.dispatches.length).padStart(4)} 条派单 · ${orca.botRequests.length} 条 Bot 请求`,
     );
+  }
+  if (totalSealedSkipped > 0) {
+    console.log(`   💡 提示：共有 ${totalSealedSkipped} 轮对话因所属历史周已封存被跳过；如需强制补传历史周，请加 --force 参数重新运行。`);
+  }
+  if (totalOutOfRangeSkipped > 0 && ctx.turnsToPush.length === 0) {
+    console.log(`   💡 提示：共有 ${totalOutOfRangeSkipped} 轮对话不在当前时间段（${sinceDate} ~ ${untilDate}）内，请核对上方「实际日志日期」并调整 --since / --until。`);
   }
 
   // Deduplicate against local pushed ledger (unless --force / --rebuild)
@@ -2802,7 +2842,7 @@ async function main() {
     machineFingerprint: identity.fingerprint,
     platform: identity.platform,
     osUser: identity.osUser,
-    mode: opts.rebuild ? 'rebuild' : 'incremental',
+    mode: opts.rebuild || opts.force ? 'rebuild' : 'incremental',
     projects: [...ctx.projectsMap.values()],
     weeks: [...ctx.weeksMap.values()],
     turns: ctx.turnsToPush,
