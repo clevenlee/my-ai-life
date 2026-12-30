@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { URL } from 'node:url';
 import type { InsightCardStatus, PromptAttachment, PromptCaseStatus, PromptTagGroup, UserRole, UserStatus } from '@my-ai-life/shared';
-import { getDb, ROOT_DIR } from '../db/sqlite.ts';
+import { getDb, HttpError, ROOT_DIR } from '../db/sqlite.ts';
 import { sanitizeDatabaseSecrets } from '../utils/privacy.ts';
 import {
   getAdminDashboard,
@@ -25,7 +25,7 @@ import {
   authenticateRequest,
   changeOwnPassword,
   getBaseUrl,
-  loginUser,
+  loginUserAsync,
   logoutSession,
   recordUsage,
   registerUser,
@@ -45,6 +45,7 @@ import {
   MachineMismatchError,
   pushIncrementalIngest,
   resolveUserByIngestToken,
+  validateIngestTokenReadOnly,
   type IngestPushPayload,
 } from '../services/ingest.service.ts';
 import {
@@ -76,6 +77,12 @@ import { listSharePeers, updateMyShares } from '../services/share.service.ts';
 import { getSyncStatus, triggerSync } from '../services/sync.service.ts';
 import { createWechatMilestone, getTimelineByWeek } from '../services/timeline.service.ts';
 
+export { HttpError };
+
+const DEFAULT_MAX_BODY_BYTES = 1 * 1024 * 1024; // 1MB for regular JSON endpoints
+const ATTACHMENT_MAX_BODY_BYTES = 16 * 1024 * 1024; // 16MB for base64 attachment upload
+const INGEST_MAX_BODY_BYTES = 64 * 1024 * 1024; // 64MB for batch incremental ingest
+
 function sendJson(res: ServerResponse, status: number, data: unknown): void {
   const body = JSON.stringify(data);
   res.writeHead(status, {
@@ -85,21 +92,75 @@ function sendJson(res: ServerResponse, status: number, data: unknown): void {
   res.end(body);
 }
 
-async function readJsonBody<T = Record<string, unknown>>(req: IncomingMessage): Promise<T> {
+/**
+ * Safely stream a local file to an HTTP response without unhandled read errors or fd leaks.
+ */
+export function streamFileSafely(
+  res: ServerResponse,
+  filePath: string,
+  headers: Record<string, string>,
+  statusCode = 200,
+): void {
+  const rs = fs.createReadStream(filePath);
+  let headersSent = false;
+  const cleanup = () => {
+    if (!rs.destroyed) rs.destroy();
+  };
+  res.on('close', cleanup);
+  res.on('error', cleanup);
+  rs.on('open', () => {
+    if (res.writableEnded || res.destroyed) {
+      cleanup();
+      return;
+    }
+    headersSent = true;
+    res.writeHead(statusCode, headers);
+    rs.pipe(res);
+  });
+  rs.on('error', (err) => {
+    console.error('[streamFileSafely] file stream error:', err);
+    cleanup();
+    if (!headersSent && !res.headersSent) {
+      const code = (err as NodeJS.ErrnoException).code === 'ENOENT' ? 404 : 500;
+      sendJson(res, code, { error: code === 404 ? '文件不存在' : '文件读取失败' });
+    } else if (!res.writableEnded) {
+      res.destroy();
+    }
+  });
+}
+
+async function readJsonBody<T = Record<string, unknown>>(
+  req: IncomingMessage,
+  maxBytes = DEFAULT_MAX_BODY_BYTES,
+): Promise<T> {
+  const contentLengthHeader = req.headers['content-length'];
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      req.resume();
+      throw new HttpError(413, `请求体超过 ${Math.max(1, Math.round(maxBytes / 1024 / 1024))}MB 上限`);
+    }
+  }
   const chunks: Buffer[] = [];
   let total = 0;
-  const maxBytes = 64 * 1024 * 1024; // 64MB for batch incremental ingest
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > maxBytes) {
-      throw new Error('请求体超过 64MB 上限');
+      throw new HttpError(413, `请求体超过 ${Math.max(1, Math.round(maxBytes / 1024 / 1024))}MB 上限`);
     }
     chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (!raw) return {} as T;
-  return JSON.parse(raw) as T;
+  try {
+    return JSON.parse(raw) as T;
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      throw new HttpError(400, '请求体 JSON 格式无效');
+    }
+    throw err;
+  }
 }
 
 export async function handleApiRequest(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
@@ -140,12 +201,8 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         sendJson(res, 400, { error: '请输入用户名和密码' });
         return true;
       }
-      try {
-        const result = loginUser({ username: body.username, password: body.password }, req);
-        sendJson(res, 200, result);
-      } catch (e) {
-        sendJson(res, 401, { error: e instanceof Error ? e.message : '登录失败' });
-      }
+      const result = await loginUserAsync({ username: body.username, password: body.password }, req);
+      sendJson(res, 200, result);
       return true;
     }
 
@@ -156,12 +213,12 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         sendJson(res, 404, { error: '未找到同步客户端脚本' });
         return true;
       }
-      res.writeHead(200, {
+      streamFileSafely(res, agentPath, {
         'Content-Type': 'application/javascript; charset=utf-8',
         'Content-Disposition': 'attachment; filename="my-ai-life-sync-agent.mjs"',
+        'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'no-store',
       });
-      fs.createReadStream(agentPath).pipe(res);
       return true;
     }
 
@@ -200,7 +257,9 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         url.searchParams.get('token') ||
         (req.headers['x-ingest-token'] ? String(req.headers['x-ingest-token']) : '');
       const machineParam = url.searchParams.get('machine') || undefined;
-      const body = await readJsonBody<IngestPushPayload>(req);
+      // Validate token with ZERO DB side effects BEFORE accepting a large 64MB request body
+      validateIngestTokenReadOnly(token);
+      const body = await readJsonBody<IngestPushPayload>(req, INGEST_MAX_BODY_BYTES);
       try {
         const result = pushIncrementalIngest(token, body, machineParam);
         sendJson(res, 200, result);
@@ -208,8 +267,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         if (e instanceof MachineMismatchError) {
           sendJson(res, 409, { error: e.message, code: e.code, details: e.details });
         } else {
-          const msg = e instanceof Error ? e.message : String(e);
-          sendJson(res, msg.includes('Token') ? 401 : 400, { error: msg });
+          throw e;
         }
       }
       return true;
@@ -308,7 +366,10 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
 
     // Prompt Attachments Upload & Authenticated Media Serving
     if (method === 'POST' && pathname === '/api/attachments') {
-      const body = await readJsonBody<{ fileName?: string; mimeType?: string; dataBase64?: string }>(req);
+      const body = await readJsonBody<{ fileName?: string; mimeType?: string; dataBase64?: string }>(
+        req,
+        ATTACHMENT_MAX_BODY_BYTES,
+      );
       if (!body.fileName || !body.dataBase64) {
         sendJson(res, 400, { error: '请提供文件名与文件内容' });
         return true;
@@ -324,19 +385,20 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
 
     if (method === 'GET' && pathname.startsWith('/api/attachments/')) {
       const id = decodeURIComponent(pathname.slice('/api/attachments/'.length));
-      const file = getAttachmentFile(id);
+      const file = getAttachmentFile(id, user.id, user.role);
       if (!file) {
         sendJson(res, 404, { error: '附件不存在' });
         return true;
       }
       const disp = file.isImage ? 'inline' : 'attachment';
-      res.writeHead(200, {
+      streamFileSafely(res, file.filePath, {
         'Content-Type': file.mimeType,
         'Content-Length': String(file.sizeBytes),
         'Content-Disposition': `${disp}; filename*=UTF-8''${encodeURIComponent(file.fileName)}`,
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
         'Cache-Control': 'private, max-age=86400',
       });
-      fs.createReadStream(file.filePath).pipe(res);
       return true;
     }
 
@@ -401,7 +463,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         sendJson(res, 400, { error: '请填写原密码和新密码' });
         return true;
       }
-      changeOwnPassword(user.id, body.oldPassword, body.newPassword);
+      changeOwnPassword(user.id, body.oldPassword, body.newPassword, sessionToken);
       sendJson(res, 200, { ok: true, message: '密码已更新' });
       return true;
     }
@@ -429,7 +491,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     if (method === 'GET' && pathname === '/api/overview') {
       const ownerId = resolveOwner();
       recordUsage(user.id, 'overview', pathname);
-      sendJson(res, 200, getOverview(user.id, ownerId));
+      sendJson(res, 200, getOverview(user.id, ownerId, user.role));
       return true;
     }
 
@@ -1003,10 +1065,28 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     sendJson(res, 404, { error: `Unknown API route: ${method} ${pathname}` });
     return true;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    if (err instanceof HttpError) {
+      sendJson(res, err.statusCode, { error: err.message });
+      return true;
+    }
     const explicitCode = (err as { statusCode?: number })?.statusCode;
-    const status = explicitCode || (msg.includes('无权') || msg.includes('仅管理员') ? 403 : 400);
-    sendJson(res, status, { error: msg });
+    if (typeof explicitCode === 'number' && explicitCode >= 400 && explicitCode < 600) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendJson(res, explicitCode, { error: msg });
+      return true;
+    }
+    if (err instanceof URIError) {
+      sendJson(res, 400, { error: '请求路径编码无效' });
+      return true;
+    }
+    if (err instanceof SyntaxError) {
+      sendJson(res, 400, { error: '请求体 JSON 格式无效' });
+      return true;
+    }
+    console.error('[api.router] unhandled internal error:', err);
+    if (!res.headersSent) {
+      sendJson(res, 500, { error: '服务器内部错误' });
+    }
     return true;
   }
 }

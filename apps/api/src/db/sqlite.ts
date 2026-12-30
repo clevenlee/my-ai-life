@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { PROMPT_HARNESS_TAGS, PROMPT_SCENARIO_TAGS } from '@my-ai-life/shared';
 import { getAppConfig, ROOT_DIR } from '../config/env.ts';
 import { generateReadablePassword, generateToken, hashPassword } from '../utils/crypto.ts';
-import { REDACTION_RULES_VERSION, sanitizeDatabaseSecrets } from '../utils/privacy.ts';
+import { DB_SANITIZE_SCHEMA_VERSION, sanitizeDatabaseSecrets } from '../utils/privacy.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,9 +13,63 @@ const __dirname = path.dirname(__filename);
 export { ROOT_DIR };
 export const DB_PATH = getAppConfig().dbPath;
 export const DEFAULT_ADMIN_ID = getAppConfig().defaultAdminId;
-export const DEFAULT_ADMIN_USERNAME = getAppConfig().defaultAdminUsername;
 const SCHEMA_PATH = path.join(__dirname, 'schema.sql');
-const ADMIN_CRED_FILE = path.join(ROOT_DIR, 'data', '.admin-initial-password.txt');
+const VALID_ADMIN_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+export class HttpError extends Error {
+  public readonly statusCode: number;
+
+  constructor(statusCode: number, message: string) {
+    super(message);
+    this.name = 'HttpError';
+    this.statusCode = statusCode;
+  }
+}
+
+export function getValidatedDefaultAdminId(): string {
+  const adminId = String(getAppConfig().defaultAdminId || '').trim();
+  if (!VALID_ADMIN_ID_RE.test(adminId)) {
+    throw new Error(`DEFAULT_ADMIN_ID 格式非法（仅允许 1-64 位字母、数字、下划线或短横线）: ${adminId}`);
+  }
+  return adminId;
+}
+
+export function getAdminCredFilePath(dbPath: string): string {
+  const envCred = (process.env.MY_AI_LIFE_CRED_FILE || '').trim();
+  if (envCred) {
+    return path.isAbsolute(envCred) ? envCred : path.resolve(ROOT_DIR, envCred);
+  }
+  const dbDir = path.resolve(path.dirname(dbPath));
+  const defaultDataDir = path.resolve(ROOT_DIR, 'data');
+  if (dbDir !== defaultDataDir) {
+    return path.join(dbDir, '.admin-initial-password.txt');
+  }
+  return path.join(defaultDataDir, '.admin-initial-password.txt');
+}
+
+let savepointSeq = 0;
+
+/**
+ * Execute `fn` inside a SQLite SAVEPOINT, safely supporting both standalone and nested transactions.
+ */
+export function runInSavepoint<T>(db: DatabaseSync, label: string, fn: () => T): T {
+  savepointSeq += 1;
+  const safeLabel = label.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 32) || 'sp';
+  const spName = `sp_${safeLabel}_${savepointSeq}`;
+  db.exec(`SAVEPOINT ${spName};`);
+  try {
+    const res = fn();
+    db.exec(`RELEASE SAVEPOINT ${spName};`);
+    return res;
+  } catch (err) {
+    try {
+      db.exec(`ROLLBACK TO SAVEPOINT ${spName}; RELEASE SAVEPOINT ${spName};`);
+    } catch (rbErr) {
+      console.warn(`[sqlite] savepoint rollback failed (${spName}):`, rbErr);
+    }
+    throw err;
+  }
+}
 
 let dbInstance: DatabaseSync | null = null;
 
@@ -36,7 +90,7 @@ function tableExists(db: DatabaseSync, table: string): boolean {
  * All pre-existing data is assigned to the configured default admin user.
  */
 function migrateSchema(db: DatabaseSync): void {
-  const adminId = getAppConfig().defaultAdminId;
+  const adminId = getValidatedDefaultAdminId();
   const addOwnerTables = [
     'timeline_turns',
     'orca_dispatches',
@@ -55,7 +109,7 @@ function migrateSchema(db: DatabaseSync): void {
       BEGIN TRANSACTION;
       ALTER TABLE projects RENAME TO _projects_v1;
       CREATE TABLE projects (
-        owner_user_id TEXT NOT NULL DEFAULT '${DEFAULT_ADMIN_ID}',
+        owner_user_id TEXT NOT NULL DEFAULT '${adminId}',
         id TEXT NOT NULL,
         label TEXT NOT NULL,
         local_path TEXT NOT NULL DEFAULT '',
@@ -63,7 +117,7 @@ function migrateSchema(db: DatabaseSync): void {
         PRIMARY KEY (owner_user_id, id)
       );
       INSERT INTO projects(owner_user_id, id, label, local_path, sort_order)
-      SELECT '${DEFAULT_ADMIN_ID}', id, label, local_path, sort_order FROM _projects_v1;
+      SELECT '${adminId}', id, label, local_path, sort_order FROM _projects_v1;
       DROP TABLE _projects_v1;
       COMMIT;
     `);
@@ -74,7 +128,7 @@ function migrateSchema(db: DatabaseSync): void {
       BEGIN TRANSACTION;
       ALTER TABLE weeks RENAME TO _weeks_v1;
       CREATE TABLE weeks (
-        owner_user_id TEXT NOT NULL DEFAULT '${DEFAULT_ADMIN_ID}',
+        owner_user_id TEXT NOT NULL DEFAULT '${adminId}',
         iso_week TEXT NOT NULL,
         monday TEXT NOT NULL,
         sunday TEXT NOT NULL,
@@ -84,7 +138,7 @@ function migrateSchema(db: DatabaseSync): void {
         PRIMARY KEY (owner_user_id, iso_week)
       );
       INSERT INTO weeks(owner_user_id, iso_week, monday, sunday, sealed, sealed_at, content_hash)
-      SELECT '${DEFAULT_ADMIN_ID}', iso_week, monday, sunday, sealed, sealed_at, content_hash FROM _weeks_v1;
+      SELECT '${adminId}', iso_week, monday, sunday, sealed, sealed_at, content_hash FROM _weeks_v1;
       DROP TABLE _weeks_v1;
       COMMIT;
     `);
@@ -95,7 +149,7 @@ function migrateSchema(db: DatabaseSync): void {
       BEGIN TRANSACTION;
       ALTER TABLE session_watermarks RENAME TO _sw_v1;
       CREATE TABLE session_watermarks (
-        owner_user_id TEXT NOT NULL DEFAULT '${DEFAULT_ADMIN_ID}',
+        owner_user_id TEXT NOT NULL DEFAULT '${adminId}',
         session_id TEXT NOT NULL,
         repo TEXT NOT NULL,
         agent TEXT NOT NULL,
@@ -113,7 +167,7 @@ function migrateSchema(db: DatabaseSync): void {
         owner_user_id, session_id, repo, agent, mode, child_count,
         started_cn, ended_cn, message_count, extracted_turns, native_mtime, updated_at
       )
-      SELECT '${DEFAULT_ADMIN_ID}', session_id, repo, agent, mode, child_count,
+      SELECT '${adminId}', session_id, repo, agent, mode, child_count,
              started_cn, ended_cn, message_count, extracted_turns, native_mtime, updated_at
       FROM _sw_v1;
       DROP TABLE _sw_v1;
@@ -126,14 +180,14 @@ function migrateSchema(db: DatabaseSync): void {
       BEGIN TRANSACTION;
       ALTER TABLE efficiency_snapshots RENAME TO _eff_v1;
       CREATE TABLE efficiency_snapshots (
-        owner_user_id TEXT NOT NULL DEFAULT '${DEFAULT_ADMIN_ID}',
+        owner_user_id TEXT NOT NULL DEFAULT '${adminId}',
         section_key TEXT NOT NULL,
         payload_json TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         PRIMARY KEY (owner_user_id, section_key)
       );
       INSERT INTO efficiency_snapshots(owner_user_id, section_key, payload_json, updated_at)
-      SELECT '${DEFAULT_ADMIN_ID}', section_key, payload_json, updated_at FROM _eff_v1;
+      SELECT '${adminId}', section_key, payload_json, updated_at FROM _eff_v1;
       DROP TABLE _eff_v1;
       COMMIT;
     `);
@@ -143,7 +197,7 @@ function migrateSchema(db: DatabaseSync): void {
     db.exec(`
       BEGIN TRANSACTION;
       DROP INDEX IF EXISTS idx_fav_source_unique;
-      ALTER TABLE prompt_favorites ADD COLUMN user_id TEXT NOT NULL DEFAULT '${DEFAULT_ADMIN_ID}';
+      ALTER TABLE prompt_favorites ADD COLUMN user_id TEXT NOT NULL DEFAULT '${adminId}';
       ALTER TABLE prompt_favorites ADD COLUMN source_owner_id TEXT;
       CREATE UNIQUE INDEX IF NOT EXISTS idx_fav_user_source_unique
         ON prompt_favorites(user_id, source_type, source_id)
@@ -192,6 +246,7 @@ function migrateSchema(db: DatabaseSync): void {
 
 function ensureAdminUser(db: DatabaseSync): void {
   const cfg = getAppConfig();
+  const adminId = getValidatedDefaultAdminId();
   const existing = db.prepare('SELECT id FROM users WHERE username = ? OR role = ?').get(cfg.defaultAdminUsername, 'admin') as
     | { id: string }
     | undefined;
@@ -206,16 +261,18 @@ function ensureAdminUser(db: DatabaseSync): void {
     `INSERT INTO users(
       id, username, display_name, password_hash, role, status, ingest_token, created_at, approved_at
     ) VALUES (?, ?, ?, ?, 'admin', 'active', ?, ?, ?)`,
-  ).run(cfg.defaultAdminId, cfg.defaultAdminUsername, cfg.defaultAdminDisplayName, pwHash, ingestToken, ts, ts);
+  ).run(adminId, cfg.defaultAdminUsername, cfg.defaultAdminDisplayName, pwHash, ingestToken, ts, ts);
 
+  const credFile = getAdminCredFilePath(cfg.dbPath);
   try {
+    fs.mkdirSync(path.dirname(credFile), { recursive: true });
     fs.writeFileSync(
-      ADMIN_CRED_FILE,
+      credFile,
       `username: ${cfg.defaultAdminUsername}\npassword: ${initialPassword}\ngenerated_at: ${ts}\n`,
       { mode: 0o600 },
     );
-  } catch {
-    // ignore
+  } catch (err) {
+    console.warn(`[sqlite] failed to write admin initial password file (${credFile}):`, err);
   }
   console.log(`\n🔐 已初始化管理员账号: username=${cfg.defaultAdminUsername} / password=${initialPassword}\n`);
 }
@@ -291,28 +348,32 @@ function ensureHistoricalPrivacySanitized(db: DatabaseSync): void {
     const row = db
       .prepare("SELECT value FROM app_meta WHERE key = 'privacy_sanitized_version'")
       .get() as { value?: string } | undefined;
-    if (row?.value === REDACTION_RULES_VERSION) return;
+    if (row?.value === DB_SANITIZE_SCHEMA_VERSION) return;
     const report = sanitizeDatabaseSecrets(db);
     const ts = nowCnStr();
     db.prepare(
       `INSERT INTO app_meta(key, value, updated_at) VALUES ('privacy_sanitized_version', ?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-    ).run(REDACTION_RULES_VERSION, ts);
+    ).run(DB_SANITIZE_SCHEMA_VERSION, ts);
     if (report.redactedHits > 0) {
       console.log(
-        `🛡️ 已完成存量数据库隐私脱敏巡检 (${REDACTION_RULES_VERSION})：更新 ${report.updatedRows} 行，掩码 ${report.redactedHits} 处敏感凭证/隐私数据`,
+        `🛡️ 已完成存量数据库隐私脱敏巡检 (${DB_SANITIZE_SCHEMA_VERSION})：更新 ${report.updatedRows} 行，掩码 ${report.redactedHits} 处敏感凭证/隐私数据`,
       );
     }
-  } catch {
-    // non-fatal during bootstrap
+  } catch (err) {
+    console.warn('[sqlite] historical privacy sanitization skipped due to error:', err);
   }
 }
 
-export function resetDbForTests(): void {
+export function closeDb(): void {
   if (dbInstance) {
     dbInstance.close();
     dbInstance = null;
   }
+}
+
+export function resetDbForTests(): void {
+  closeDb();
 }
 
 export function nowCnStr(): string {

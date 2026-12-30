@@ -9,7 +9,7 @@ import {
   type PromptTagGroup,
   type PromptTagItem,
 } from '@my-ai-life/shared';
-import { getDb, nowCnStr, parseJsonSafe } from '../db/sqlite.ts';
+import { getDb, HttpError, nowCnStr, parseJsonSafe, runInSavepoint } from '../db/sqlite.ts';
 import { redactSensitiveText } from '../utils/privacy.ts';
 
 export function listPromptTags(includeDisabled = true): PromptTagItem[] {
@@ -32,9 +32,9 @@ export function listPromptTags(includeDisabled = true): PromptTagItem[] {
 export function createPromptTag(input: { name: string; groupType?: PromptTagGroup }): PromptTagItem {
   const db = getDb();
   const name = input.name.trim();
-  if (!name || name.length > 32) throw new Error('标签名称需为 1~32 个字符');
+  if (!name || name.length > 32) throw new HttpError(400, '标签名称需为 1~32 个字符');
   const dup = db.prepare('SELECT id FROM prompt_tags WHERE name = ?').get(name) as { id?: string } | undefined;
-  if (dup?.id) throw new Error(`标签「${name}」已存在`);
+  if (dup?.id) throw new HttpError(400, `标签「${name}」已存在`);
 
   const groupType: PromptTagGroup = input.groupType === 'harness' ? 'harness' : 'scenario';
   const maxSortRow = db
@@ -62,16 +62,16 @@ export function updatePromptTag(
 ): PromptTagItem {
   const db = getDb();
   const existing = db.prepare('SELECT * FROM prompt_tags WHERE id = ?').get(id) as Record<string, unknown> | undefined;
-  if (!existing) throw new Error('找不到该标签');
+  if (!existing) throw new HttpError(404, '找不到该标签');
 
   const oldName = String(existing.name);
   const nextName = input.name !== undefined ? input.name.trim() : oldName;
-  if (!nextName || nextName.length > 32) throw new Error('标签名称需为 1~32 个字符');
+  if (!nextName || nextName.length > 32) throw new HttpError(400, '标签名称需为 1~32 个字符');
   if (nextName !== oldName) {
     const dup = db.prepare('SELECT id FROM prompt_tags WHERE name = ? AND id != ?').get(nextName, id) as
       | { id?: string }
       | undefined;
-    if (dup?.id) throw new Error(`标签「${nextName}」已存在`);
+    if (dup?.id) throw new HttpError(400, `标签「${nextName}」已存在`);
   }
 
   const nextGroup: PromptTagGroup =
@@ -83,8 +83,7 @@ export function updatePromptTag(
   const nextEnabled = input.enabled !== undefined ? (input.enabled ? 1 : 0) : Number(existing.enabled ?? 1);
   const ts = nowCnStr();
 
-  db.exec('BEGIN TRANSACTION;');
-  try {
+  runInSavepoint(db, 'update_prompt_tag', () => {
     db.prepare('UPDATE prompt_tags SET name = ?, group_type = ?, enabled = ?, updated_at = ? WHERE id = ?').run(
       nextName,
       nextGroup,
@@ -117,11 +116,7 @@ export function updatePromptTag(
         }
       }
     }
-    db.exec('COMMIT;');
-  } catch (e) {
-    db.exec('ROLLBACK;');
-    throw e;
-  }
+  });
 
   return listPromptTags(true).find((t) => t.id === id)!;
 }
@@ -259,6 +254,59 @@ export function listHallApplicationsForAdmin(): PromptCaseItem[] {
 }
 
 /**
+ * Verify ownership of every client-supplied attachment ID and reconstruct metadata strictly from SQLite.
+ * Prevents foreign attachment IDOR binding and spoofed external URLs.
+ */
+function resolveOwnedPromptAttachments(
+  ownerUserId: string,
+  rawAttachments: PromptAttachment[],
+): PromptAttachment[] {
+  const orderedIds: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawAttachments) {
+    const id = item && typeof item.id === 'string' ? item.id.trim() : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    orderedIds.push(id);
+  }
+  if (!orderedIds.length) return [];
+
+  const db = getDb();
+  const placeholders = orderedIds.map(() => '?').join(', ');
+  const rows = db
+    .prepare(
+      `SELECT id, file_name, mime_type, size_bytes, is_image, created_at
+       FROM prompt_attachments
+       WHERE owner_user_id = ? AND id IN (${placeholders})`,
+    )
+    .all(ownerUserId, ...orderedIds) as {
+    id: string;
+    file_name: string;
+    mime_type: string;
+    size_bytes: number;
+    is_image: number;
+    created_at: string;
+  }[];
+
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const verified: PromptAttachment[] = [];
+  for (const id of orderedIds) {
+    const row = byId.get(id);
+    if (!row) continue;
+    verified.push({
+      id: row.id,
+      name: row.file_name,
+      mimeType: row.mime_type || 'application/octet-stream',
+      size: Number(row.size_bytes || 0),
+      isImage: Boolean(row.is_image),
+      url: `/api/attachments/${row.id}`,
+      uploadedAt: String(row.created_at || ''),
+    });
+  }
+  return verified;
+}
+
+/**
  * Create or update a prompt case (from dev timeline, favorites, machine-extracted edit, or fully manual).
  * IMPORTANT: `improvedPrompt` is allowed to be empty and is NEVER auto-copied from `originalPrompt`.
  */
@@ -317,7 +365,12 @@ export function createOrUpdatePromptCase(
   const safeOutcome = redactSensitiveText((input.outcome ?? (existing ? String(existing.outcome || '') : '')).trim()).text;
   // NEVER auto-copy originalPrompt when improvedPrompt is left blank!
   const improved = redactSensitiveText((input.improvedPrompt ?? '').trim()).text;
-  const attachments = Array.isArray(input.attachments) ? input.attachments : null;
+  const verifiedAttachments =
+    input.attachments !== undefined
+      ? Array.isArray(input.attachments)
+        ? resolveOwnedPromptAttachments(ownerUserId, input.attachments)
+        : []
+      : null;
   const targetStatus: 'active' | 'draft' = input.status === 'draft' ? 'draft' : 'active';
 
   if (existing) {
@@ -325,7 +378,8 @@ export function createOrUpdatePromptCase(
     // Never downgrade an already-active case back to draft during automated agent submission
     const nextStatus: 'active' | 'draft' =
       targetStatus === 'draft' && existing.status === 'active' ? 'active' : targetStatus;
-    const nextAttachmentsJson = attachments !== null ? JSON.stringify(attachments) : String(existing.attachments_json || '[]');
+    const nextAttachmentsJson =
+      verifiedAttachments !== null ? JSON.stringify(verifiedAttachments) : String(existing.attachments_json || '[]');
     db.prepare(
       `UPDATE prompt_cases
        SET tag = ?, tags_json = ?, repo = ?, iso_week = ?, anchor_id = ?, time = ?, title = ?, summary = ?,
@@ -383,7 +437,7 @@ export function createOrUpdatePromptCase(
     JSON.stringify(corrections),
     safeOutcome,
     improved,
-    JSON.stringify(attachments || []),
+    JSON.stringify(verifiedAttachments || []),
     targetStatus,
     sortOrder,
   );
@@ -437,9 +491,10 @@ export function applyPromptCaseToHall(ownerUserId: string, id: string): PromptCa
   const row = db
     .prepare('SELECT id, status, hall_status FROM prompt_cases WHERE id = ? AND owner_user_id = ?')
     .get(id, ownerUserId) as { id: string; status: string; hall_status: string } | undefined;
-  if (!row) throw new Error('无权操作或找不到该优秀提示词');
-  if (row.status === 'canceled') throw new Error('已取消的提示词不能申请上榜，请先恢复');
-  if (row.hall_status === 'approved') throw new Error('该提示词已在团队黄金榜中');
+  if (!row) throw new HttpError(403, '无权操作或找不到该优秀提示词');
+  if (row.status === 'canceled') throw new HttpError(400, '已取消的提示词不能申请上榜，请先恢复');
+  if (row.status !== 'active') throw new HttpError(400, '草稿状态的提示词不能直接申请上榜，请先发布为正式提示词');
+  if (row.hall_status === 'approved') throw new HttpError(400, '该提示词已在团队黄金榜中');
 
   const ts = nowCnStr();
   db.prepare(
@@ -461,13 +516,20 @@ export function reviewPromptCaseHall(
 ): PromptCaseItem {
   const db = getDb();
   const row = db.prepare('SELECT id FROM prompt_cases WHERE id = ?').get(id) as { id: string } | undefined;
-  if (!row) throw new Error('找不到该优秀提示词');
+  if (!row) throw new HttpError(404, '找不到该优秀提示词');
 
   const ts = nowCnStr();
   const note = (input.reviewNote || '').trim();
 
   if (input.action === 'approve') {
-    const stars = Math.min(5, Math.max(1, Math.round(Number(input.stars || 5))));
+    let stars = 5;
+    if (input.stars !== undefined && input.stars !== null) {
+      const parsed = Number(input.stars);
+      if (!Number.isFinite(parsed)) {
+        throw new HttpError(400, '评分星级必须为有效数字');
+      }
+      stars = Math.min(5, Math.max(1, Math.round(parsed)));
+    }
     db.prepare(
       `UPDATE prompt_cases
        SET hall_status = 'approved', hall_stars = ?, hall_review_note = ?,
@@ -584,7 +646,7 @@ export function createOrUpdateFavorite(
     existing = db.prepare('SELECT * FROM prompt_favorites WHERE id = ? AND user_id = ?').get(input.id, userId) as
       | Record<string, unknown>
       | undefined;
-    if (!existing) throw new Error('无权修改或找不到该收藏记录');
+    if (!existing) throw new HttpError(403, '无权修改或找不到该收藏记录');
   } else if (sourceId) {
     existing = db
       .prepare('SELECT * FROM prompt_favorites WHERE user_id = ? AND source_type = ? AND source_id = ?')
