@@ -15,6 +15,7 @@
  *   7. Cursor (Cursor/User/globalStorage & workspaceStorage state.vscdb)
  *   8. Trae / Trae CN (Trae/User/globalStorage & workspaceStorage state.vscdb)
  *   9. Orca Cross-Harness & Orca Bot Orchestration (AppData/orca/orchestration.db)
+ *  10. AgentsView Fallback (~/.agentsview/sessions.db, ONLY backfills sessions missing from native logs, 4-layer dedup)
  *
  * Requirements: Node.js >= 22.5 (recommended Node 24+, uses built-in `node:sqlite` & `node:zlib` zstd)
  *
@@ -23,7 +24,9 @@
  *   node my-ai-life-sync-agent.mjs                              # Uses saved URL in ~/.my-ai-life-agent.json
  *   node my-ai-life-sync-agent.mjs --since 2026-12-01 --until 2026-12-24
  *   node my-ai-life-sync-agent.mjs --cwd-prefix /path/to/workspace # Filter sessions by workspace/cwd prefix
- *   node my-ai-life-sync-agent.mjs --force                      # Bypass local pushed ledger and force re-push
+ *   node my-ai-life-sync-agent.mjs --no-agentsview              # Disable AgentsView history fallback
+ *   node my-ai-life-sync-agent.mjs --agentsview-only            # Only backfill from AgentsView
+ *   node my-ai-life-sync-agent.mjs --force                      # Bypass local pushed ledger & sealed weeks
  *   node my-ai-life-sync-agent.mjs --rebuild                    # Force re-upload including sealed weeks & local ledger
  *   node my-ai-life-sync-agent.mjs --dry-run                    # Scan locally without uploading
  */
@@ -175,6 +178,12 @@ function resolvePlatformDirs() {
       path.join(localAppData, 'orca', 'orchestration.db'),
       path.join(HOME, '.orca', 'orchestration.db'),
     ]),
+    agentsViewDbCandidates: dedupeExisting([
+      process.env.AGENTSVIEW_DB_PATH || '',
+      path.join(HOME, '.agentsview', 'sessions.db'),
+      path.join(appData, 'agentsview', 'sessions.db'),
+      path.join(localAppData, 'agentsview', 'sessions.db'),
+    ]),
   };
 }
 
@@ -193,6 +202,8 @@ function parseArgs(argv) {
     dryRun: false,
     yes: false,
     reconfig: false,
+    noAgentsView: false,
+    agentsViewOnly: false,
     includeAgents: null,
     excludeAgents: null,
     includeRepos: null,
@@ -215,6 +226,8 @@ function parseArgs(argv) {
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--yes' || a === '-y') opts.yes = true;
     else if (a === '--config' || a === '-i') opts.reconfig = true;
+    else if (a === '--no-agentsview') opts.noAgentsView = true;
+    else if (a === '--agentsview-only') opts.agentsViewOnly = true;
   }
   return opts;
 }
@@ -2262,6 +2275,197 @@ function collectOrca(candidates, ctx) {
 }
 
 // ---------------------------------------------------------------------------
+// Adapter 10: AgentsView History Fallback (~/.agentsview/sessions.db)
+// ONLY backfills sessions/turns missing from native logs (e.g. deleted locally)
+// with Session UUID + Content Signature strict deduplication!
+// ---------------------------------------------------------------------------
+
+function normalizeAvAgent(rawAgent) {
+  const a = String(rawAgent || '').toLowerCase().trim();
+  if (!a) return 'codex';
+  if (a.includes('codex')) return 'codex';
+  if (a.includes('antigravity')) return a.includes('cli') ? 'antigravity-cli' : 'antigravity';
+  if (a.includes('claude')) return 'claude';
+  if (a.includes('cursor')) return 'cursor';
+  if (a.includes('trae')) return 'trae';
+  if (a.includes('workbuddy')) return 'workbuddy';
+  if (a.includes('deepseek') || a === 'dsh') return 'deepseek-harness';
+  if (a.includes('doubao')) return 'doubaowork';
+  return a;
+}
+
+function makeTurnContentSig(agent, timeStr, prompt) {
+  const normAgent = normalizeAvAgent(agent);
+  const minute = String(timeStr || '').slice(0, 16);
+  const pHash = shortHash(String(prompt || '').trim().slice(0, 300));
+  return `${normAgent}|${minute}|${pHash}`;
+}
+
+function collectAgentsViewFallback(candidates, ctx, nativeContentSigs) {
+  const avPath = candidates[0];
+  if (!avPath) return { skippedDupSessions: 0, skippedDupTurns: 0 };
+
+  let skippedDupSessions = 0;
+  let skippedDupTurns = 0;
+  let db;
+  try {
+    db = new DatabaseSync(avPath, { readOnly: true });
+  } catch {
+    return { skippedDupSessions: 0, skippedDupTurns: 0 };
+  }
+
+  try {
+    const sessCols = new Set(db.prepare('PRAGMA table_info(sessions)').all().map((c) => String(c.name)));
+    const msgCols = new Set(db.prepare('PRAGMA table_info(messages)').all().map((c) => String(c.name)));
+    if (!sessCols.size || !msgCols.size) return { skippedDupSessions: 0, skippedDupTurns: 0 };
+
+    const selDeleted = sessCols.has('deleted_at') ? 'AND (deleted_at IS NULL OR deleted_at = \'\')' : '';
+    const selParent = sessCols.has('parent_session_id') ? 'AND (parent_session_id IS NULL OR parent_session_id = \'\')' : '';
+    const selCwd = sessCols.has('cwd') ? 'cwd' : "'' as cwd";
+    const selStartCwd = sessCols.has('start_cwd') ? 'start_cwd' : "'' as start_cwd";
+    const selMtime = sessCols.has('file_mtime')
+      ? 'CASE WHEN file_mtime > 1000000000000000 THEN CAST(file_mtime / 1000000000 AS INTEGER) WHEN file_mtime > 1000000000000 THEN CAST(file_mtime / 1000 AS INTEGER) ELSE COALESCE(file_mtime, 0) END as file_mtime'
+      : '0 as file_mtime';
+
+    const sessions = db
+      .prepare(
+        `SELECT id, agent, project, file_path, ${selCwd}, ${selStartCwd}, started_at, ended_at, message_count, ${selMtime}
+         FROM sessions
+         WHERE 1=1 ${selDeleted} ${selParent}
+         ORDER BY started_at ASC`,
+      )
+      .all();
+
+    const selDialogue = msgCols.has('dialogue_text') ? 'dialogue_text' : "'' as dialogue_text";
+    const selIsSys = msgCols.has('is_system') ? 'is_system' : '0 as is_system';
+    const selHasTool = msgCols.has('has_tool_use') ? 'has_tool_use' : '0 as has_tool_use';
+    const msgStmt = db.prepare(
+      `SELECT role, content, ${selDialogue}, timestamp, ${selIsSys}, ${selHasTool}
+       FROM messages
+       WHERE session_id = ?
+       ORDER BY ordinal ASC`,
+    );
+
+    for (const s of sessions) {
+      const rawId = String(s.id || '').trim();
+      if (!rawId) continue;
+
+      const agent = normalizeAvAgent(s.agent);
+      const uuidMatch = (rawId.match(UUID_RE) || String(s.file_path || '').match(UUID_RE))?.[0]?.toLowerCase() || '';
+      const canonicalId = uuidMatch ? `${agent}:${uuidMatch}` : `${agent}:${rawId.toLowerCase()}`;
+
+      // Layer 1 Dedup: skip entire session if native scanner already claimed this UUID/session!
+      if (!ctx.claimSession(canonicalId, uuidMatch || rawId)) {
+        skippedDupSessions += 1;
+        continue;
+      }
+
+      const cwd = String(s.cwd || s.start_cwd || '').trim();
+      if (ctx.cwdPrefix && !ctx.matchesCwd(cwd || String(s.file_path || ''))) continue;
+
+      const startedCn = toCnStr(s.started_at);
+      const endedCn = toCnStr(s.ended_at || s.started_at);
+      if (endedCn && endedCn < ctx.startCn && startedCn < ctx.startCn) continue;
+
+      const msgCount = Number(s.message_count || 0);
+      const mtime = Math.floor(Number(s.file_mtime || 0));
+      if (ctx.isUnchanged(canonicalId, msgCount, mtime)) {
+        ctx.skippedUnchanged += 1;
+        continue;
+      }
+
+      const repo = cwd
+        ? normalizeRepoName(cwd)
+        : s.project && s.project !== '_'
+          ? normalizeRepoName(s.project)
+          : agent;
+      ctx.registerProject(repo, cwd);
+
+      const msgs = msgStmt.all(rawId);
+      const turns = [];
+      let cur = null;
+      for (const m of msgs) {
+        if (Number(m.is_system || 0) === 1) continue;
+        const role = String(m.role || '').toLowerCase();
+        const ms = toMs(m.timestamp) || toMs(s.started_at);
+        const cn = toCnStr(ms);
+        const rawText = String(m.dialogue_text || m.content || '').trim();
+        if (!rawText) continue;
+
+        if (role === 'user' || role === 'human') {
+          const cleaned = cleanUserPrompt(rawText);
+          if (cleaned) {
+            if (cur) turns.push(cur);
+            cur = { time: cn, endTime: cn, prompt: cleaned.slice(0, 6000), outputs: [], toolCalls: 0 };
+          }
+        } else if (role === 'assistant' && cur) {
+          if (Number(m.has_tool_use || 0) === 1) cur.toolCalls += 1;
+          const cleanOut = rawText.replace(/^\[Thinking\][\s\S]*?(?=\n\n|$)/i, '').trim();
+          if (cleanOut) {
+            cur.outputs.push(cleanOut.slice(0, 14000));
+            if (cn) cur.endTime = cn;
+          }
+        }
+      }
+      if (cur) turns.push(cur);
+      if (!turns.length) continue;
+
+      const built = buildTurnRecords(
+        turns,
+        {
+          sessionId: canonicalId,
+          shortId: (uuidMatch || shortHash(rawId)).slice(0, 8),
+          repo,
+          agent,
+          mode: 'single',
+        },
+        ctx.startCn,
+        ctx.sealedWeeks,
+        ctx.weeksMap,
+        ctx.seenTurnIds,
+      );
+
+      // Layer 2 Dedup: skip any individual turn whose (agent, minute, promptHash) already exists from native logs!
+      const uniqueBuilt = [];
+      for (const bt of built) {
+        const sig = makeTurnContentSig(bt.agent, bt.time, bt.prompt);
+        if (nativeContentSigs.has(sig)) {
+          skippedDupTurns += 1;
+          continue;
+        }
+        nativeContentSigs.add(sig);
+        uniqueBuilt.push(bt);
+      }
+
+      if (uniqueBuilt.length) {
+        ctx.turnsToPush.push(...uniqueBuilt);
+        ctx.recordWatermark(canonicalId, {
+          repo,
+          agent,
+          mode: 'single',
+          child_count: 0,
+          started_cn: startedCn,
+          ended_cn: endedCn,
+          message_count: msgCount,
+          extracted_turns: turns.length,
+          native_mtime: mtime,
+        });
+      }
+    }
+  } catch {
+    // ignore unreadable schema
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  return { skippedDupSessions, skippedDupTurns };
+}
+
+// ---------------------------------------------------------------------------
 // Auth & Hardware Identity
 // ---------------------------------------------------------------------------
 
@@ -2456,6 +2660,7 @@ async function main() {
     { value: 'deepseek-harness', label: 'DeepSeek Harness', detected: dirs.dshSessionsDirs.length > 0, hint: dirs.dshSessionsDirs[0] || '' },
     { value: 'doubaowork', label: '豆包工作', detected: dirs.doubaoDirs.length > 0, hint: dirs.doubaoDirs[0] || '' },
     { value: 'orca', label: 'Orca (含 Bot 编排)', detected: dirs.orcaDbCandidates.length > 0, hint: dirs.orcaDbCandidates[0] || '' },
+    { value: 'agentsview', label: 'AgentsView (历史补缺)', detected: dirs.agentsViewDbCandidates.length > 0, hint: dirs.agentsViewDbCandidates[0] || '' },
   ];
   const detectedPlatforms = allPlatforms.filter((p) => p.detected);
   const undetectedPlatforms = allPlatforms.filter((p) => !p.detected);
@@ -2507,12 +2712,15 @@ async function main() {
   // Interactive Step 2: Platform (Harness) Selection
   // -------------------------------------------------------------------------
   let excludedAgents = new Set(Array.isArray(savedCfg.excludedAgents) ? savedCfg.excludedAgents : []);
-  if (opts.includeAgents) {
+  if (opts.agentsViewOnly) {
+    excludedAgents = new Set(detectedPlatforms.map((p) => p.value).filter((v) => v !== 'agentsview'));
+  } else if (opts.includeAgents) {
     const inc = new Set(opts.includeAgents);
     excludedAgents = new Set(detectedPlatforms.map((p) => p.value).filter((v) => !inc.has(v)));
   } else if (opts.excludeAgents) {
     excludedAgents = new Set(opts.excludeAgents);
   }
+  if (opts.noAgentsView) excludedAgents.add('agentsview');
 
   let selectedAgents = new Set(detectedPlatforms.map((p) => p.value).filter((v) => !excludedAgents.has(v)));
   const hasSavedFilter = Boolean(savedCfg.filterConfigured);
@@ -2624,10 +2832,22 @@ async function main() {
     ? collectOrca(dirs.orcaDbCandidates, ctx)
     : { runs: [], dispatches: [], botRequests: [] };
 
+  // Build Layer-2 content signatures from all native turns before running AgentsView fallback
+  const nativeContentSigs = new Set(ctx.turnsToPush.map((t) => makeTurnContentSig(t.agent, t.time, t.prompt)));
+  let avDedup = { skippedDupSessions: 0, skippedDupTurns: 0 };
+  if (selectedAgents.has('agentsview')) {
+    avDedup = runHarness('AgentsView (历史补缺)', () =>
+      collectAgentsViewFallback(dirs.agentsViewDbCandidates, ctx, nativeContentSigs),
+    );
+  }
+
   // Print per-harness extraction breakdown immediately so colleagues can see exact counts & filter reasons!
   console.log(`\n📊 各 Harness 提取明细（${sinceDate} ~ ${untilDate}）：`);
   for (const st of harnessStats) {
     const extras = [];
+    if (st.label === 'AgentsView (历史补缺)' && (avDedup.skippedDupSessions > 0 || avDedup.skippedDupTurns > 0)) {
+      extras.push(`已自动去重跳过 ${avDedup.skippedDupSessions} 个原生已有会话 / ${avDedup.skippedDupTurns} 轮重复对话`);
+    }
     if (st.sealedTurns > 0) extras.push(`🔒 已封存周跳过 ${st.sealedTurns} 轮`);
     if (st.outOfRangeTurns > 0) {
       const span = st.minDate && st.maxDate ? `，实际日志日期 ${st.minDate} ~ ${st.maxDate}` : '';

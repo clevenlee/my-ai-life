@@ -312,10 +312,12 @@ export function pushIncrementalIngest(
     ),
   );
   const existingTurnSig = new Map<string, string>();
+  const existingCrossSourceSig = new Map<string, string>();
   for (const r of db
-    .prepare('SELECT id, session_id, time, prompt FROM timeline_turns WHERE owner_user_id = ?')
-    .all(auth.userId) as { id: string; session_id: string; time: string; prompt: string }[]) {
+    .prepare('SELECT id, session_id, agent, time, prompt FROM timeline_turns WHERE owner_user_id = ?')
+    .all(auth.userId) as { id: string; session_id: string; agent: string; time: string; prompt: string }[]) {
     existingTurnSig.set(`${r.session_id}\0${r.time}\0${r.prompt}`, r.id);
+    existingCrossSourceSig.set(`${String(r.agent || '').toLowerCase()}\0${String(r.time || '').slice(0, 16)}\0${String(r.prompt || '').trim().slice(0, 300)}`, r.id);
   }
   const existingOrcaIds = new Set(
     (db.prepare('SELECT id FROM orca_dispatches WHERE owner_user_id = ?').all(auth.userId) as { id: string }[]).map(
@@ -392,7 +394,8 @@ export function pushIncrementalIngest(
       }
       const scopedSessionId = `${auth.machineCode}:${t.session_id || ''}`;
       const sigKey = `${scopedSessionId}\0${t.time}\0${t.prompt || ''}`;
-      const tid = existingTurnSig.get(sigKey) || scopedId(t.id);
+      const crossKey = `${String(t.agent || 'codex').toLowerCase()}\0${String(t.time || '').slice(0, 16)}\0${String(t.prompt || '').trim().slice(0, 300)}`;
+      const tid = existingTurnSig.get(sigKey) || existingCrossSourceSig.get(crossKey) || scopedId(t.id);
       const isNew = !existingTurnIds.has(tid);
       seenRepos.add(t.repo);
       upsertTurn.run(
@@ -423,6 +426,7 @@ export function pushIncrementalIngest(
         addedTurns += 1;
         existingTurnIds.add(tid);
         existingTurnSig.set(sigKey, tid);
+        existingCrossSourceSig.set(crossKey, tid);
       } else {
         updatedTurns += 1;
       }

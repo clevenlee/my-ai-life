@@ -236,6 +236,38 @@ test('Full multi-user auth, admin approval, sharing isolation, personal favorite
   assert.equal(push2.addedTurns, 0);
   assert.equal(push2.sealedWeeksSkipped, 1);
 
+  // 6a. Cross-source server-side dedup (e.g. same turn arriving from AgentsView fallback with a different id & session_id)
+  const pushCrossDup = pushIncrementalIngest(aliceLogin.user.ingestToken, {
+    sourceHost: 'alice-macbook',
+    mode: 'rebuild',
+    turns: [
+      {
+        id: 'cod:99999999:t0',
+        session_id: 'av-fallback-sess-999',
+        repo: 'demo-app',
+        agent: 'codex',
+        mode: 'single',
+        iso_week: '2026-W50',
+        time: '2026-12-10 10:00:12',
+        end_time: '2026-12-10 10:05:00',
+        duration: '5分钟',
+        duration_sec: 300,
+        importance: 'major',
+        is_raw_prompt_nav: true,
+        outline_text: '初始化 demo-app 项目',
+        title: '初始化 demo-app 项目',
+        prompt: '初始化 demo-app 项目',
+        output: '已完成初始化',
+        prompt_chars: 14,
+        output_chars: 6,
+        tool_calls: 3,
+        work_type: '功能实现',
+      },
+    ],
+  });
+  assert.equal(pushCrossDup.addedTurns, 0);
+  assert.equal(pushCrossDup.updatedTurns, 1);
+
   // 6b. Multi-machine credentials + Wrong-Machine Fingerprint Detection!
   const devOffice = createUserDevice(aliceLogin.user.id, { machineCode: 'office-mac', label: '公司电脑' }, 'http://127.0.0.1:4190');
   const devHome = createUserDevice(aliceLogin.user.id, { machineCode: 'home-imac', label: '家里电脑' }, 'http://127.0.0.1:4190');
@@ -333,7 +365,7 @@ test('Full multi-user auth, admin approval, sharing isolation, personal favorite
   assert.equal(dash.summary.totalUsers, 2);
   assert.equal(dash.summary.activeUsers, 2);
   assert.ok(dash.summary.totalLogins >= 2);
-  assert.equal(dash.summary.totalUploads, 4);
+  assert.equal(dash.summary.totalUploads, 5);
   assert.ok(dash.summary.totalUsageCalls >= 1);
 
   // 8. Admin Single-User Data Management: purge by upload batch, by date range, and all
