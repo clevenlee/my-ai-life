@@ -157,12 +157,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { ArenaLeaderboardResponse, ArenaPeriodType, ArenaTier } from '@my-ai-life/shared';
 import { api } from '../api/client';
 import MarkdownBlock from '../components/MarkdownBlock.vue';
+import { errMsg, isAbortError } from '../utils/format';
 
-const props = defineProps<{ refreshTick: number }>();
+const props = defineProps<{ refreshTick: number; active: boolean }>();
+const emit = defineEmits<{ (e: 'toast', msg: string): void }>();
 
 const periodTabs: { id: ArenaPeriodType; label: string }[] = [
   { id: 'day', label: '日榜' },
@@ -189,17 +191,32 @@ const visibleTiers = computed(() => {
 
 const hasAnyEntries = computed(() => visibleTiers.value.length > 0);
 
+let reqSeq = 0;
+let abortCtrl: AbortController | null = null;
+let dirty = false;
+
 async function loadLeaderboard() {
+  abortCtrl?.abort();
+  abortCtrl = new AbortController();
+  const seq = ++reqSeq;
   loading.value = true;
   try {
-    const res = await api.getArenaLeaderboard({
-      periodType: periodType.value,
-      periodKey: selectedPeriodKey.value || undefined,
-    });
+    const res = await api.getArenaLeaderboard(
+      {
+        periodType: periodType.value,
+        periodKey: selectedPeriodKey.value || undefined,
+      },
+      abortCtrl.signal,
+    );
+    if (seq !== reqSeq) return;
     leaderboard.value = res;
     selectedPeriodKey.value = res.periodKey;
+    dirty = false;
+  } catch (err) {
+    if (isAbortError(err) || seq !== reqSeq) return;
+    emit('toast', `加载擂台榜单失败：${errMsg(err)}`);
   } finally {
-    loading.value = false;
+    if (seq === reqSeq) loading.value = false;
   }
 }
 
@@ -210,6 +227,27 @@ function switchPeriodType(next: ArenaPeriodType) {
   loadLeaderboard();
 }
 
-onMounted(loadLeaderboard);
-watch(() => props.refreshTick, loadLeaderboard);
+onMounted(() => {
+  if (props.active) loadLeaderboard();
+  else dirty = true;
+});
+
+onBeforeUnmount(() => {
+  abortCtrl?.abort();
+});
+
+watch(
+  () => props.refreshTick,
+  () => {
+    if (props.active) loadLeaderboard();
+    else dirty = true;
+  },
+);
+
+watch(
+  () => props.active,
+  (isActive) => {
+    if (isActive && dirty) loadLeaderboard();
+  },
+);
 </script>

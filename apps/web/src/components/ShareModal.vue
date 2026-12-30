@@ -11,6 +11,9 @@
       </p>
 
       <div v-if="loading" class="empty-state">⏳ 正在加载团队成员列表...</div>
+      <div v-else-if="!loadedOk" class="empty-state">
+        ⚠️ 成员列表加载失败，请关闭弹窗后重试（为保护现有分享名单，已锁定保存操作）。
+      </div>
       <div v-else-if="!peers.length" class="empty-state">
         暂无其他已审批通过的团队成员。待同事注册并由管理员审批通过后，即可在此勾选分享。
       </div>
@@ -46,7 +49,7 @@
 
     <div class="dlg-foot">
       <button type="button" class="btn" @click="close">取消</button>
-      <button type="button" class="btn btn-primary" :disabled="saving" @click="save">
+      <button type="button" class="btn btn-primary" :disabled="saving || loading || !loadedOk" @click="save">
         {{ saving ? '保存中...' : `保存分享设置（已选 ${selectedIds.length} 人）` }}
       </button>
     </div>
@@ -57,7 +60,7 @@
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { SharePeer } from '@my-ai-life/shared';
 import { api } from '../api/client';
-import { attachDialogLightDismissFallback } from '../utils/format';
+import { attachDialogLightDismissFallback, errMsg } from '../utils/format';
 
 const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{
@@ -68,37 +71,45 @@ const emit = defineEmits<{
 
 const dlgRef = ref<HTMLDialogElement | null>(null);
 const loading = ref(false);
+const loadedOk = ref(false);
 const saving = ref(false);
 const peers = ref<SharePeer[]>([]);
 const selectedIds = ref<string[]>([]);
+let reqSeq = 0;
 
 let cleanupFallback = () => {};
+
+async function syncOpen(isOpen: boolean) {
+  const el = dlgRef.value;
+  if (isOpen) {
+    if (el && !el.open) el.showModal();
+    const seq = ++reqSeq;
+    loading.value = true;
+    loadedOk.value = false;
+    try {
+      const res = await api.getSharePeers();
+      if (seq !== reqSeq) return;
+      peers.value = res.peers;
+      selectedIds.value = res.peers.filter((p) => p.sharedByMe).map((p) => p.id);
+      loadedOk.value = true;
+    } catch (err) {
+      if (seq !== reqSeq) return;
+      emit('toast', `加载成员失败：${errMsg(err)}`);
+    } finally {
+      if (seq === reqSeq) loading.value = false;
+    }
+  } else if (el && el.open) {
+    el.close();
+  }
+}
+
 onMounted(() => {
   if (dlgRef.value) cleanupFallback = attachDialogLightDismissFallback(dlgRef.value);
+  if (props.open) syncOpen(true);
 });
 onBeforeUnmount(() => cleanupFallback());
 
-watch(
-  () => props.open,
-  async (isOpen) => {
-    const el = dlgRef.value;
-    if (isOpen) {
-      if (el && !el.open) el.showModal();
-      loading.value = true;
-      try {
-        const res = await api.getSharePeers();
-        peers.value = res.peers;
-        selectedIds.value = res.peers.filter((p) => p.sharedByMe).map((p) => p.id);
-      } catch (err) {
-        emit('toast', `加载成员失败：${err instanceof Error ? err.message : String(err)}`);
-      } finally {
-        loading.value = false;
-      }
-    } else if (el && el.open) {
-      el.close();
-    }
-  },
-);
+watch(() => props.open, syncOpen);
 
 function selectAll() {
   selectedIds.value = peers.value.map((p) => p.id);
@@ -114,6 +125,7 @@ function onClose() {
 }
 
 async function save() {
+  if (saving.value || loading.value || !loadedOk.value) return;
   saving.value = true;
   try {
     await api.updateShares(selectedIds.value);
@@ -121,7 +133,7 @@ async function save() {
     emit('toast', `🤝 已更新分享名单（共 ${selectedIds.value.length} 人可查看你的记录）`);
     close();
   } catch (err) {
-    emit('toast', `保存失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `保存失败：${errMsg(err)}`);
   } finally {
     saving.value = false;
   }

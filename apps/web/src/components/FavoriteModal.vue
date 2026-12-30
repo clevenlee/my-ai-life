@@ -67,7 +67,7 @@
 import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import type { ProjectMeta, PromptFavoriteItem } from '@my-ai-life/shared';
 import { api } from '../api/client';
-import { attachDialogLightDismissFallback } from '../utils/format';
+import { attachDialogLightDismissFallback, errMsg } from '../utils/format';
 
 export interface FavoriteDraft {
   id?: string;
@@ -113,32 +113,38 @@ const form = reactive<FavoriteDraft>({
 });
 
 let cleanupFallback = () => {};
+
+function applyOpenAndDraft(isOpen: boolean, draft: FavoriteDraft | null) {
+  const el = dlgRef.value;
+  if (draft) {
+    form.id = draft.id;
+    form.sourceOwnerId = draft.sourceOwnerId ?? null;
+    form.sourceType = draft.sourceType || 'custom';
+    form.sourceId = draft.sourceId ?? null;
+    form.repo = draft.repo || 'general';
+    form.isoWeek = draft.isoWeek ?? null;
+    form.category = draft.category || '常用模板';
+    form.title = draft.title || '';
+    form.promptText = draft.promptText || '';
+    form.improvedText = draft.improvedText || '';
+    form.note = draft.note || '';
+    tagsText.value = (draft.tags || []).join(', ');
+  }
+  if (!el) return;
+  if (isOpen && !el.open) el.showModal();
+  else if (!isOpen && el.open) el.close();
+}
+
 onMounted(() => {
   if (dlgRef.value) cleanupFallback = attachDialogLightDismissFallback(dlgRef.value);
+  if (props.open || props.draft) applyOpenAndDraft(props.open, props.draft);
 });
 onBeforeUnmount(() => cleanupFallback());
 
 watch(
   () => [props.open, props.draft] as const,
   ([isOpen, draft]) => {
-    const el = dlgRef.value;
-    if (draft) {
-      form.id = draft.id;
-      form.sourceOwnerId = draft.sourceOwnerId ?? null;
-      form.sourceType = draft.sourceType || 'custom';
-      form.sourceId = draft.sourceId ?? null;
-      form.repo = draft.repo || 'general';
-      form.isoWeek = draft.isoWeek ?? null;
-      form.category = draft.category || '常用模板';
-      form.title = draft.title || '';
-      form.promptText = draft.promptText || '';
-      form.improvedText = draft.improvedText || '';
-      form.note = draft.note || '';
-      tagsText.value = (draft.tags || []).join(', ');
-    }
-    if (!el) return;
-    if (isOpen && !el.open) el.showModal();
-    else if (!isOpen && el.open) el.close();
+    applyOpenAndDraft(isOpen, draft);
   },
 );
 
@@ -152,8 +158,10 @@ function onClose() {
 }
 
 async function submit() {
+  if (saving.value) return;
   if (!form.title.trim() || !form.promptText.trim()) return;
   saving.value = true;
+  const isEdit = Boolean(form.id);
   try {
     const tags = tagsText.value
       .split(/[,，\s]+/)
@@ -174,10 +182,10 @@ async function submit() {
       note: form.note,
     });
     emit('saved', saved);
-    emit('toast', form.id ? '已更新收藏提示词' : '⭐ 已收藏到个人提示词库');
+    emit('toast', isEdit ? '已更新收藏提示词' : '⭐ 已收藏到个人提示词库');
     close();
   } catch (err) {
-    emit('toast', `保存失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `保存失败：${errMsg(err)}`);
   } finally {
     saving.value = false;
   }

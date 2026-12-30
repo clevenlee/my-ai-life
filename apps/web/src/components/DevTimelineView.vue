@@ -24,11 +24,11 @@
         <button class="btn" @click="navCollapsed = !navCollapsed">
           {{ navCollapsed ? '▶ 展开导航' : '◀ 收起导航' }}
         </button>
-        <select v-model="repoFilter" class="ctrl" @change="loadTimeline">
+        <select v-model="repoFilter" class="ctrl" @change="loadTimeline()">
           <option value="all">全部 {{ repos.length }} 个项目</option>
           <option v-for="r in repos" :key="r.id" :value="r.id">{{ r.label }} ({{ r.humanTurns }})</option>
         </select>
-        <select v-model="roleFilter" class="ctrl" @change="loadTimeline">
+        <select v-model="roleFilter" class="ctrl" @change="loadTimeline()">
           <option value="all">全部角色/模式</option>
           <option value="codex_subagent">Codex 子智能体 / Orca 协调</option>
           <option value="codex_direct">Codex 直出</option>
@@ -48,7 +48,7 @@
           显示常规小操作（缩进弱化）
         </label>
         <label class="toggle-lbl" style="background:#fffbeb;border-color:#fde68a;color:#92400e;">
-          <input v-model="onlyFavorites" type="checkbox" @change="loadTimeline" />
+          <input v-model="onlyFavorites" type="checkbox" @change="loadTimeline()" />
           ⭐ 仅看已收藏
         </label>
         <button class="btn" @click="setAllOrca(true)">展开 Orca</button>
@@ -111,8 +111,8 @@
         <div v-else-if="!nodes.length" class="empty-state">当前周 / 筛选条件下暂无匹配记录。</div>
 
         <template v-else>
-          <template v-for="(n, idx) in nodes" :key="n.id">
-            <div v-if="idx === 0 || n.time.slice(0, 10) !== nodes[idx - 1].time.slice(0, 10)" class="day-divider">
+          <template v-for="(n, idx) in visibleNodes" :key="n.id">
+            <div v-if="idx === 0 || n.time.slice(0, 10) !== visibleNodes[idx - 1].time.slice(0, 10)" class="day-divider">
               📅 {{ n.time.slice(0, 10) }}
             </div>
 
@@ -226,7 +226,7 @@
                     </div>
                   </div>
                   <div class="msg-content" :class="n.output.length > 520 ? (expandedOutputs[n.id] ? 'expanded' : 'clamped') : ''">
-                    {{ n.output }}
+                    {{ !expandedOutputs[n.id] && n.output.length > 520 ? `${n.output.slice(0, 560)}…` : n.output }}
                   </div>
                   <div class="msg-foot">
                     <span>{{ n.toolCalls ? `🔧 工具调用 ${n.toolCalls} 次 · ` : '' }}{{ fmtChars(n.outputChars || n.output.length) }}</span>
@@ -283,7 +283,7 @@
                             </div>
                           </div>
                           <div class="msg-content" :class="c.output.length > 420 ? (expandedOutputs[c.id] ? 'expanded' : 'clamped') : ''">
-                            {{ c.output }}
+                            {{ !expandedOutputs[c.id] && c.output.length > 420 ? `${c.output.slice(0, 460)}…` : c.output }}
                           </div>
                           <div class="msg-foot">
                             <span>{{ fmtChars(c.outputChars) }}</span>
@@ -302,6 +302,22 @@
               </div>
             </article>
           </template>
+
+          <div
+            v-if="nodes.length > visibleLimit"
+            ref="loadMoreSentinelRef"
+            style="display:flex;align-items:center;justify-content:center;gap:12px;padding:16px;margin-top:8px;background:var(--surface);border:1px dashed var(--border-strong);border-radius:10px;"
+          >
+            <span style="font-size:12.5px;color:var(--muted);">
+              已渲染 {{ visibleNodes.length }} / {{ nodes.length }} 条记录
+            </span>
+            <button class="btn btn-primary btn-sm" @click="loadMoreNodes">
+              继续加载 {{ Math.min(PAGE_SIZE, nodes.length - visibleLimit) }} 条
+            </button>
+            <button class="btn btn-sm" @click="visibleLimit = nodes.length">
+              全部展开 ({{ nodes.length }})
+            </button>
+          </div>
         </template>
       </section>
     </div>
@@ -325,10 +341,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import type { ProjectMeta, TimelineNode, WeekMeta } from '@my-ai-life/shared';
 import { api } from '../api/client';
-import { copyToClipboard, fmtChars } from '../utils/format';
+import { copyToClipboard, errMsg, fmtChars, isAbortError } from '../utils/format';
 import { detectHarnessTags, mergeTimelineNodesToGroup } from '../utils/harness';
 import type { FavoriteDraft } from './FavoriteModal.vue';
 import type { PromptCaseDraft } from './PromptCaseModal.vue';
@@ -341,6 +357,8 @@ const props = defineProps<{
   defaultWeek: string;
   trainingMode: boolean;
   refreshTick: number;
+  favTick: number;
+  active: boolean;
   jumpRequest: { week?: string; repo?: string; anchorId?: string; seq: number } | null;
 }>();
 
@@ -353,6 +371,8 @@ const emit = defineEmits<{
   (e: 'toast', msg: string): void;
 }>();
 
+const PAGE_SIZE = 50;
+
 const currentWeek = ref(props.defaultWeek || props.weeks[0]?.isoWeek || '');
 const repoFilter = ref('all');
 const roleFilter = ref('all');
@@ -362,8 +382,12 @@ const onlyFavorites = ref(false);
 const navCollapsed = ref(false);
 const loading = ref(false);
 const nodes = ref<TimelineNode[]>([]);
+const visibleLimit = ref(PAGE_SIZE);
+const loadMoreSentinelRef = ref<HTMLElement | null>(null);
 const activeNodeId = ref('');
 const flashedId = ref('');
+
+const visibleNodes = computed(() => nodes.value.slice(0, visibleLimit.value));
 
 const expandedOutputs = reactive<Record<string, boolean>>({});
 const openOrca = reactive<Record<string, boolean>>({});
@@ -391,6 +415,10 @@ function toggleSelectNode(id: string) {
 
 function clearSelection() {
   for (const k of Object.keys(selectedMap)) delete selectedMap[k];
+}
+
+function loadMoreNodes() {
+  visibleLimit.value = Math.min(nodes.value.length, visibleLimit.value + PAGE_SIZE);
 }
 
 function mergeSelectedToPromptCase() {
@@ -440,33 +468,61 @@ const navNodes = computed(() => nodes.value.filter((n) => showMinor.value || n.i
 const minorHiddenCount = computed(() => nodes.value.length - navNodes.value.length);
 
 let searchTimer: ReturnType<typeof setTimeout> | null = null;
+let flashTimer: ReturnType<typeof setTimeout> | null = null;
+let reqSeq = 0;
+let abortCtrl: AbortController | null = null;
+let dirty = false;
+let lastHandledJumpSeq = 0;
+let sentinelObserver: IntersectionObserver | null = null;
+
 function debouncedLoad() {
   if (searchTimer) clearTimeout(searchTimer);
-  searchTimer = setTimeout(loadTimeline, 180);
+  searchTimer = setTimeout(() => {
+    loadTimeline();
+  }, 180);
 }
 
-async function loadTimeline() {
+async function loadTimeline(resetLimit = true) {
   if (!currentWeek.value && props.weeks.length) {
     currentWeek.value = props.defaultWeek || props.weeks[0].isoWeek;
   }
-  if (!currentWeek.value) return;
+  if (!currentWeek.value) {
+    nodes.value = [];
+    dirty = false;
+    return;
+  }
+  abortCtrl?.abort();
+  abortCtrl = new AbortController();
+  const seq = ++reqSeq;
   loading.value = true;
   try {
-    const res = await api.getTimeline({
-      ownerId: props.ownerId,
-      week: currentWeek.value,
-      repo: repoFilter.value,
-      role: roleFilter.value,
-      q: searchText.value,
-      onlyFavorites: onlyFavorites.value,
-    });
+    const res = await api.getTimeline(
+      {
+        ownerId: props.ownerId,
+        week: currentWeek.value,
+        repo: repoFilter.value,
+        role: roleFilter.value,
+        q: searchText.value,
+        onlyFavorites: onlyFavorites.value,
+      },
+      abortCtrl.signal,
+    );
+    if (seq !== reqSeq) return;
     nodes.value = res.nodes;
+    if (resetLimit) visibleLimit.value = PAGE_SIZE;
+    dirty = false;
+  } catch (err) {
+    if (isAbortError(err) || seq !== reqSeq) return;
+    emit('toast', `加载开发记录失败：${errMsg(err)}`);
   } finally {
-    loading.value = false;
+    if (seq === reqSeq) loading.value = false;
   }
 }
 
 function selectWeek(wk: string) {
+  if (currentWeek.value !== wk) {
+    clearSelection();
+  }
   currentWeek.value = wk;
   loadTimeline();
 }
@@ -491,16 +547,17 @@ function totalOrcaMin(n: TimelineNode): string {
 
 async function scrollToNode(id: string) {
   activeNodeId.value = id;
-  let el = document.getElementById(`card-${id}`);
-  if (!el && !showMinor.value) {
-    showMinor.value = true;
+  const idx = nodes.value.findIndex((n) => n.id === id);
+  if (idx >= visibleLimit.value) {
+    visibleLimit.value = Math.min(nodes.value.length, idx + 15);
     await nextTick();
-    el = document.getElementById(`card-${id}`);
   }
+  const el = document.getElementById(`card-${id}`);
   if (el) {
     el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     flashedId.value = id;
-    setTimeout(() => {
+    if (flashTimer) clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => {
       if (flashedId.value === id) flashedId.value = '';
     }, 1400);
   }
@@ -551,31 +608,103 @@ function onFavoriteClick(n: TimelineNode) {
   });
 }
 
-onMounted(loadTimeline);
-watch(() => props.refreshTick, loadTimeline);
+async function handleJumpRequest(req: NonNullable<typeof props.jumpRequest>) {
+  lastHandledJumpSeq = req.seq;
+  if (req.week && req.week !== currentWeek.value) {
+    clearSelection();
+    currentWeek.value = req.week;
+  } else if (!currentWeek.value) {
+    currentWeek.value = props.defaultWeek || props.weeks[0]?.isoWeek || '';
+  }
+  repoFilter.value = req.repo || 'all';
+  roleFilter.value = 'all';
+  searchText.value = '';
+  onlyFavorites.value = false;
+  await loadTimeline();
+  if (req.anchorId) {
+    await nextTick();
+    await scrollToNode(req.anchorId);
+  }
+}
+
+watch(loadMoreSentinelRef, (el) => {
+  sentinelObserver?.disconnect();
+  sentinelObserver = null;
+  if (!el || typeof IntersectionObserver === 'undefined') return;
+  sentinelObserver = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((e) => e.isIntersecting) && visibleLimit.value < nodes.value.length) {
+        loadMoreNodes();
+      }
+    },
+    { rootMargin: '240px' },
+  );
+  sentinelObserver.observe(el);
+});
+
+onMounted(() => {
+  // Prioritize pending jumpRequest on first lazy mount to avoid double-fetching defaultWeek!
+  if (props.jumpRequest && props.jumpRequest.seq !== lastHandledJumpSeq) {
+    handleJumpRequest(props.jumpRequest);
+  } else if (props.active) {
+    loadTimeline();
+  } else {
+    dirty = true;
+  }
+});
+
+onBeforeUnmount(() => {
+  if (searchTimer) clearTimeout(searchTimer);
+  if (flashTimer) clearTimeout(flashTimer);
+  abortCtrl?.abort();
+  sentinelObserver?.disconnect();
+});
+
 watch(
-  () => [props.ownerId, props.defaultWeek] as const,
-  ([, w]) => {
-    currentWeek.value = w || '';
-    repoFilter.value = 'all';
-    if (currentWeek.value) loadTimeline();
-    else nodes.value = [];
+  () => [props.ownerId, props.defaultWeek, props.refreshTick, props.favTick] as const,
+  ([newOwner, newDefaultWeek, newRefresh, newFav], [oldOwner, oldDefaultWeek, oldRefresh, oldFav]) => {
+    const ownerChanged = newOwner !== oldOwner;
+    const onlyFavChanged = !ownerChanged && newDefaultWeek === oldDefaultWeek && newRefresh === oldRefresh && newFav !== oldFav;
+    if (ownerChanged) {
+      clearSelection();
+      selectMode.value = false;
+      currentWeek.value = newDefaultWeek || '';
+      repoFilter.value = 'all';
+      if (!currentWeek.value) {
+        nodes.value = [];
+        dirty = false;
+        return;
+      }
+    } else if (!currentWeek.value && newDefaultWeek) {
+      currentWeek.value = newDefaultWeek;
+    }
+
+    if (props.jumpRequest && props.jumpRequest.seq !== lastHandledJumpSeq) {
+      return;
+    }
+
+    if (props.active) {
+      loadTimeline(!onlyFavChanged);
+    } else {
+      dirty = true;
+    }
   },
 );
+
+watch(
+  () => props.active,
+  (isActive) => {
+    if (isActive && dirty) {
+      loadTimeline();
+    }
+  },
+);
+
 watch(
   () => props.jumpRequest,
-  async (req) => {
-    if (!req) return;
-    if (req.week) currentWeek.value = req.week;
-    repoFilter.value = req.repo || 'all';
-    roleFilter.value = 'all';
-    searchText.value = '';
-    onlyFavorites.value = false;
-    await loadTimeline();
-    if (req.anchorId) {
-      await nextTick();
-      scrollToNode(req.anchorId);
-    }
+  (req) => {
+    if (!req || req.seq === lastHandledJumpSeq) return;
+    handleJumpRequest(req);
   },
 );
 </script>

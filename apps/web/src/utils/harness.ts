@@ -38,6 +38,18 @@ export function mergeTimelineNodesToGroup(nodes: TimelineNode[]): {
   anchorId: string;
   time: string;
 } {
+  if (!nodes || nodes.length === 0) {
+    return {
+      title: '',
+      summary: '',
+      originalPrompt: '',
+      tags: [],
+      repo: 'general',
+      isoWeek: '',
+      anchorId: '',
+      time: '',
+    };
+  }
   const sorted = [...nodes].sort((a, b) => a.time.localeCompare(b.time));
   const first = sorted[0];
   const harnessTags = [...new Set(sorted.flatMap((n) => detectHarnessTags(n)))];

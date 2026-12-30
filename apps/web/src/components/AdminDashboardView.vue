@@ -322,7 +322,11 @@
               <div class="msg-box prompt-box">
                 <div class="msg-head">
                   <span>📝 提示词正文</span>
-                  <button v-if="item.originalPrompt.length > 520" class="btn btn-sm" @click="fullPreview[item.id] = !fullPreview[item.id]">
+                  <button
+                    v-if="item.originalPrompt.length > 520 || (item.improvedPrompt && item.improvedPrompt.length > 520)"
+                    class="btn btn-sm"
+                    @click="fullPreview[item.id] = !fullPreview[item.id]"
+                  >
                     {{ fullPreview[item.id] ? '▲ 收起正文' : '▼ 展开全部' }}
                   </button>
                 </div>
@@ -331,7 +335,16 @@
                 </div>
               </div>
               <div v-if="item.improvedPrompt && item.improvedPrompt.trim()" class="msg-box gold-box">
-                <div class="msg-head"><span>✨ 改进版黄金提示词</span></div>
+                <div class="msg-head">
+                  <span>✨ 改进版黄金提示词</span>
+                  <button
+                    v-if="item.improvedPrompt.length > 520"
+                    class="btn btn-sm"
+                    @click="fullPreview[item.id] = !fullPreview[item.id]"
+                  >
+                    {{ fullPreview[item.id] ? '▲ 收起正文' : '▼ 展开全部' }}
+                  </button>
+                </div>
                 <div class="msg-content md-container" :class="fullPreview[item.id] ? 'expanded' : 'clamped'">
                   <MarkdownBlock :content="item.improvedPrompt" />
                 </div>
@@ -364,13 +377,13 @@
                 :placeholder="item.hallReviewNote || '可选：填写推荐评语或驳回原因...'"
               />
               <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                <button class="btn btn-sm btn-primary" @click="reviewHall(item, 'approve')">
+                <button class="btn btn-sm btn-primary" :disabled="Boolean(busyAction)" @click="reviewHall(item, 'approve')">
                   {{ item.hallStatus === 'approved' ? '⭐ 更新星级/评语' : '✅ 批准上榜' }}
                 </button>
-                <button v-if="item.hallStatus === 'pending'" class="btn btn-sm btn-danger" @click="reviewHall(item, 'reject')">
+                <button v-if="item.hallStatus === 'pending'" class="btn btn-sm btn-danger" :disabled="Boolean(busyAction)" @click="reviewHall(item, 'reject')">
                   ❌ 驳回
                 </button>
-                <button v-if="item.hallStatus === 'approved'" class="btn btn-sm btn-danger" @click="reviewHall(item, 'remove')">
+                <button v-if="item.hallStatus === 'approved'" class="btn btn-sm btn-danger" :disabled="Boolean(busyAction)" @click="reviewHall(item, 'remove')">
                   ⬇️ 撤下榜单
                 </button>
               </div>
@@ -439,14 +452,15 @@
                 <td>
                   <div style="display:flex;gap:6px;flex-wrap:wrap;">
                     <template v-if="editingTagId === t.id">
-                      <button class="btn btn-sm btn-primary" @click="saveEditTag(t.id)">💾 保存</button>
-                      <button class="btn btn-sm" @click="editingTagId = ''">取消</button>
+                      <button class="btn btn-sm btn-primary" :disabled="Boolean(busyAction)" @click="saveEditTag(t.id)">💾 保存</button>
+                      <button class="btn btn-sm" :disabled="Boolean(busyAction)" @click="editingTagId = ''">取消</button>
                     </template>
                     <template v-else>
-                      <button class="btn btn-sm" @click="startEditTag(t)">✏️ 编辑</button>
+                      <button class="btn btn-sm" :disabled="Boolean(busyAction)" @click="startEditTag(t)">✏️ 编辑</button>
                       <button
                         class="btn btn-sm"
                         :class="t.enabled ? 'btn-danger' : 'btn-primary'"
+                        :disabled="Boolean(busyAction)"
                         @click="toggleTagEnabled(t)"
                       >
                         {{ t.enabled ? '🚫 禁用' : '✅ 启用' }}
@@ -494,17 +508,18 @@
                 <td style="font-size:12px;color:var(--muted);">{{ u.lastLoginAt || '从未登录' }}</td>
                 <td>
                   <div style="display:flex;gap:5px;flex-wrap:wrap;">
-                    <button v-if="u.status !== 'active'" class="btn btn-sm btn-primary" @click="setStatus(u.id, 'active')">✅ 批准通过</button>
-                    <button v-if="u.status === 'active' && u.role !== 'admin'" class="btn btn-sm btn-danger" @click="setStatus(u.id, 'disabled')">🚫 禁用</button>
+                    <button v-if="u.status !== 'active'" class="btn btn-sm btn-primary" :disabled="Boolean(busyAction)" @click="setStatus(u.id, 'active')">✅ 批准通过</button>
+                    <button v-if="u.status === 'active' && u.role !== 'admin'" class="btn btn-sm btn-danger" :disabled="Boolean(busyAction)" @click="setStatus(u.id, 'disabled')">🚫 禁用</button>
                     <button
                       v-if="u.status === 'active'"
                       class="btn btn-sm"
+                      :disabled="Boolean(busyAction)"
                       @click="toggleRole(u.id, u.role === 'admin' ? 'member' : 'admin', u.displayName)"
                     >
                       {{ u.role === 'admin' ? '降为成员' : '👑 设为管理员' }}
                     </button>
                     <button class="btn btn-sm" @click="openUserDataManage(u.id, u.displayName)">🧹 数据管理</button>
-                    <button class="btn btn-sm" @click="resetPw(u.id, u.username)">🔑 重置密码</button>
+                    <button class="btn btn-sm" :disabled="Boolean(busyAction)" @click="resetPw(u.id, u.username)">🔑 重置密码</button>
                   </div>
                 </td>
               </tr>
@@ -589,10 +604,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 import type { AdminDashboardResponse, AuthUser, PromptCaseItem, PromptTagGroup, PromptTagItem, UserRole, UserStatus } from '@my-ai-life/shared';
 import { api, apiUrl, resolvePublicIngestUrl } from '../api/client';
-import { copyToClipboard } from '../utils/format';
+import { copyToClipboard, errMsg, isAbortError } from '../utils/format';
 import AttachmentGallery from './AttachmentGallery.vue';
 import MarkdownBlock from './MarkdownBlock.vue';
 import UserDataManageModal from './UserDataManageModal.vue';
@@ -606,6 +621,7 @@ const emit = defineEmits<{
 
 const loading = ref(false);
 const syncing = ref(false);
+const busyAction = ref('');
 const dash = ref<AdminDashboardResponse | null>(null);
 const hallFilter = ref<'pending' | 'approved' | 'all'>('pending');
 const expandedHall = reactive<Record<string, boolean>>({});
@@ -801,9 +817,9 @@ async function onUserDataPurged() {
   await loadDashboard();
 }
 
-async function loadPromptTags() {
+async function loadPromptTags(forceRefresh = false) {
   try {
-    const res = await api.getPromptTags(true);
+    const res = await api.getPromptTags(true, forceRefresh);
     promptTags.value = res.items;
   } catch {
     // ignore
@@ -811,15 +827,15 @@ async function loadPromptTags() {
 }
 
 async function addPromptTag() {
-  if (!newTagName.value.trim()) return;
+  if (savingTag.value || !newTagName.value.trim()) return;
   savingTag.value = true;
   try {
     await api.adminCreatePromptTag({ name: newTagName.value.trim(), groupType: newTagGroup.value });
     newTagName.value = '';
-    await loadPromptTags();
+    await loadPromptTags(true);
     emit('toast', '✅ 已新增提示词标签');
   } catch (err) {
-    emit('toast', `新增失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `新增失败：${errMsg(err)}`);
   } finally {
     savingTag.value = false;
   }
@@ -832,24 +848,31 @@ function startEditTag(t: PromptTagItem) {
 }
 
 async function saveEditTag(id: string) {
-  if (!editingTagName.value.trim()) return;
+  if (busyAction.value || !editingTagName.value.trim()) return;
+  busyAction.value = `tag:${id}`;
   try {
     await api.adminUpdatePromptTag(id, { name: editingTagName.value.trim(), groupType: editingTagGroup.value });
     editingTagId.value = '';
-    await loadPromptTags();
+    await loadPromptTags(true);
     emit('toast', '✅ 标签已更新（已同步历史提示词）');
   } catch (err) {
-    emit('toast', `更新失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `更新失败：${errMsg(err)}`);
+  } finally {
+    busyAction.value = '';
   }
 }
 
 async function toggleTagEnabled(t: PromptTagItem) {
+  if (busyAction.value) return;
+  busyAction.value = `tag:${t.id}`;
   try {
     await api.adminUpdatePromptTag(t.id, { enabled: !t.enabled });
-    await loadPromptTags();
+    await loadPromptTags(true);
     emit('toast', t.enabled ? `🚫 已禁用标签「${t.name}」` : `✅ 已重新启用标签「${t.name}」`);
   } catch (err) {
-    emit('toast', `操作失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `操作失败：${errMsg(err)}`);
+  } finally {
+    busyAction.value = '';
   }
 }
 
@@ -874,10 +897,18 @@ function moduleLabel(m: string): string {
   return map[m] || m;
 }
 
+let dashSeq = 0;
+let dashAbort: AbortController | null = null;
+
 async function loadDashboard() {
+  dashAbort?.abort();
+  dashAbort = new AbortController();
+  const seq = ++dashSeq;
   loading.value = true;
   try {
-    dash.value = await api.getAdminDashboard();
+    const res = await api.getAdminDashboard(dashAbort.signal);
+    if (seq !== dashSeq) return;
+    dash.value = res;
     for (const item of dash.value.hallApplications) {
       if (reviewStars[item.id] === undefined) reviewStars[item.id] = item.hallStars || 5;
       if (reviewNotes[item.id] === undefined) reviewNotes[item.id] = item.hallReviewNote || '';
@@ -886,13 +917,16 @@ async function loadDashboard() {
       hallFilter.value = 'approved';
     }
   } catch (err) {
-    emit('toast', `加载后台失败：${err instanceof Error ? err.message : String(err)}`);
+    if (isAbortError(err) || seq !== dashSeq) return;
+    emit('toast', `加载后台失败：${errMsg(err)}`);
   } finally {
-    loading.value = false;
+    if (seq === dashSeq) loading.value = false;
   }
 }
 
 async function reviewHall(item: PromptCaseItem, action: 'approve' | 'reject' | 'remove') {
+  if (busyAction.value) return;
+  busyAction.value = `hall:${item.id}`;
   try {
     const stars = reviewStars[item.id] ?? (item.hallStars || 5);
     const reviewNote = reviewNotes[item.id] ?? '';
@@ -908,42 +942,57 @@ async function reviewHall(item: PromptCaseItem, action: 'approve' | 'reject' | '
     emit('synced');
     await loadDashboard();
   } catch (err) {
-    emit('toast', `审核失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `审核失败：${errMsg(err)}`);
+  } finally {
+    busyAction.value = '';
   }
 }
 
 async function setStatus(userId: string, status: UserStatus) {
+  if (busyAction.value) return;
+  busyAction.value = `status:${userId}`;
   try {
     await api.adminSetUserStatus(userId, status);
     emit('toast', status === 'active' ? '✅ 已批准该账号登录' : '🚫 已禁用该账号');
     emit('synced');
     await loadDashboard();
   } catch (err) {
-    emit('toast', `操作失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `操作失败：${errMsg(err)}`);
+  } finally {
+    busyAction.value = '';
   }
 }
 
 async function toggleRole(userId: string, role: UserRole, displayName: string) {
+  if (busyAction.value) return;
+  busyAction.value = `role:${userId}`;
   try {
     await api.adminSetUserRole(userId, role);
     emit('toast', role === 'admin' ? `👑 已将 ${displayName} 设为管理员` : `已将 ${displayName} 调整为普通成员`);
     await loadDashboard();
   } catch (err) {
-    emit('toast', `调整权限失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `调整权限失败：${errMsg(err)}`);
+  } finally {
+    busyAction.value = '';
   }
 }
 
 async function resetPw(userId: string, username: string) {
+  if (busyAction.value) return;
+  busyAction.value = `pw:${userId}`;
   try {
     const res = await api.adminResetPassword(userId);
     await copyToClipboard(res.newPassword);
     emit('toast', `🔑 ${username} 新密码：${res.newPassword}（已自动复制到剪贴板）`);
   } catch (err) {
-    emit('toast', `重置失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `重置失败：${errMsg(err)}`);
+  } finally {
+    busyAction.value = '';
   }
 }
 
 async function runLocalSync(rebuild: boolean) {
+  if (syncing.value) return;
   syncing.value = true;
   emit('toast', rebuild ? '正在全量重建本机索引...' : '正在增量刷新本机数据...');
   try {
@@ -952,7 +1001,7 @@ async function runLocalSync(rebuild: boolean) {
     emit('synced');
     await loadDashboard();
   } catch (err) {
-    emit('toast', `刷新失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `刷新失败：${errMsg(err)}`);
   } finally {
     syncing.value = false;
   }
@@ -961,5 +1010,9 @@ async function runLocalSync(rebuild: boolean) {
 onMounted(() => {
   loadDashboard();
   loadPromptTags();
+});
+
+onBeforeUnmount(() => {
+  dashAbort?.abort();
 });
 </script>

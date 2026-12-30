@@ -12,6 +12,15 @@ function escapeHtml(s: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function applyEmphasis(text: string): string {
+  let s = text;
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+  s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,;:!?]|$)/g, '$1<em>$2</em>');
+  s = s.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+  return s;
+}
+
 function renderInline(line: string): string {
   // Protect inline code spans first
   const codeSpans: string[] = [];
@@ -21,22 +30,30 @@ function renderInline(line: string): string {
     return `\u0000CODE${idx}\u0000`;
   });
 
-  // Safe links [label](https://...)
-  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-  // Bold & italic
-  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  s = s.replace(/__([^_]+)__/g, '<strong>$1</strong>');
-  s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,;:!?]|$)/g, '$1<em>$2</em>');
-  s = s.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+  // Protect safe links [label](https://...) in a dedicated placeholder array
+  // so emphasis regexes (__, ~~, **) never corrupt href attributes, and URLs
+  // containing placeholder NUL markers (e.g. from backticks) are excluded.
+  const linkSpans: string[] = [];
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)\u0000"'<>]+)\)/g, (_, label, url) => {
+    const idx = linkSpans.length;
+    const formattedLabel = applyEmphasis(label);
+    linkSpans.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${formattedLabel}</a>`);
+    return `\u0000LINK${idx}\u0000`;
+  });
 
-  // Restore inline code spans
+  // Bold, italic & strikethrough on remaining text
+  s = applyEmphasis(s);
+
+  // Restore links first (labels may contain inline code placeholders), then inline code
+  s = s.replace(/\u0000LINK(\d+)\u0000/g, (_, i) => linkSpans[Number(i)] || '');
   s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeSpans[Number(i)] || '');
   return s;
 }
 
 export function renderMarkdown(raw: string): string {
   if (!raw) return '';
-  const escaped = escapeHtml(raw.replace(/\r\n/g, '\n'));
+  // Strip raw NUL bytes at entry so user input can never collide with internal placeholders
+  const escaped = escapeHtml(raw.replace(/\u0000/g, '').replace(/\r\n/g, '\n'));
 
   // Extract fenced code blocks before line-by-line parsing
   const codeBlocks: string[] = [];

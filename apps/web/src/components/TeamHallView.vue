@@ -178,10 +178,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import type { PromptCaseItem, PromptTagItem } from '@my-ai-life/shared';
 import { api } from '../api/client';
-import { copyToClipboard, fmtChars } from '../utils/format';
+import { copyToClipboard, errMsg, fmtChars, isAbortError } from '../utils/format';
 import AttachmentGallery from './AttachmentGallery.vue';
 import type { FavoriteDraft } from './FavoriteModal.vue';
 import MarkdownBlock from './MarkdownBlock.vue';
@@ -201,6 +201,8 @@ async function loadTags() {
 
 const props = defineProps<{
   refreshTick: number;
+  favTick: number;
+  active: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -245,14 +247,27 @@ const filtered = computed(() => {
   });
 });
 
+let reqSeq = 0;
+let abortCtrl: AbortController | null = null;
+let flashTimer: ReturnType<typeof setTimeout> | null = null;
+let dirty = false;
+
 async function loadHall() {
+  abortCtrl?.abort();
+  abortCtrl = new AbortController();
+  const seq = ++reqSeq;
   loading.value = true;
   try {
-    const res = await api.getTeamHallPrompts();
+    const res = await api.getTeamHallPrompts(abortCtrl.signal);
+    if (seq !== reqSeq) return;
     cases.value = res.items;
     activeId.value = cases.value[0]?.id || '';
+    dirty = false;
+  } catch (err) {
+    if (isAbortError(err) || seq !== reqSeq) return;
+    emit('toast', `加载团队黄金榜失败：${errMsg(err)}`);
   } finally {
-    loading.value = false;
+    if (seq === reqSeq) loading.value = false;
   }
 }
 
@@ -265,7 +280,8 @@ function scrollToCase(id: string) {
   if (el) {
     el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     flashedId.value = id;
-    setTimeout(() => {
+    if (flashTimer) clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => {
       if (flashedId.value === id) flashedId.value = '';
     }, 1200);
   }
@@ -298,7 +314,27 @@ function onFavoriteClick(c: PromptCaseItem) {
 
 onMounted(() => {
   loadTags();
-  loadHall();
+  if (props.active) loadHall();
+  else dirty = true;
 });
-watch(() => props.refreshTick, loadHall);
+
+onBeforeUnmount(() => {
+  abortCtrl?.abort();
+  if (flashTimer) clearTimeout(flashTimer);
+});
+
+watch(
+  () => [props.refreshTick, props.favTick],
+  () => {
+    if (props.active) loadHall();
+    else dirty = true;
+  },
+);
+
+watch(
+  () => props.active,
+  (isActive) => {
+    if (isActive && dirty) loadHall();
+  },
+);
 </script>

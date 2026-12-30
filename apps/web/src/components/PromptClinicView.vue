@@ -152,25 +152,25 @@
             </div>
 
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-              <!-- Canceled or Draft Tab Actions -->
-              <template v-if="listMode === 'draft' && !trainingMode">
-                <button class="btn btn-sm btn-primary" @click="approveDraft(c)">✅ 确认收录为优秀提示词</button>
-                <button class="btn btn-sm" @click="editCase(c)">✏️ 编辑后收录</button>
-                <button class="btn btn-sm btn-danger" @click="askPurgeCase(c)">🗑️ 丢弃草稿</button>
+              <!-- Canceled or Draft Tab Actions (strictly guarded by isSelf, !trainingMode, and actual record c.status) -->
+              <template v-if="listMode === 'draft' && isSelf && !trainingMode && c.status === 'draft'">
+                <button class="btn btn-sm btn-primary" :disabled="Boolean(busyIds[c.id])" @click="approveDraft(c)">✅ 确认收录为优秀提示词</button>
+                <button class="btn btn-sm" :disabled="Boolean(busyIds[c.id])" @click="editCase(c)">✏️ 编辑后收录</button>
+                <button class="btn btn-sm btn-danger" :disabled="Boolean(busyIds[c.id])" @click="askPurgeCase(c)">🗑️ 丢弃草稿</button>
               </template>
 
-              <template v-else-if="listMode === 'canceled' && !trainingMode">
-                <button class="btn btn-sm btn-primary" @click="restoreCanceled(c)">↩️ 恢复到优秀提示词</button>
-                <button class="btn btn-sm btn-danger" @click="askPurgeCase(c)">🗑️ 彻底清除</button>
+              <template v-else-if="listMode === 'canceled' && isSelf && !trainingMode && c.status === 'canceled'">
+                <button class="btn btn-sm btn-primary" :disabled="Boolean(busyIds[c.id])" @click="restoreCanceled(c)">↩️ 恢复到优秀提示词</button>
+                <button class="btn btn-sm btn-danger" :disabled="Boolean(busyIds[c.id])" @click="askPurgeCase(c)">🗑️ 彻底清除</button>
               </template>
 
               <!-- Soft-canceled in-place (before refresh) -->
-              <template v-else-if="pendingRemoved[c.id]">
-                <button class="btn btn-sm btn-primary" @click="undoCancel(c)">↩️ 撤销取消（重新选入）</button>
+              <template v-else-if="pendingRemoved[c.id] && isSelf && !trainingMode">
+                <button class="btn btn-sm btn-primary" :disabled="Boolean(busyIds[c.id])" @click="undoCancel(c)">↩️ 撤销取消（重新选入）</button>
               </template>
 
               <!-- Active Tab Actions -->
-              <template v-else>
+              <template v-else-if="listMode === 'active'">
                 <button
                   class="btn btn-sm btn-fav"
                   :class="{ active: Boolean(c.favoriteId) }"
@@ -188,12 +188,13 @@
                 <button
                   v-if="isSelf && !trainingMode && (c.hallStatus === 'none' || c.hallStatus === 'rejected')"
                   class="btn btn-sm btn-hall"
+                  :disabled="Boolean(busyIds[c.id])"
                   @click="applyHall(c)"
                 >
                   🏆 {{ c.hallStatus === 'rejected' ? '重新申请上榜' : '申请上榜' }}
                 </button>
-                <button v-if="isSelf && !trainingMode" class="btn btn-sm" @click="editCase(c)">✏️ 编辑</button>
-                <button v-if="isSelf && !trainingMode" class="btn btn-sm btn-danger" @click="askCancelCase(c)">
+                <button v-if="isSelf && !trainingMode" class="btn btn-sm" :disabled="Boolean(busyIds[c.id])" @click="editCase(c)">✏️ 编辑</button>
+                <button v-if="isSelf && !trainingMode" class="btn btn-sm btn-danger" :disabled="Boolean(busyIds[c.id])" @click="askCancelCase(c)">
                   取消选入
                 </button>
               </template>
@@ -324,7 +325,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import type { ProjectMeta, PromptCaseItem, PromptCaseStatus, PromptTagItem } from '@my-ai-life/shared';
 import { api } from '../api/client';
-import { attachDialogLightDismissFallback, copyToClipboard, fmtChars } from '../utils/format';
+import { attachDialogLightDismissFallback, copyToClipboard, errMsg, fmtChars, isAbortError } from '../utils/format';
 import AttachmentGallery from './AttachmentGallery.vue';
 import type { FavoriteDraft } from './FavoriteModal.vue';
 import MarkdownBlock from './MarkdownBlock.vue';
@@ -349,6 +350,8 @@ const props = defineProps<{
   trainingMode: boolean;
   repos: ProjectMeta[];
   refreshTick: number;
+  favTick: number;
+  active: boolean;
   activeCountProp?: number;
   draftCountProp?: number;
   canceledCountProp?: number;
@@ -378,6 +381,7 @@ const expOrig = reactive<Record<string, boolean>>({});
 const expImp = reactive<Record<string, boolean>>({});
 const rawOrig = reactive<Record<string, boolean>>({});
 const rawImp = reactive<Record<string, boolean>>({});
+const busyIds = reactive<Record<string, boolean>>({});
 
 // Soft-removed map: stays visible in DOM until page/list refresh!
 const pendingRemoved = reactive<Record<string, boolean>>({});
@@ -399,6 +403,15 @@ const purging = ref(false);
 
 let cleanupConfirm = () => {};
 let cleanupPurge = () => {};
+let flashTimer: ReturnType<typeof setTimeout> | null = null;
+let reqSeq = 0;
+let abortCtrl: AbortController | null = null;
+let dirty = false;
+let dirtyClearPending = true;
+
+function clearPendingRemoved() {
+  for (const k of Object.keys(pendingRemoved)) delete pendingRemoved[k];
+}
 
 const filtered = computed(() => {
   const q = searchText.value.trim().toLowerCase();
@@ -415,17 +428,22 @@ const filtered = computed(() => {
 });
 
 async function loadCases(clearPending = true) {
+  abortCtrl?.abort();
+  abortCtrl = new AbortController();
+  const seq = ++reqSeq;
+  const reqOwnerId = props.ownerId;
+  const reqMode: PromptCaseStatus = props.isSelf && !props.trainingMode ? listMode.value : 'active';
+  listMode.value = reqMode;
   loading.value = true;
   try {
-    const mode = props.isSelf && !props.trainingMode ? listMode.value : 'active';
-    listMode.value = mode;
     const prevRemovedItems =
-      !clearPending && mode === 'active'
+      !clearPending && reqMode === 'active'
         ? cases.value.filter((c) => Boolean(pendingRemoved[c.id]))
         : [];
-    const res = await api.getPromptCases(props.ownerId, mode);
+    const res = await api.getPromptCases(reqOwnerId, reqMode, abortCtrl.signal);
+    if (seq !== reqSeq || reqOwnerId !== props.ownerId || reqMode !== listMode.value) return;
     if (clearPending) {
-      for (const k of Object.keys(pendingRemoved)) delete pendingRemoved[k];
+      clearPendingRemoved();
       cases.value = res.items;
     } else {
       const existingIds = new Set(res.items.map((x) => x.id));
@@ -434,14 +452,19 @@ async function loadCases(clearPending = true) {
     if (!activeId.value || !cases.value.some((x) => x.id === activeId.value)) {
       activeId.value = cases.value[0]?.id || '';
     }
+    dirty = false;
+  } catch (err) {
+    if (isAbortError(err) || seq !== reqSeq) return;
+    emit('toast', `加载优秀提示词失败：${errMsg(err)}`);
   } finally {
-    loading.value = false;
+    if (seq === reqSeq) loading.value = false;
   }
 }
 
 function switchListMode(mode: PromptCaseStatus) {
   if (listMode.value === mode) return;
   listMode.value = mode;
+  cases.value = [];
   loadCases(true);
 }
 
@@ -454,7 +477,8 @@ function scrollToCase(id: string) {
   if (el) {
     el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     flashedId.value = id;
-    setTimeout(() => {
+    if (flashTimer) clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => {
       if (flashedId.value === id) flashedId.value = '';
     }, 1200);
   }
@@ -504,6 +528,7 @@ function editCase(c: PromptCaseItem) {
 }
 
 function askCancelCase(c: PromptCaseItem) {
+  if (busyIds[c.id]) return;
   confirmTarget.value = c;
   confirmDlgRef.value?.showModal();
 }
@@ -514,8 +539,9 @@ function closeConfirm() {
 
 async function confirmCancelNow() {
   const target = confirmTarget.value;
-  if (!target) return;
+  if (!target || removing.value || busyIds[target.id]) return;
   removing.value = true;
+  busyIds[target.id] = true;
   try {
     await api.cancelPromptCase(target.id);
     // Keep card visible until page refresh so user can undo accidental clicks!
@@ -523,45 +549,59 @@ async function confirmCancelNow() {
     emit('toast', '⚠️ 已取消选入（刷新后将移入「已取消」列表，刷新前可点击「撤销取消」恢复）');
     closeConfirm();
   } catch (err) {
-    emit('toast', `取消选入失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `取消选入失败：${errMsg(err)}`);
   } finally {
     removing.value = false;
+    delete busyIds[target.id];
   }
 }
 
 async function undoCancel(c: PromptCaseItem) {
+  if (busyIds[c.id]) return;
+  busyIds[c.id] = true;
   try {
     await api.restorePromptCase(c.id);
     delete pendingRemoved[c.id];
     emit('toast', '↩️ 已撤销取消，恢复到优秀提示词列表');
   } catch (err) {
-    emit('toast', `恢复失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `恢复失败：${errMsg(err)}`);
+  } finally {
+    delete busyIds[c.id];
   }
 }
 
 async function approveDraft(c: PromptCaseItem) {
+  if (busyIds[c.id]) return;
+  busyIds[c.id] = true;
   try {
     await api.restorePromptCase(c.id);
     cases.value = cases.value.filter((x) => x.id !== c.id);
     emit('mutated');
     emit('toast', `✨ 已将 AI 草稿「${c.title}」正式收录到优秀提示词库！`);
   } catch (err) {
-    emit('toast', `收录失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `收录失败：${errMsg(err)}`);
+  } finally {
+    delete busyIds[c.id];
   }
 }
 
 async function restoreCanceled(c: PromptCaseItem) {
+  if (busyIds[c.id]) return;
+  busyIds[c.id] = true;
   try {
     await api.restorePromptCase(c.id);
     cases.value = cases.value.filter((x) => x.id !== c.id);
     emit('mutated');
     emit('toast', `↩️ 已恢复「${c.title}」到优秀提示词列表`);
   } catch (err) {
-    emit('toast', `恢复失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `恢复失败：${errMsg(err)}`);
+  } finally {
+    delete busyIds[c.id];
   }
 }
 
 function askPurgeCase(c: PromptCaseItem) {
+  if (busyIds[c.id]) return;
   purgeTarget.value = c;
   purgeDlgRef.value?.showModal();
 }
@@ -572,8 +612,9 @@ function closePurge() {
 
 async function confirmPurgeNow() {
   const target = purgeTarget.value;
-  if (!target) return;
+  if (!target || purging.value || busyIds[target.id]) return;
   purging.value = true;
+  busyIds[target.id] = true;
   try {
     await api.purgePromptCase(target.id);
     cases.value = cases.value.filter((x) => x.id !== target.id);
@@ -581,13 +622,16 @@ async function confirmPurgeNow() {
     emit('toast', `🗑️ 已彻底清除「${target.title}」`);
     closePurge();
   } catch (err) {
-    emit('toast', `清除失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `清除失败：${errMsg(err)}`);
   } finally {
     purging.value = false;
+    delete busyIds[target.id];
   }
 }
 
 async function applyHall(c: PromptCaseItem) {
+  if (busyIds[c.id]) return;
+  busyIds[c.id] = true;
   try {
     const updated = await api.applyPromptToHall(c.id);
     const idx = cases.value.findIndex((x) => x.id === c.id);
@@ -595,7 +639,9 @@ async function applyHall(c: PromptCaseItem) {
     emit('mutated');
     emit('toast', '🏆 已提交上榜申请！等待管理员确认并评星级后即可登上团队黄金榜');
   } catch (err) {
-    emit('toast', `申请上榜失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `申请上榜失败：${errMsg(err)}`);
+  } finally {
+    delete busyIds[c.id];
   }
 }
 
@@ -623,20 +669,59 @@ onMounted(() => {
   if (confirmDlgRef.value) cleanupConfirm = attachDialogLightDismissFallback(confirmDlgRef.value);
   if (purgeDlgRef.value) cleanupPurge = attachDialogLightDismissFallback(purgeDlgRef.value);
   loadTags();
-  loadCases(true);
+  if (props.active) loadCases(true);
+  else {
+    dirty = true;
+    dirtyClearPending = true;
+  }
 });
+
 onBeforeUnmount(() => {
   cleanupConfirm();
   cleanupPurge();
+  abortCtrl?.abort();
+  if (flashTimer) clearTimeout(flashTimer);
 });
-watch(() => props.ownerId, () => loadCases(true));
-watch(() => props.refreshTick, () => loadCases(false));
+
+watch(
+  () => [props.ownerId, props.refreshTick, props.favTick] as const,
+  ([newOwner], [oldOwner]) => {
+    const ownerChanged = newOwner !== oldOwner;
+    if (ownerChanged) {
+      listMode.value = 'active';
+      clearPendingRemoved();
+      cases.value = [];
+    }
+    if (props.active) {
+      loadCases(ownerChanged);
+    } else {
+      dirty = true;
+      if (ownerChanged) dirtyClearPending = true;
+    }
+  },
+);
+
+watch(
+  () => props.active,
+  (isActive) => {
+    if (isActive && dirty) {
+      const clear = dirtyClearPending;
+      dirtyClearPending = false;
+      loadCases(clear);
+    }
+  },
+);
+
 watch(
   () => props.trainingMode,
   (tm) => {
     if (tm && (listMode.value === 'canceled' || listMode.value === 'draft')) {
       listMode.value = 'active';
-      loadCases(true);
+      if (props.active) loadCases(true);
+      else {
+        dirty = true;
+        dirtyClearPending = true;
+      }
     }
   },
 );

@@ -120,7 +120,7 @@
 
         <div v-if="form.attachments.length" class="edit-att-list">
           <div v-for="(att, idx) in form.attachments" :key="att.id" class="edit-att-item">
-            <img v-if="att.isImage" :src="authUrl(att.url)" :alt="att.name" class="edit-att-thumb" />
+            <img v-if="att.isImage" :src="attachmentAuthUrl(att.url)" :alt="att.name" class="edit-att-thumb" />
             <span v-else class="edit-att-icon">📄</span>
             <div class="edit-att-meta">
               <div class="edit-att-name" :title="att.name">{{ att.name }}</div>
@@ -156,7 +156,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onMounted, reactive, ref, watch } from 'vue';
 import {
   PROMPT_HARNESS_TAGS,
   PROMPT_SCENARIO_TAGS,
@@ -167,6 +167,7 @@ import {
   type PromptTagItem,
 } from '@my-ai-life/shared';
 import { api, attachmentAuthUrl } from '../api/client';
+import { errMsg, fmtSize } from '../utils/format';
 
 export interface PromptCaseDraft {
   id?: string;
@@ -274,47 +275,44 @@ const form = reactive<{
   hallStatus: 'none',
 });
 
+function applyOpenAndDraft(isOpen: boolean, draft: PromptCaseDraft | null) {
+  const el = dlgRef.value;
+  if (isOpen) loadPromptTags();
+  if (draft) {
+    formError.value = '';
+    form.id = draft.id;
+    // Preserve draft.tags verbatim so custom admin tags are never stripped before async loadPromptTags() settles
+    const rawTags = draft.tags?.length ? draft.tags : draft.tag ? [draft.tag] : [];
+    form.tags = [...new Set(rawTags.map((t) => String(t).trim()).filter(Boolean))];
+    form.repo = draft.repo || 'general';
+    form.isoWeek = draft.isoWeek || '';
+    form.anchorId = draft.anchorId || '';
+    form.time = draft.time || '';
+    form.title = draft.title || '';
+    form.summary = draft.summary || '';
+    form.originalPrompt = draft.originalPrompt || '';
+    form.outcome = draft.outcome || '';
+    form.improvedPrompt = draft.improvedPrompt || '';
+    form.attachments = [...(draft.attachments || [])];
+    form.hallStatus = draft.hallStatus || 'none';
+    highlightsText.value = (draft.highlights || []).join('\n');
+    submitToHallAfterSave.value = false;
+  }
+  if (!el) return;
+  if (isOpen && !el.open) el.showModal();
+  else if (!isOpen && el.open) el.close();
+}
+
+onMounted(() => {
+  if (props.open || props.draft) applyOpenAndDraft(props.open, props.draft);
+});
+
 watch(
   () => [props.open, props.draft] as const,
   ([isOpen, draft]) => {
-    const el = dlgRef.value;
-    if (isOpen) loadPromptTags();
-    if (draft) {
-      formError.value = '';
-      form.id = draft.id;
-      const validSet = new Set(allTags.value.map((t) => t.name));
-      const validTags = (draft.tags || []).filter((t) => validSet.has(t));
-      if (!validTags.length && draft.tag && validSet.has(draft.tag)) validTags.push(draft.tag);
-      form.tags = [...new Set(validTags)];
-      form.repo = draft.repo || 'general';
-      form.isoWeek = draft.isoWeek || '';
-      form.anchorId = draft.anchorId || '';
-      form.time = draft.time || '';
-      form.title = draft.title || '';
-      form.summary = draft.summary || '';
-      form.originalPrompt = draft.originalPrompt || '';
-      form.outcome = draft.outcome || '';
-      form.improvedPrompt = draft.improvedPrompt || '';
-      form.attachments = [...(draft.attachments || [])];
-      form.hallStatus = draft.hallStatus || 'none';
-      highlightsText.value = (draft.highlights || []).join('\n');
-      submitToHallAfterSave.value = false;
-    }
-    if (!el) return;
-    if (isOpen && !el.open) el.showModal();
-    else if (!isOpen && el.open) el.close();
+    applyOpenAndDraft(isOpen, draft);
   },
 );
-
-function authUrl(url: string): string {
-  return attachmentAuthUrl(url);
-}
-
-function fmtSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
 
 function toggleTag(tag: string) {
   const idx = form.tags.indexOf(tag);
@@ -359,7 +357,7 @@ async function uploadFiles(files: FileList | File[]) {
     }
     if (uploadedCount > 0) emit('toast', `📎 已成功上传 ${uploadedCount} 个附件`);
   } catch (err) {
-    formError.value = `上传失败：${err instanceof Error ? err.message : String(err)}`;
+    formError.value = `上传失败：${errMsg(err)}`;
     emit('toast', formError.value);
   } finally {
     uploading.value = false;
@@ -403,6 +401,7 @@ function onClose() {
 }
 
 async function submit() {
+  if (saving.value || uploading.value) return;
   formError.value = '';
   if (!form.title.trim() || !form.originalPrompt.trim()) {
     formError.value = '请填写案例标题和原始提示词正文';
@@ -414,6 +413,7 @@ async function submit() {
     return;
   }
   saving.value = true;
+  const isEdit = Boolean(form.id);
   try {
     const highlights = highlightsText.value
       .split('\n')
@@ -442,12 +442,12 @@ async function submit() {
       saved = await api.applyPromptToHall(saved.id);
       emit('toast', '🏆 已保存并提交团队黄金榜审核！管理员确认评星后全员可见');
     } else {
-      emit('toast', form.id ? '✅ 已更新优秀提示词' : '✨ 已保存到我的优秀提示词');
+      emit('toast', isEdit ? '✅ 已更新优秀提示词' : '✨ 已保存到我的优秀提示词');
     }
     emit('saved', saved);
     close();
   } catch (err) {
-    formError.value = `保存失败：${err instanceof Error ? err.message : String(err)}`;
+    formError.value = `保存失败：${errMsg(err)}`;
     emit('toast', formError.value);
   } finally {
     saving.value = false;

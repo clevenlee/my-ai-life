@@ -104,8 +104,8 @@
             </div>
 
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-              <input :value="displayUrl(d)" class="ctrl" readonly style="flex:1;min-width:260px;font-family:monospace;font-size:11.5px;background:#f8fafc;" />
-              <button type="button" class="btn btn-sm btn-primary" @click="doCopy(displayUrl(d), `已复制 ${d.machineCode} 上报 URL`)">📋 复制 URL</button>
+              <input :value="resolvePublicIngestUrl(d.ingestUrl)" class="ctrl" readonly style="flex:1;min-width:260px;font-family:monospace;font-size:11.5px;background:#f8fafc;" />
+              <button type="button" class="btn btn-sm btn-primary" @click="doCopy(resolvePublicIngestUrl(d.ingestUrl), `已复制 ${d.machineCode} 上报 URL`)">📋 复制 URL</button>
               <button
                 type="button"
                 class="btn btn-sm"
@@ -113,17 +113,18 @@
               >
                 ⌨️ 复制命令
               </button>
-              <button type="button" class="btn btn-sm" @click="rotateDev(d)">🔄 重置 Token</button>
+              <button type="button" class="btn btn-sm" :disabled="busyDeviceId === d.id" @click="rotateDev(d)">🔄 重置 Token</button>
               <button
                 v-if="d.boundFingerprint"
                 type="button"
                 class="btn btn-sm"
+                :disabled="busyDeviceId === d.id"
                 title="更换新电脑时可先解绑原硬件指纹，下次运行自动绑定新电脑"
                 @click="unbindDev(d)"
               >
                 🔓 解绑指纹
               </button>
-              <button v-if="devices.length > 1" type="button" class="btn btn-sm btn-danger" @click="removeDev(d)">🗑️ 删除</button>
+              <button v-if="devices.length > 1" type="button" class="btn btn-sm btn-danger" :disabled="busyDeviceId === d.id" @click="removeDev(d)">🗑️ 删除</button>
             </div>
           </div>
         </div>
@@ -138,42 +139,34 @@
 
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import type { AuthUser, UserIngestDevice } from '@my-ai-life/shared';
+import type { UserIngestDevice } from '@my-ai-life/shared';
 import { api, apiUrl, resolvePublicIngestUrl } from '../api/client';
-import { attachDialogLightDismissFallback, copyToClipboard } from '../utils/format';
+import { attachDialogLightDismissFallback, copyToClipboard, errMsg, recentCnDateRange, todayCnDate } from '../utils/format';
 
 const agentDownloadUrl = apiUrl('/api/agent/download');
 
-function displayUrl(d: UserIngestDevice): string {
-  return resolvePublicIngestUrl(d.ingestUrl);
-}
-
-const props = defineProps<{ open: boolean; user: AuthUser }>();
+const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{
   (e: 'close'): void;
-  (e: 'user-updated', user: AuthUser): void;
   (e: 'toast', msg: string): void;
 }>();
 
 const dlgRef = ref<HTMLDialogElement | null>(null);
 const loading = ref(false);
 const creating = ref(false);
+const busyDeviceId = ref('');
 const modalError = ref('');
 const devices = ref<UserIngestDevice[]>([]);
 const newMachineCode = ref('');
 const newLabel = ref('');
 const sinceDate = ref('');
 const untilDate = ref('');
-
-function todayCnDate(): string {
-  return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
-}
+let reqSeq = 0;
 
 function applyPresetDays(days: number) {
-  const end = new Date(Date.now() + 8 * 3600 * 1000);
-  const start = new Date(end.getTime() - (days - 1) * 86400 * 1000);
-  sinceDate.value = start.toISOString().slice(0, 10);
-  untilDate.value = end.toISOString().slice(0, 10);
+  const { start, end } = recentCnDateRange(days);
+  sinceDate.value = start;
+  untilDate.value = end;
 }
 
 function applyPresetMonth() {
@@ -183,47 +176,51 @@ function applyPresetMonth() {
 }
 
 function buildSyncCommand(d: UserIngestDevice): string {
-  const parts = [`node my-ai-life-sync-agent.mjs --url "${displayUrl(d)}"`];
+  const parts = [`node my-ai-life-sync-agent.mjs --url "${resolvePublicIngestUrl(d.ingestUrl)}"`];
   if (sinceDate.value) parts.push(`--since ${sinceDate.value}`);
   if (untilDate.value) parts.push(`--until ${untilDate.value}`);
   return parts.join(' ');
 }
 
 let cleanupFallback = () => {};
-onMounted(() => {
-  if (dlgRef.value) cleanupFallback = attachDialogLightDismissFallback(dlgRef.value);
-});
-onBeforeUnmount(() => cleanupFallback());
 
 async function loadDevices() {
+  const seq = ++reqSeq;
   loading.value = true;
   modalError.value = '';
   try {
     const res = await api.getDevices();
+    if (seq !== reqSeq) return;
     devices.value = res.devices;
   } catch (err) {
-    modalError.value = `加载设备失败：${err instanceof Error ? err.message : String(err)}`;
+    if (seq !== reqSeq) return;
+    modalError.value = `加载设备失败：${errMsg(err)}`;
     emit('toast', modalError.value);
   } finally {
-    loading.value = false;
+    if (seq === reqSeq) loading.value = false;
   }
 }
 
-watch(
-  () => props.open,
-  (isOpen) => {
-    const el = dlgRef.value;
-    if (isOpen) {
-      if (el && !el.open) el.showModal();
-      loadDevices();
-    } else if (el && el.open) {
-      el.close();
-    }
-  },
-);
+function syncOpen(isOpen: boolean) {
+  const el = dlgRef.value;
+  if (isOpen) {
+    if (el && !el.open) el.showModal();
+    loadDevices();
+  } else if (el && el.open) {
+    el.close();
+  }
+}
+
+onMounted(() => {
+  if (dlgRef.value) cleanupFallback = attachDialogLightDismissFallback(dlgRef.value);
+  if (props.open) syncOpen(true);
+});
+onBeforeUnmount(() => cleanupFallback());
+
+watch(() => props.open, syncOpen);
 
 async function addDevice() {
-  if (!newMachineCode.value.trim()) return;
+  if (creating.value || !newMachineCode.value.trim()) return;
   creating.value = true;
   modalError.value = '';
   try {
@@ -233,7 +230,7 @@ async function addDevice() {
     emit('toast', '✅ 已生成新的专属机器上传码与上报 URL');
     await loadDevices();
   } catch (err) {
-    modalError.value = `创建失败：${err instanceof Error ? err.message : String(err)}`;
+    modalError.value = `创建失败：${errMsg(err)}`;
     emit('toast', modalError.value);
   } finally {
     creating.value = false;
@@ -241,32 +238,44 @@ async function addDevice() {
 }
 
 async function rotateDev(d: UserIngestDevice) {
+  if (busyDeviceId.value) return;
+  busyDeviceId.value = d.id;
   try {
     await api.rotateDeviceToken(d.id);
     emit('toast', `🔄 已重置「${d.machineCode}」的上传 Token`);
     await loadDevices();
   } catch (err) {
-    emit('toast', `重置失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `重置失败：${errMsg(err)}`);
+  } finally {
+    busyDeviceId.value = '';
   }
 }
 
 async function unbindDev(d: UserIngestDevice) {
+  if (busyDeviceId.value) return;
+  busyDeviceId.value = d.id;
   try {
     await api.unbindDevice(d.id);
     emit('toast', `🔓 已解绑「${d.machineCode}」的硬件指纹，下次运行将自动绑定新机器`);
     await loadDevices();
   } catch (err) {
-    emit('toast', `解绑失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `解绑失败：${errMsg(err)}`);
+  } finally {
+    busyDeviceId.value = '';
   }
 }
 
 async function removeDev(d: UserIngestDevice) {
+  if (busyDeviceId.value) return;
+  busyDeviceId.value = d.id;
   try {
     await api.deleteDevice(d.id);
     emit('toast', `🗑️ 已删除机器「${d.machineCode}」上传码`);
     await loadDevices();
   } catch (err) {
-    emit('toast', `删除失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `删除失败：${errMsg(err)}`);
+  } finally {
+    busyDeviceId.value = '';
   }
 }
 

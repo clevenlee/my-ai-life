@@ -206,6 +206,7 @@ input.ctrl-search { flex: 1 1 180px; min-width: 140px; max-width: 260px; }
 .card {
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
   margin-bottom: 14px; box-shadow: var(--shadow-sm); overflow: hidden; scroll-margin-top: 72px;
+  content-visibility: auto; contain-intrinsic-size: auto 260px;
 }
 .card.minor-card { border-style: dashed; opacity: 0.92; }
 .card.flash { box-shadow: 0 0 0 3px rgba(37,99,235,0.35); border-color: #2563eb; }
@@ -315,7 +316,11 @@ table.data-tbl tr:hover td { background: #f8fafc; }
 .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 /* ===== Prompt / Favorite Cards ===== */
-.prompt-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; margin-bottom: 18px; overflow: hidden; box-shadow: var(--shadow-sm); scroll-margin-top: 72px; }
+.prompt-card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  margin-bottom: 18px; overflow: hidden; box-shadow: var(--shadow-sm); scroll-margin-top: 72px;
+  content-visibility: auto; contain-intrinsic-size: auto 260px;
+}
 .prompt-card-head { background: linear-gradient(90deg, #f8fafc, #eff6ff); border-bottom: 1px solid var(--border); padding: 12px 16px; display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .prompt-card-head.fav-head { background: linear-gradient(90deg, #fffbeb, #fef3c7); border-bottom-color: #fde68a; }
 .prompt-card-body { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
@@ -553,6 +558,7 @@ dialog.lightbox-dlg { width: min(980px, 95vw); max-height: 92vh; }
 .arena-card {
   border: 1px solid var(--border); border-radius: 11px; padding: 14px 16px;
   background: #f8fafc; display: flex; flex-direction: column; gap: 10px;
+  content-visibility: auto; contain-intrinsic-size: auto 260px;
 }
 .arena-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .arena-rank {

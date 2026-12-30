@@ -87,13 +87,13 @@
               <button
                 v-if="item.sourceType === 'timeline' && item.sourceId"
                 class="btn btn-sm"
-                @click="$emit('jump-anchor', { week: item.isoWeek || '2026-W51', anchorId: item.sourceId })"
+                @click="$emit('jump-anchor', { week: item.isoWeek || undefined, anchorId: item.sourceId })"
               >
                 📍 跳回原对话
               </button>
               <button v-if="!trainingMode" class="btn btn-sm" @click="promoteToPromptCase(item)">✨ 选入优秀提示词</button>
               <button v-if="!trainingMode" class="btn btn-sm" @click="editItem(item)">✏️ 编辑备注/优化版</button>
-              <button v-if="!trainingMode" class="btn btn-sm btn-danger" @click="confirmDelete(item)">🗑️ 取消收藏</button>
+              <button v-if="!trainingMode" class="btn btn-sm btn-danger" @click="$emit('remove-favorite', item.id)">🗑️ 取消收藏</button>
             </div>
           </div>
 
@@ -133,10 +133,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { ProjectMeta, PromptFavoriteItem } from '@my-ai-life/shared';
 import { api } from '../api/client';
-import { copyToClipboard, fmtChars } from '../utils/format';
+import { copyToClipboard, errMsg, fmtChars, isAbortError } from '../utils/format';
 import type { FavoriteDraft } from './FavoriteModal.vue';
 import type { PromptCaseDraft } from './PromptCaseModal.vue';
 
@@ -144,6 +144,8 @@ const props = defineProps<{
   repos: ProjectMeta[];
   trainingMode: boolean;
   refreshTick: number;
+  favTick: number;
+  active: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -151,7 +153,7 @@ const emit = defineEmits<{
   (e: 'open-favorite-modal', draft: FavoriteDraft): void;
   (e: 'open-prompt-case-modal', draft: PromptCaseDraft): void;
   (e: 'remove-favorite', favId: string): void;
-  (e: 'jump-anchor', payload: { week: string; anchorId: string }): void;
+  (e: 'jump-anchor', payload: { week?: string; anchorId: string }): void;
   (e: 'toast', msg: string): void;
 }>();
 
@@ -187,14 +189,27 @@ function sourceLabel(t: PromptFavoriteItem['sourceType']) {
   return '手动新建';
 }
 
+let reqSeq = 0;
+let abortCtrl: AbortController | null = null;
+let flashTimer: ReturnType<typeof setTimeout> | null = null;
+let dirty = false;
+
 async function loadFavorites() {
+  abortCtrl?.abort();
+  abortCtrl = new AbortController();
+  const seq = ++reqSeq;
   loading.value = true;
   try {
-    const res = await api.getFavorites();
+    const res = await api.getFavorites(undefined, abortCtrl.signal);
+    if (seq !== reqSeq) return;
     items.value = res.items;
     if (!activeId.value && items.value.length) activeId.value = items.value[0].id;
+    dirty = false;
+  } catch (err) {
+    if (isAbortError(err) || seq !== reqSeq) return;
+    emit('toast', `加载个人收藏失败：${errMsg(err)}`);
   } finally {
-    loading.value = false;
+    if (seq === reqSeq) loading.value = false;
   }
 }
 
@@ -204,7 +219,8 @@ function scrollToFav(id: string) {
   if (el) {
     el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     flashedId.value = id;
-    setTimeout(() => {
+    if (flashTimer) clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => {
       if (flashedId.value === id) flashedId.value = '';
     }, 1200);
   }
@@ -259,15 +275,33 @@ function editItem(item: PromptFavoriteItem) {
   });
 }
 
-function confirmDelete(item: PromptFavoriteItem) {
-  emit('remove-favorite', item.id);
-}
-
 async function doCopy(text: string) {
   const ok = await copyToClipboard(text);
   emit('toast', ok ? '已复制到剪贴板' : '复制失败');
 }
 
-onMounted(loadFavorites);
-watch(() => props.refreshTick, loadFavorites);
+onMounted(() => {
+  if (props.active) loadFavorites();
+  else dirty = true;
+});
+
+onBeforeUnmount(() => {
+  abortCtrl?.abort();
+  if (flashTimer) clearTimeout(flashTimer);
+});
+
+watch(
+  () => [props.refreshTick, props.favTick],
+  () => {
+    if (props.active) loadFavorites();
+    else dirty = true;
+  },
+);
+
+watch(
+  () => props.active,
+  (isActive) => {
+    if (isActive && dirty) loadFavorites();
+  },
+);
 </script>
