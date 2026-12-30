@@ -9,11 +9,15 @@
 3. **个人级提示词收藏**：支持从开发记录、优秀提示词或同事分享的记录中一键收藏至个人私密收藏夹，维护自定义分类、标签、个人心得与精炼复用版。
 4. **多机器独立上传码 + 防串台指纹拦截**：每位成员可为多台电脑分别创建「机器识别码」与独立上报 URL；客户端首次上传自动绑定硬件指纹（`IOPlatformUUID` / `machine-id` / `MachineGuid`），换机误用时服务端以 `409` 自动拦截并记录告警。
 5. **零依赖 Node.js 增量同步客户端**：内置单文件 [`packages/sync-agent/sync-agent.mjs`](./packages/sync-agent/sync-agent.mjs)（需 Node ≥ 22.5，零 npm 依赖），支持双向水位线增量同步。
-6. **五大视图 + 管理员后台**：
-   - `📊 工作复盘`：按自然周（周一~周日）/ 月 / 季 / 年 / 自定义时间段聚合并行项目进展。
-   - `📋 开发记录`：400px 可折叠导航、短提示词直出、常规小操作弱化开关、跨 Harness 协同链折叠。
-   - `⚡ 执行效率`：三段独立分析（① Codex 直出 vs 子智能体、② Antigravity Swarm、③ Orca 跨 Harness）。
-   - `✨ 优秀提示词` & `⭐ 我的收藏`：左右导航对照与个人提示词沉淀。
+6. **5 大个人视图 + 2 大团队视图 + 管理员后台**：
+   - **个人空间（5 大视图）**：
+     - `📊 工作复盘`：按自然周（周一~周日）/ 月 / 季 / 年 / 自定义时间段聚合并行项目进展。
+     - `📋 开发记录`：400px 可折叠导航、短提示词直出、常规小操作弱化开关、跨 Harness 协同链折叠。
+     - `⚡ 执行效率`：5 段独立分析（① Codex 直出 vs 子智能体、② Antigravity Swarm、③ Orca 跨 Harness、④ Orca Bot 编排、⑤ 全平台多 Harness 总览）。
+     - `✨ 优秀提示词` & `⭐ 我的收藏`：左右导航对照与个人提示词沉淀。
+   - **团队空间（2 大视图）**：
+     - `⚔️ AI Native 擂台`：团队全员 AI 使用水平横向对比、AI 教练评估与成长洞察。
+     - `🏆 提示词黄金榜`：全员优秀提示词申报、审核与公开学习榜单。
    - `🛠️ 管理后台`：用户审批、登录日志、上传日志、使用统计与管理员专属本机数据刷新。
 
 ## 快速开始
@@ -22,16 +26,14 @@
 
 - Node.js `>= 24.0.0`（使用原生 `node:sqlite` 与原生 TypeScript 执行）
 - pnpm `>= 11.0.0`
-- （可选）Python 3.10+（仅管理员本机直采刷新脚本需要）
 
 ### 2. 复制示例配置
 
 ```bash
 cp .env.sample .env
-cp config/local.sample.json config/local.json
 ```
 
-按需修改 `.env`（如默认管理员用户名、监听端口 `PORT`）与 `config/local.json`（本地项目映射，均已被 `.gitignore` 忽略，不会提交到 Git）。
+按需修改 `.env`（如默认管理员用户名、监听地址 `HOST`、监听端口 `PORT` 或自定义数据库路径 `MY_AI_LIFE_DB`，`.env` 已被 `.gitignore` 忽略，不会提交到 Git）。
 
 ### 3. 安装依赖并启动
 
@@ -56,7 +58,7 @@ node my-ai-life-sync-agent.mjs --url "http://<your-server>:4190/api/ingest/push?
 ## 开发与测试
 
 ```bash
-pnpm typecheck                                          # 全仓 TypeScript + Vue 类型检查
-pnpm build                                              # 构建前端生产产物
-node --test apps/api/test/platform.integration.test.mjs # 运行多用户/多机集成测试
+pnpm typecheck # 全仓 TypeScript + Vue 类型检查、sync-agent.mjs 语法检查与 start.sh 语法检查
+pnpm test      # 运行 API 全部单元与集成测试（node --test）
+pnpm build     # 构建前端生产产物
 ```

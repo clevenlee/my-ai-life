@@ -9,8 +9,13 @@ if [ ! -d "node_modules" ]; then
   pnpm install
 fi
 
-if [ ! -f "data/my-ai-life.sqlite" ]; then
-  echo "🗄️  首次运行，正在初始化 SQLite 数据库..."
+APP_CFG_LINES="$(node --input-type=module -e "import { getAppConfig } from './apps/api/src/config/env.ts'; const c = getAppConfig(); console.log(c.dbPath); console.log(c.host); console.log(c.port);")"
+DB_PATH="$(printf '%s\n' "$APP_CFG_LINES" | sed -n '1p')"
+EFFECTIVE_HOST="$(printf '%s\n' "$APP_CFG_LINES" | sed -n '2p')"
+EFFECTIVE_PORT="$(printf '%s\n' "$APP_CFG_LINES" | sed -n '3p')"
+
+if [ ! -f "$DB_PATH" ]; then
+  echo "🗄️  首次运行，正在初始化 SQLite 数据库（${DB_PATH}）..."
   node apps/api/src/scripts/local-sync.ts
 fi
 
@@ -19,7 +24,5 @@ if [ ! -d "apps/web/dist" ]; then
   pnpm build
 fi
 
-PORT="${PORT:-4190}"
-HOST="${HOST:-0.0.0.0}"
-echo "🚀 启动 My AI Life 本地系统（监听 ${HOST}:${PORT}）..."
-exec env HOST="${HOST}" PORT="${PORT}" node apps/api/src/main.ts
+echo "🚀 启动 My AI Life 本地系统（监听 ${EFFECTIVE_HOST}:${EFFECTIVE_PORT}）..."
+exec node apps/api/src/main.ts
