@@ -332,15 +332,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { AiInsightCardItem, ArenaCoachingReport, ArenaPeriodType, WorkReviewResponse } from '@my-ai-life/shared';
 import { api } from '../api/client';
-import { copyToClipboard, fmtTokM } from '../utils/format';
+import { copyToClipboard, errMsg, fmtTokM, isAbortError, recentCnDateRange } from '../utils/format';
 import type { FavoriteDraft } from './FavoriteModal.vue';
 import MarkdownBlock from './MarkdownBlock.vue';
 import type { PromptCaseDraft } from './PromptCaseModal.vue';
 
-const props = defineProps<{ ownerId: string; isSelf?: boolean; canViewCoaching?: boolean; refreshTick: number }>();
+const props = defineProps<{ ownerId: string; isSelf?: boolean; canViewCoaching?: boolean; refreshTick: number; active: boolean }>();
 
 const emit = defineEmits<{
   (e: 'jump-repo', payload: { repo?: string; week?: string; anchorId?: string }): void;
@@ -357,10 +357,11 @@ const granularities = [
   { id: 'custom', label: '自选时间段' },
 ] as const;
 
+const defaultRange = recentCnDateRange(14);
 const granularity = ref<'week' | 'month' | 'quarter' | 'year' | 'custom'>('week');
 const periodKey = ref<string>('');
-const customStart = ref('2026-12-01');
-const customEnd = ref('2026-12-22');
+const customStart = ref(defaultRange.start);
+const customEnd = ref(defaultRange.end);
 const loading = ref(false);
 const review = ref<WorkReviewResponse | null>(null);
 const coachingItems = ref<ArenaCoachingReport[]>([]);
@@ -438,7 +439,7 @@ async function markCardStatus(card: AiInsightCardItem, status: 'adopted' | 'dism
       emit('toast', '✅ 已标记为采纳');
     }
   } catch (err) {
-    emit('toast', `操作失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `操作失败：${errMsg(err)}`);
   }
 }
 
@@ -457,18 +458,46 @@ function coachingPeriodLabel(pt: ArenaPeriodType): string {
   return '月评';
 }
 
+let reviewSeq = 0;
+let reviewAbort: AbortController | null = null;
+let coachingSeq = 0;
+let coachingAbort: AbortController | null = null;
+let dirty = false;
+
+function clearOwnerReviewData() {
+  review.value = null;
+  coachingItems.value = [];
+  selectedCoachingId.value = '';
+  insightCards.value = [];
+}
+
+function markDirty(clearData = false) {
+  reviewSeq += 1;
+  coachingSeq += 1;
+  reviewAbort?.abort();
+  coachingAbort?.abort();
+  loading.value = false;
+  dirty = true;
+  if (clearData) clearOwnerReviewData();
+}
+
 async function loadCoaching() {
+  coachingAbort?.abort();
+  const seq = ++coachingSeq;
   if (!props.canViewCoaching) {
     coachingItems.value = [];
     selectedCoachingId.value = '';
     insightCards.value = [];
     return;
   }
+  coachingAbort = new AbortController();
+  const signal = coachingAbort.signal;
   try {
     const [res, cardsRes] = await Promise.all([
-      api.getMyArenaCoaching({ ownerUserId: props.ownerId }),
-      api.getInsightCards({ ownerUserId: props.ownerId }),
+      api.getMyArenaCoaching({ ownerUserId: props.ownerId }, signal),
+      api.getInsightCards({ ownerUserId: props.ownerId }, signal),
     ]);
+    if (seq !== coachingSeq) return;
     coachingItems.value = res.items;
     insightCards.value = cardsRes.items;
     const matchByPeriod =
@@ -476,7 +505,8 @@ async function loadCoaching() {
         ? res.items.find((x) => x.periodType === granularity.value && x.periodKey === periodKey.value)
         : undefined;
     selectedCoachingId.value = matchByPeriod?.id || res.items[0]?.id || '';
-  } catch {
+  } catch (err) {
+    if (isAbortError(err) || seq !== coachingSeq) return;
     coachingItems.value = [];
     selectedCoachingId.value = '';
     insightCards.value = [];
@@ -484,15 +514,23 @@ async function loadCoaching() {
 }
 
 async function loadReview() {
+  reviewAbort?.abort();
+  reviewAbort = new AbortController();
+  const seq = ++reviewSeq;
+  dirty = false;
   loading.value = true;
   try {
-    const data = await api.getWorkReview({
-      ownerId: props.ownerId,
-      granularity: granularity.value,
-      period: granularity.value === 'custom' ? undefined : periodKey.value || undefined,
-      start: granularity.value === 'custom' ? customStart.value : undefined,
-      end: granularity.value === 'custom' ? customEnd.value : undefined,
-    });
+    const data = await api.getWorkReview(
+      {
+        ownerId: props.ownerId,
+        granularity: granularity.value,
+        period: granularity.value === 'custom' ? undefined : periodKey.value || undefined,
+        start: granularity.value === 'custom' ? customStart.value : undefined,
+        end: granularity.value === 'custom' ? customEnd.value : undefined,
+      },
+      reviewAbort.signal,
+    );
+    if (seq !== reviewSeq) return;
     review.value = data;
     if (granularity.value !== 'custom') {
       periodKey.value = data.periodKey;
@@ -503,8 +541,12 @@ async function loadReview() {
       );
       if (matched) selectedCoachingId.value = matched.id;
     }
+  } catch (err) {
+    if (isAbortError(err) || seq !== reviewSeq) return;
+    dirty = true;
+    emit('toast', `加载工作复盘失败：${errMsg(err)}`);
   } finally {
-    loading.value = false;
+    if (seq === reviewSeq) loading.value = false;
   }
 }
 
@@ -520,15 +562,41 @@ function selectPeriod(key: string) {
 }
 
 onMounted(() => {
-  loadReview();
-  loadCoaching();
-});
-watch(
-  () => [props.refreshTick, props.ownerId, props.canViewCoaching],
-  () => {
-    periodKey.value = '';
+  if (props.active) {
     loadReview();
     loadCoaching();
+  } else {
+    dirty = true;
+  }
+});
+
+onBeforeUnmount(() => {
+  reviewAbort?.abort();
+  coachingAbort?.abort();
+});
+
+watch(
+  () => [props.refreshTick, props.ownerId, props.canViewCoaching] as const,
+  ([, newOwner], [, oldOwner]) => {
+    const ownerChanged = newOwner !== oldOwner;
+    periodKey.value = '';
+    if (ownerChanged) clearOwnerReviewData();
+    if (props.active) {
+      loadReview();
+      loadCoaching();
+    } else {
+      markDirty(ownerChanged);
+    }
+  },
+);
+
+watch(
+  () => props.active,
+  (isActive) => {
+    if (isActive && dirty) {
+      loadReview();
+      loadCoaching();
+    }
   },
 );
 </script>

@@ -9,6 +9,7 @@
         <div class="field">
           <label>所属项目 *</label>
           <select v-model="repo" class="ctrl">
+            <option v-if="!repos.length" value="general">通用 / 无特定项目</option>
             <option v-for="r in repos" :key="r.id" :value="r.id">{{ r.label }}</option>
           </select>
         </div>
@@ -51,7 +52,7 @@
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { ProjectMeta } from '@my-ai-life/shared';
 import { api } from '../api/client';
-import { attachDialogLightDismissFallback } from '../utils/format';
+import { attachDialogLightDismissFallback, errMsg } from '../utils/format';
 
 const props = defineProps<{
   open: boolean;
@@ -75,29 +76,34 @@ const output = ref('');
 const attachmentsText = ref('');
 
 let cleanupFallback = () => {};
+
+function syncOpen(isOpen: boolean) {
+  const el = dlgRef.value;
+  if (isOpen) {
+    const validIds = new Set(props.repos.map((r) => r.id));
+    if (!repo.value || (props.repos.length > 0 && !validIds.has(repo.value))) {
+      repo.value = props.repos[0]?.id || 'general';
+    }
+    const now = new Date(Date.now() + 8 * 3600 * 1000);
+    time.value = now.toISOString().slice(0, 16).replace('T', ' ');
+    title.value = '';
+    navSummary.value = '';
+    prompt.value = '';
+    output.value = '';
+    attachmentsText.value = '';
+  }
+  if (!el) return;
+  if (isOpen && !el.open) el.showModal();
+  else if (!isOpen && el.open) el.close();
+}
+
 onMounted(() => {
   if (dlgRef.value) cleanupFallback = attachDialogLightDismissFallback(dlgRef.value);
+  if (props.open) syncOpen(true);
 });
 onBeforeUnmount(() => cleanupFallback());
 
-watch(
-  () => props.open,
-  (isOpen) => {
-    const el = dlgRef.value;
-    if (isOpen) {
-      const now = new Date(Date.now() + 8 * 3600 * 1000);
-      time.value = now.toISOString().slice(0, 16).replace('T', ' ');
-      title.value = '';
-      navSummary.value = '';
-      prompt.value = '';
-      output.value = '';
-      attachmentsText.value = '';
-    }
-    if (!el) return;
-    if (isOpen && !el.open) el.showModal();
-    else if (!isOpen && el.open) el.close();
-  },
-);
+watch(() => props.open, syncOpen);
 
 function close() {
   dlgRef.value?.close();
@@ -109,6 +115,7 @@ function onClose() {
 }
 
 async function submit() {
+  if (saving.value) return;
   if (!title.value.trim() || !prompt.value.trim() || !time.value.trim()) return;
   saving.value = true;
   try {
@@ -117,7 +124,7 @@ async function submit() {
       .map((s) => s.trim())
       .filter(Boolean);
     const created = await api.addWechatMilestone({
-      repo: repo.value,
+      repo: repo.value || 'general',
       time: time.value,
       title: title.value,
       navSummary: navSummary.value || undefined,
@@ -129,7 +136,7 @@ async function submit() {
     emit('toast', `💬 已保存人工大节点到 ${created.isoWeek}`);
     close();
   } catch (err) {
-    emit('toast', `保存失败：${err instanceof Error ? err.message : String(err)}`);
+    emit('toast', `保存失败：${errMsg(err)}`);
   } finally {
     saving.value = false;
   }

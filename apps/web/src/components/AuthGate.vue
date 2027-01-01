@@ -38,7 +38,14 @@
 
         <div class="field">
           <label>密码（至少 6 位）</label>
-          <input v-model="password" class="ctrl" type="password" required autocomplete="current-password" placeholder="请输入密码" />
+          <input
+            v-model="password"
+            class="ctrl"
+            type="password"
+            required
+            :autocomplete="mode === 'register' ? 'new-password' : 'current-password'"
+            placeholder="请输入密码"
+          />
         </div>
 
         <button type="submit" class="btn btn-primary" style="justify-content:center;padding:9px 14px;font-size:13.5px;margin-top:6px;" :disabled="submitting">
@@ -58,6 +65,7 @@
 import { ref } from 'vue';
 import type { AuthUser } from '@my-ai-life/shared';
 import { api, setStoredToken } from '../api/client';
+import { errMsg } from '../utils/format';
 
 const emit = defineEmits<{
   (e: 'authenticated', user: AuthUser): void;
@@ -78,6 +86,7 @@ function switchMode(m: 'login' | 'register') {
 }
 
 async function submit() {
+  if (submitting.value) return;
   errorMsg.value = '';
   successMsg.value = '';
   submitting.value = true;
@@ -97,7 +106,7 @@ async function submit() {
       password.value = '';
     }
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : String(err);
+    errorMsg.value = errMsg(err);
   } finally {
     submitting.value = false;
   }

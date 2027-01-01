@@ -1,11 +1,17 @@
 <template>
-  <dialog ref="dlgRef" class="native-dialog reader-wide" aria-labelledby="udm-title" @close="onClose">
+  <dialog
+    ref="dlgRef"
+    class="native-dialog reader-wide"
+    aria-labelledby="udm-title"
+    @cancel="onCancel"
+    @close="onClose"
+  >
     <div class="dlg-head">
       <h1 id="udm-title">
         🧹 单人数据管理：{{ summary?.user.displayName || userName }}
         <span v-if="summary" style="font-weight:500;color:var(--subtle);font-size:13px;">(@{{ summary.user.username }})</span>
       </h1>
-      <button type="button" class="btn btn-sm" @click="close">✕ 关闭</button>
+      <button type="button" class="btn btn-sm" :disabled="purging" @click="close">✕ 关闭</button>
     </div>
 
     <div class="dlg-body" style="display:flex;flex-direction:column;gap:14px;">
@@ -44,11 +50,14 @@
             <button
               type="button"
               class="btn btn-danger"
-              :disabled="purging || !rangeStart || !rangeEnd"
+              :disabled="purging || !rangeStart || !rangeEnd || rangeInvalid"
               @click="askConfirm({ mode: 'range', startDate: rangeStart, endDate: rangeEnd, desc: `时间段 ${rangeStart} ~ ${rangeEnd} 的全部对话、Orca 与微信节点` })"
             >
               🗑️ 清空该时间段数据
             </button>
+          </div>
+          <div v-if="rangeInvalid" style="margin-top:6px;font-size:12px;color:#be123c;font-weight:600;">
+            ⚠️ 开始日期不能晚于结束日期，请重新选择有效日期范围。
           </div>
         </div>
 
@@ -142,31 +151,37 @@
         <!-- Inline Two-Step Confirmation Bar -->
         <div
           v-if="pendingConfirm"
+          ref="confirmBarRef"
           style="border:2px solid #dc2626;border-radius:10px;padding:12px 14px;background:#fef2f2;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;"
         >
           <div style="font-size:13px;color:#7f1d1d;">
-            <strong>🚨 二次确认：</strong>确定永久清空 <strong>{{ summary.user.displayName }}</strong> 的「{{ pendingConfirm.desc }}」吗？此操作不可恢复！
+            <strong>🚨 二次确认：</strong>确定永久清空 <strong>{{ pendingConfirm.targetDisplayName }}</strong> 的「{{ pendingConfirm.desc }}」吗？此操作不可恢复！
           </div>
           <div style="display:flex;gap:8px;">
-            <button type="button" class="btn" autofocus @click="pendingConfirm = null">取消</button>
+            <button type="button" class="btn" :disabled="purging" autofocus @click="pendingConfirm = null">取消</button>
             <button type="button" class="btn btn-danger" :disabled="purging" @click="executePurge">
               {{ purging ? '正在清空...' : '确认永久清空' }}
             </button>
           </div>
         </div>
       </template>
+
+      <div v-else-if="actionError" class="callout" style="margin:0;padding:10px 14px;background:#fff1f2;border:1px solid #fecdd3;color:#be123c;font-size:13px;">
+        ⚠️ {{ actionError }}
+      </div>
     </div>
 
     <div class="dlg-foot">
-      <button type="button" class="btn btn-primary" @click="close">完成</button>
+      <button type="button" class="btn btn-primary" :disabled="purging" @click="close">完成</button>
     </div>
   </dialog>
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { AdminUserDataSummary } from '@my-ai-life/shared';
 import { api } from '../api/client';
+import { errMsg, isAbortError } from '../utils/format';
 
 const props = defineProps<{
   open: boolean;
@@ -181,6 +196,7 @@ const emit = defineEmits<{
 }>();
 
 const dlgRef = ref<HTMLDialogElement | null>(null);
+const confirmBarRef = ref<HTMLElement | null>(null);
 const loading = ref(false);
 const purging = ref(false);
 const actionError = ref('');
@@ -191,62 +207,120 @@ const rangeEnd = ref('');
 const includePrompts = ref(false);
 const confirmUsernameInput = ref('');
 
-const pendingConfirm = ref<{
+const rangeInvalid = computed(() => Boolean(rangeStart.value && rangeEnd.value && rangeStart.value > rangeEnd.value));
+
+interface PendingPurgeConfirm {
+  targetUserId: string;
+  targetDisplayName: string;
   mode: 'all' | 'range' | 'upload';
   startDate?: string;
   endDate?: string;
   uploadLogId?: number;
   includePrompts?: boolean;
   desc: string;
-} | null>(null);
+}
 
-async function loadSummary() {
-  if (!props.userId) return;
-  loading.value = true;
-  actionError.value = '';
+const pendingConfirm = ref<PendingPurgeConfirm | null>(null);
+let reqSeq = 0;
+let abortCtrl: AbortController | null = null;
+
+function resetViewState() {
+  summary.value = null;
   pendingConfirm.value = null;
+  actionError.value = '';
   confirmUsernameInput.value = '';
   includePrompts.value = false;
+  rangeStart.value = '';
+  rangeEnd.value = '';
+}
+
+async function loadSummary() {
+  const targetId = props.userId;
+  if (!targetId) {
+    resetViewState();
+    return;
+  }
+  abortCtrl?.abort();
+  abortCtrl = new AbortController();
+  const seq = ++reqSeq;
+  loading.value = true;
+  resetViewState();
   try {
-    summary.value = await api.adminGetUserDataSummary(props.userId);
-    rangeStart.value = summary.value.stats.minDate || '';
-    rangeEnd.value = summary.value.stats.maxDate || '';
+    const data = await api.adminGetUserDataSummary(targetId, abortCtrl.signal);
+    if (seq !== reqSeq || data.user.id !== props.userId) return;
+    summary.value = data;
+    rangeStart.value = data.stats.minDate || '';
+    rangeEnd.value = data.stats.maxDate || '';
   } catch (err) {
-    actionError.value = err instanceof Error ? err.message : String(err);
+    if (isAbortError(err) || seq !== reqSeq) return;
+    actionError.value = errMsg(err);
   } finally {
-    loading.value = false;
+    if (seq === reqSeq) loading.value = false;
   }
 }
+
+watch([rangeStart, rangeEnd, includePrompts], () => {
+  if (pendingConfirm.value) pendingConfirm.value = null;
+});
+
+function syncOpenState(isOpen: boolean) {
+  const el = dlgRef.value;
+  if (isOpen) {
+    if (el && !el.open) el.showModal();
+    loadSummary();
+  } else {
+    abortCtrl?.abort();
+    resetViewState();
+    if (el && el.open) el.close();
+  }
+}
+
+onMounted(() => {
+  if (props.open) syncOpenState(true);
+});
+
+onBeforeUnmount(() => {
+  abortCtrl?.abort();
+});
 
 watch(
   () => [props.open, props.userId] as const,
   ([isOpen]) => {
-    const el = dlgRef.value;
-    if (isOpen) {
-      if (el && !el.open) el.showModal();
-      loadSummary();
-    } else if (el && el.open) {
-      el.close();
-    }
+    syncOpenState(isOpen);
   },
 );
 
-function askConfirm(payload: NonNullable<typeof pendingConfirm.value>) {
+async function askConfirm(payload: Omit<PendingPurgeConfirm, 'targetUserId' | 'targetDisplayName'>) {
+  if (purging.value || !summary.value) return;
+  if (summary.value.user.id !== props.userId) return;
+  if (payload.mode === 'range' && rangeInvalid.value) return;
   actionError.value = '';
-  pendingConfirm.value = payload;
+  pendingConfirm.value = {
+    ...payload,
+    targetUserId: summary.value.user.id,
+    targetDisplayName: summary.value.user.displayName,
+  };
+  await nextTick();
+  confirmBarRef.value?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
 async function executePurge() {
-  if (!pendingConfirm.value || !props.userId) return;
+  if (purging.value || !pendingConfirm.value || !summary.value) return;
+  const frozen = pendingConfirm.value;
+  if (frozen.targetUserId !== props.userId || frozen.targetUserId !== summary.value.user.id) {
+    pendingConfirm.value = null;
+    actionError.value = '目标用户已切换，请重新确认后再操作。';
+    return;
+  }
   purging.value = true;
   actionError.value = '';
   try {
-    const res = await api.adminPurgeUserData(props.userId, {
-      mode: pendingConfirm.value.mode,
-      startDate: pendingConfirm.value.startDate,
-      endDate: pendingConfirm.value.endDate,
-      uploadLogId: pendingConfirm.value.uploadLogId,
-      includePrompts: pendingConfirm.value.includePrompts,
+    const res = await api.adminPurgeUserData(frozen.targetUserId, {
+      mode: frozen.mode,
+      startDate: frozen.startDate,
+      endDate: frozen.endDate,
+      uploadLogId: frozen.uploadLogId,
+      includePrompts: frozen.includePrompts,
     });
     emit('toast', res.message);
     pendingConfirm.value = null;
@@ -254,14 +328,21 @@ async function executePurge() {
     emit('purged');
     await loadSummary();
   } catch (err) {
-    actionError.value = `清空失败：${err instanceof Error ? err.message : String(err)}`;
+    actionError.value = `清空失败：${errMsg(err)}`;
     emit('toast', actionError.value);
   } finally {
     purging.value = false;
   }
 }
 
+function onCancel(e: Event) {
+  if (purging.value) {
+    e.preventDefault();
+  }
+}
+
 function close() {
+  if (purging.value) return;
   dlgRef.value?.close();
 }
 

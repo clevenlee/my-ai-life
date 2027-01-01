@@ -25,6 +25,20 @@ import type {
 } from '@my-ai-life/shared';
 
 const TOKEN_KEY = 'mal_session_token';
+let unauthorizedHandler: (() => void) | null = null;
+
+// Lightweight in-memory cache for prompt tags (invalidated on admin tag mutations or session reset)
+const promptTagsCache = new Map<boolean, { items: PromptTagItem[] }>();
+const promptTagsInflight = new Map<boolean, Promise<{ items: PromptTagItem[] }>>();
+
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn;
+}
+
+export function invalidatePromptTagsCache(): void {
+  promptTagsCache.clear();
+  promptTagsInflight.clear();
+}
 
 /**
  * Automatically detect deployment subpath prefix:
@@ -32,7 +46,7 @@ const TOKEN_KEY = 'mal_session_token';
  * - Falls back to runtime `window.location.pathname` when built with `./` or `/` (e.g. `https://host/ai-life/` -> `/ai-life`)
  */
 export function detectAppBasePath(): string {
-  const envBase = (import.meta.env.BASE_URL || '').trim();
+  const envBase = (import.meta.env?.BASE_URL || '').trim();
   if (envBase && envBase !== '/' && envBase !== './' && envBase.startsWith('/')) {
     return `/${envBase.replace(/^\/+|\/+$/g, '')}`;
   }
@@ -73,38 +87,100 @@ export function resolvePublicIngestUrl(rawUrl: string): string {
 }
 
 export function getStoredToken(): string {
+  if (typeof localStorage === 'undefined') return '';
   return localStorage.getItem(TOKEN_KEY) || '';
 }
 
 export function setStoredToken(token: string): void {
+  if (typeof localStorage === 'undefined') return;
   if (token) localStorage.setItem(TOKEN_KEY, token);
   else localStorage.removeItem(TOKEN_KEY);
 }
 
+/**
+ * Attach `?token=` ONLY when the target points to a same-origin `${base}/api/attachments/...` endpoint.
+ * Never leak session tokens to external hosts or unrelated paths.
+ */
 export function attachmentAuthUrl(url: string): string {
-  const resolved = /^https?:\/\//i.test(url) ? url : apiUrl(url);
+  if (!url) return '';
+  const trimmed = url.trim();
+  // Reject scheme-relative external URLs (e.g. `//evil.example/...`)
+  if (trimmed.startsWith('//')) return trimmed;
+
+  const base = detectAppBasePath();
+  const attPrefix = `${base}/api/attachments/`;
   const token = getStoredToken();
-  if (!token) return resolved;
-  const sep = resolved.includes('?') ? '&' : '?';
-  return `${resolved}${sep}token=${encodeURIComponent(token)}`;
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    if (typeof window === 'undefined') return trimmed;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.origin !== window.location.origin || !parsed.pathname.startsWith(attPrefix)) {
+        return trimmed;
+      }
+      if (!token) return trimmed;
+      parsed.searchParams.set('token', token);
+      return parsed.toString();
+    } catch {
+      return trimmed;
+    }
+  }
+
+  const resolved = apiUrl(trimmed);
+  try {
+    const parsed = new URL(resolved, 'https://mal.invalid');
+    if (!parsed.pathname.startsWith(attPrefix)) {
+      return trimmed;
+    }
+    if (!token) return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    parsed.searchParams.set('token', token);
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return trimmed;
+  }
+}
+
+function buildQuery(params?: Record<string, string | number | boolean | undefined | null>): string {
+  if (!params) return '';
+  const sp = new URLSearchParams();
+  for (const [key, val] of Object.entries(params)) {
+    if (val === undefined || val === null || val === '') continue;
+    sp.set(key, typeof val === 'boolean' ? (val ? '1' : '0') : String(val));
+  }
+  const qs = sp.toString();
+  return qs ? `?${qs}` : '';
+}
+
+function jsonInit(method: 'POST' | 'PUT' | 'DELETE', body?: unknown, signal?: AbortSignal): RequestInit {
+  const init: RequestInit = { method };
+  if (body !== undefined) init.body = JSON.stringify(body);
+  if (signal) init.signal = signal;
+  return init;
 }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const token = getStoredToken();
+  const reqToken = getStoredToken();
   const base = detectAppBasePath();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...((init?.headers as Record<string, string>) || {}),
   };
-  if (token) headers.Authorization = `Bearer ${token}`;
+  if (reqToken) headers.Authorization = `Bearer ${reqToken}`;
   if (base) headers['X-Forwarded-Prefix'] = base;
 
   const resolvedUrl = apiUrl(url);
   const res = await fetch(resolvedUrl, { ...init, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    if (res.status === 401 && !url.replace(/^\/+/, '').startsWith('api/auth/login')) {
+    if (
+      res.status === 401 &&
+      !url.replace(/^\/+/, '').startsWith('api/auth/login') &&
+      Boolean(reqToken) &&
+      reqToken === getStoredToken()
+    ) {
       setStoredToken('');
+      invalidatePromptTagsCache();
+      unauthorizedHandler?.();
     }
     throw new Error((data as { error?: string; message?: string })?.error || (data as { message?: string })?.message || `HTTP ${res.status}`);
   }
@@ -114,96 +190,77 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   // Auth
   register: (payload: { username: string; displayName?: string; password: string }) =>
-    req<{ id: string; username: string; status: string; message: string }>('/api/auth/register', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    req<{ id: string; username: string; status: string; message: string }>('/api/auth/register', jsonInit('POST', payload)),
 
   login: (payload: { username: string; password: string }) =>
-    req<{ token: string; user: AuthUser }>('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    req<{ token: string; user: AuthUser }>('/api/auth/login', jsonInit('POST', payload)),
 
   me: () => req<{ user: AuthUser }>('/api/auth/me'),
 
-  logout: () => req<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
-
-  rotateIngestToken: () => req<{ user: AuthUser }>('/api/auth/rotate-token', { method: 'POST' }),
+  logout: () => req<{ ok: boolean }>('/api/auth/logout', jsonInit('POST')),
 
   // Multi-machine upload devices
   getDevices: () => req<{ devices: UserIngestDevice[] }>('/api/devices'),
 
   createDevice: (payload: { machineCode: string; label?: string }) =>
-    req<{ device: UserIngestDevice }>('/api/devices', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    req<{ device: UserIngestDevice }>('/api/devices', jsonInit('POST', payload)),
 
   rotateDeviceToken: (deviceId: string) =>
-    req<{ device: UserIngestDevice }>(`/api/devices/${encodeURIComponent(deviceId)}/rotate`, {
-      method: 'POST',
-    }),
+    req<{ device: UserIngestDevice }>(`/api/devices/${encodeURIComponent(deviceId)}/rotate`, jsonInit('POST')),
 
   unbindDevice: (deviceId: string) =>
-    req<{ device: UserIngestDevice }>(`/api/devices/${encodeURIComponent(deviceId)}/unbind`, {
-      method: 'POST',
-    }),
+    req<{ device: UserIngestDevice }>(`/api/devices/${encodeURIComponent(deviceId)}/unbind`, jsonInit('POST')),
 
   deleteDevice: (deviceId: string) =>
-    req<{ deleted: boolean }>(`/api/devices/${encodeURIComponent(deviceId)}`, {
-      method: 'DELETE',
-    }),
-
-  changePassword: (oldPassword: string, newPassword: string) =>
-    req<{ ok: boolean; message: string }>('/api/auth/password', {
-      method: 'POST',
-      body: JSON.stringify({ oldPassword, newPassword }),
-    }),
+    req<{ deleted: boolean }>(`/api/devices/${encodeURIComponent(deviceId)}`, jsonInit('DELETE')),
 
   // Shares
   getSharePeers: () => req<{ peers: SharePeer[] }>('/api/shares'),
 
   updateShares: (viewerIds: string[]) =>
-    req<{ peers: SharePeer[] }>('/api/shares', {
-      method: 'PUT',
-      body: JSON.stringify({ viewerIds }),
-    }),
+    req<{ peers: SharePeer[] }>('/api/shares', jsonInit('PUT', { viewerIds })),
 
   // Multi-user scoped workspace data
-  getOverview: (ownerId?: string) => {
-    const sp = new URLSearchParams();
-    if (ownerId) sp.set('ownerId', ownerId);
-    const qs = sp.toString();
-    return req<OverviewResponse>(`/api/overview${qs ? `?${qs}` : ''}`);
-  },
+  getOverview: (ownerId?: string, signal?: AbortSignal) =>
+    req<OverviewResponse>(`/api/overview${buildQuery({ ownerId })}`, signal ? { signal } : undefined),
 
-  getWorkReview: (params: { ownerId?: string; granularity: string; period?: string; start?: string; end?: string }) => {
-    const sp = new URLSearchParams({ granularity: params.granularity });
-    if (params.ownerId) sp.set('ownerId', params.ownerId);
-    if (params.period) sp.set('period', params.period);
-    if (params.start) sp.set('start', params.start);
-    if (params.end) sp.set('end', params.end);
-    return req<WorkReviewResponse>(`/api/reviews?${sp.toString()}`);
-  },
+  getWorkReview: (
+    params: { ownerId?: string; granularity: string; period?: string; start?: string; end?: string },
+    signal?: AbortSignal,
+  ) =>
+    req<WorkReviewResponse>(
+      `/api/reviews${buildQuery({
+        granularity: params.granularity,
+        ownerId: params.ownerId,
+        period: params.period,
+        start: params.start,
+        end: params.end,
+      })}`,
+      signal ? { signal } : undefined,
+    ),
 
-  getTimeline: (params: {
-    ownerId?: string;
-    week?: string;
-    repo?: string;
-    role?: string;
-    q?: string;
-    onlyFavorites?: boolean;
-  }) => {
-    const sp = new URLSearchParams();
-    if (params.ownerId) sp.set('ownerId', params.ownerId);
-    if (params.week) sp.set('week', params.week);
-    if (params.repo) sp.set('repo', params.repo);
-    if (params.role) sp.set('role', params.role);
-    if (params.q) sp.set('q', params.q);
-    if (params.onlyFavorites) sp.set('onlyFavorites', '1');
-    return req<{ isoWeek: string; nodes: TimelineNode[] }>(`/api/timeline?${sp.toString()}`);
-  },
+  getTimeline: (
+    params: {
+      ownerId?: string;
+      week?: string;
+      repo?: string;
+      role?: string;
+      q?: string;
+      onlyFavorites?: boolean;
+    },
+    signal?: AbortSignal,
+  ) =>
+    req<{ isoWeek: string; nodes: TimelineNode[] }>(
+      `/api/timeline${buildQuery({
+        ownerId: params.ownerId,
+        week: params.week,
+        repo: params.repo,
+        role: params.role,
+        q: params.q,
+        onlyFavorites: params.onlyFavorites ? '1' : undefined,
+      })}`,
+      signal ? { signal } : undefined,
+    ),
 
   addWechatMilestone: (payload: {
     repo: string;
@@ -213,33 +270,50 @@ export const api = {
     prompt: string;
     output?: string;
     attachments?: string[];
-  }) => req<{ id: string; isoWeek: string }>('/api/wechat', { method: 'POST', body: JSON.stringify(payload) }),
+  }) => req<{ id: string; isoWeek: string }>('/api/wechat', jsonInit('POST', payload)),
 
-  getEfficiency: (ownerId?: string) => {
-    const sp = new URLSearchParams();
-    if (ownerId) sp.set('ownerId', ownerId);
-    const qs = sp.toString();
-    return req<Record<string, any>>(`/api/efficiency${qs ? `?${qs}` : ''}`);
-  },
+  getEfficiency: (ownerId?: string, signal?: AbortSignal) =>
+    req<Record<string, any>>(`/api/efficiency${buildQuery({ ownerId })}`, signal ? { signal } : undefined),
 
   uploadAttachment: (payload: { fileName: string; mimeType?: string; dataBase64: string }) =>
-    req<{ attachment: PromptAttachment }>('/api/attachments', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    req<{ attachment: PromptAttachment }>('/api/attachments', jsonInit('POST', payload)),
 
-  getPromptTags: (includeDisabled = true) =>
-    req<{ items: PromptTagItem[] }>(`/api/prompt-tags${includeDisabled ? '' : '?includeDisabled=0'}`),
-
-  getTeamHallPrompts: () => req<{ items: PromptCaseItem[] }>('/api/prompts/hall'),
-
-  getPromptCases: (ownerId?: string, status: PromptCaseStatus = 'active') => {
-    const sp = new URLSearchParams();
-    if (ownerId) sp.set('ownerId', ownerId);
-    if (status === 'canceled' || status === 'draft') sp.set('status', status);
-    const qs = sp.toString();
-    return req<{ items: PromptCaseItem[] }>(`/api/prompts${qs ? `?${qs}` : ''}`);
+  getPromptTags: (includeDisabled = true, forceRefresh = false): Promise<{ items: PromptTagItem[] }> => {
+    const key = Boolean(includeDisabled);
+    if (!forceRefresh) {
+      const cached = promptTagsCache.get(key);
+      if (cached) return Promise.resolve({ items: [...cached.items] });
+      const inflight = promptTagsInflight.get(key);
+      if (inflight) return inflight.then((res) => ({ items: [...res.items] }));
+    }
+    let p!: Promise<{ items: PromptTagItem[] }>;
+    p = req<{ items: PromptTagItem[] }>(`/api/prompt-tags${key ? '' : '?includeDisabled=0'}`)
+      .then((res) => {
+        if (promptTagsInflight.get(key) === p) {
+          promptTagsCache.set(key, { items: [...res.items] });
+        }
+        return { items: [...res.items] };
+      })
+      .finally(() => {
+        if (promptTagsInflight.get(key) === p) {
+          promptTagsInflight.delete(key);
+        }
+      });
+    promptTagsInflight.set(key, p);
+    return p;
   },
+
+  getTeamHallPrompts: (signal?: AbortSignal) =>
+    req<{ items: PromptCaseItem[] }>('/api/prompts/hall', signal ? { signal } : undefined),
+
+  getPromptCases: (ownerId?: string, status: PromptCaseStatus = 'active', signal?: AbortSignal) =>
+    req<{ items: PromptCaseItem[] }>(
+      `/api/prompts${buildQuery({
+        ownerId,
+        status: status === 'canceled' || status === 'draft' ? status : undefined,
+      })}`,
+      signal ? { signal } : undefined,
+    ),
 
   savePromptCase: (payload: {
     id?: string;
@@ -260,40 +334,31 @@ export const api = {
     curatedBatch?: string;
   }) =>
     payload.id && !payload.curatedBatch
-      ? req<PromptCaseItem>(`/api/prompts/${encodeURIComponent(payload.id)}`, {
-          method: 'PUT',
-          body: JSON.stringify(payload),
-        })
-      : req<PromptCaseItem>('/api/prompts', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        }),
+      ? req<PromptCaseItem>(`/api/prompts/${encodeURIComponent(payload.id)}`, jsonInit('PUT', payload))
+      : req<PromptCaseItem>('/api/prompts', jsonInit('POST', payload)),
 
   cancelPromptCase: (id: string) =>
-    req<{ canceled: boolean; id: string }>(`/api/prompts/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+    req<{ canceled: boolean; id: string }>(`/api/prompts/${encodeURIComponent(id)}/cancel`, jsonInit('POST')),
 
   restorePromptCase: (id: string) =>
-    req<{ restored: boolean; id: string }>(`/api/prompts/${encodeURIComponent(id)}/restore`, { method: 'POST' }),
+    req<{ restored: boolean; id: string }>(`/api/prompts/${encodeURIComponent(id)}/restore`, jsonInit('POST')),
 
   purgePromptCase: (id: string) =>
-    req<{ deleted: boolean; hard: boolean; id: string }>(`/api/prompts/${encodeURIComponent(id)}?hard=1`, {
-      method: 'DELETE',
-    }),
+    req<{ deleted: boolean; hard: boolean; id: string }>(`/api/prompts/${encodeURIComponent(id)}?hard=1`, jsonInit('DELETE')),
 
   applyPromptToHall: (id: string) =>
-    req<PromptCaseItem>(`/api/prompts/${encodeURIComponent(id)}/apply-hall`, { method: 'POST' }),
-
-  deletePromptCase: (id: string) =>
-    req<{ deleted: boolean; id: string }>(`/api/prompts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    req<PromptCaseItem>(`/api/prompts/${encodeURIComponent(id)}/apply-hall`, jsonInit('POST')),
 
   // Strictly personal favorites
-  getFavorites: (params?: { repo?: string; category?: string; q?: string }) => {
-    const sp = new URLSearchParams();
-    if (params?.repo) sp.set('repo', params.repo);
-    if (params?.category) sp.set('category', params.category);
-    if (params?.q) sp.set('q', params.q);
-    return req<{ items: PromptFavoriteItem[] }>(`/api/favorites?${sp.toString()}`);
-  },
+  getFavorites: (params?: { repo?: string; category?: string; q?: string }, signal?: AbortSignal) =>
+    req<{ items: PromptFavoriteItem[] }>(
+      `/api/favorites${buildQuery({
+        repo: params?.repo,
+        category: params?.category,
+        q: params?.q,
+      })}`,
+      signal ? { signal } : undefined,
+    ),
 
   saveFavorite: (payload: {
     id?: string;
@@ -310,109 +375,100 @@ export const api = {
     note?: string;
   }) =>
     payload.id
-      ? req<PromptFavoriteItem>(`/api/favorites/${encodeURIComponent(payload.id)}`, {
-          method: 'PUT',
-          body: JSON.stringify(payload),
-        })
-      : req<PromptFavoriteItem>('/api/favorites', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        }),
+      ? req<PromptFavoriteItem>(`/api/favorites/${encodeURIComponent(payload.id)}`, jsonInit('PUT', payload))
+      : req<PromptFavoriteItem>('/api/favorites', jsonInit('POST', payload)),
 
   deleteFavorite: (id: string) =>
-    req<{ deleted: boolean; id: string }>(`/api/favorites/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    req<{ deleted: boolean; id: string }>(`/api/favorites/${encodeURIComponent(id)}`, jsonInit('DELETE')),
 
   // AI Native Arena & Private Coaching
-  getArenaLeaderboard: (params?: { periodType?: ArenaPeriodType; periodKey?: string }) => {
-    const sp = new URLSearchParams();
-    if (params?.periodType) sp.set('period_type', params.periodType);
-    if (params?.periodKey) sp.set('period_key', params.periodKey);
-    const qs = sp.toString();
-    return req<ArenaLeaderboardResponse>(`/api/arena/leaderboard${qs ? `?${qs}` : ''}`);
-  },
+  getArenaLeaderboard: (params?: { periodType?: ArenaPeriodType; periodKey?: string }, signal?: AbortSignal) =>
+    req<ArenaLeaderboardResponse>(
+      `/api/arena/leaderboard${buildQuery({
+        period_type: params?.periodType,
+        period_key: params?.periodKey,
+      })}`,
+      signal ? { signal } : undefined,
+    ),
 
-  getMyArenaCoaching: (params?: { ownerUserId?: string; periodType?: ArenaPeriodType; periodKey?: string }) => {
-    const sp = new URLSearchParams();
-    if (params?.ownerUserId) sp.set('owner_user_id', params.ownerUserId);
-    if (params?.periodType) sp.set('period_type', params.periodType);
-    if (params?.periodKey) sp.set('period_key', params.periodKey);
-    const qs = sp.toString();
-    return req<ArenaMyCoachingResponse>(`/api/arena/my-coaching${qs ? `?${qs}` : ''}`);
-  },
+  getMyArenaCoaching: (
+    params?: { ownerUserId?: string; periodType?: ArenaPeriodType; periodKey?: string },
+    signal?: AbortSignal,
+  ) =>
+    req<ArenaMyCoachingResponse>(
+      `/api/arena/my-coaching${buildQuery({
+        owner_user_id: params?.ownerUserId,
+        period_type: params?.periodType,
+        period_key: params?.periodKey,
+      })}`,
+      signal ? { signal } : undefined,
+    ),
 
   // Structured External-Agent Coaching & Insight Cards
-  getInsightCards: (params?: {
-    ownerUserId?: string;
-    periodType?: ArenaPeriodType;
-    periodKey?: string;
-    includeDismissed?: boolean;
-  }) => {
-    const sp = new URLSearchParams();
-    if (params?.ownerUserId) sp.set('owner_user_id', params.ownerUserId);
-    if (params?.periodType) sp.set('period_type', params.periodType);
-    if (params?.periodKey) sp.set('period_key', params.periodKey);
-    if (params?.includeDismissed) sp.set('include_dismissed', '1');
-    const qs = sp.toString();
-    return req<{ items: AiInsightCardItem[] }>(`/api/insights/cards${qs ? `?${qs}` : ''}`);
-  },
+  getInsightCards: (
+    params?: {
+      ownerUserId?: string;
+      periodType?: ArenaPeriodType;
+      periodKey?: string;
+      includeDismissed?: boolean;
+    },
+    signal?: AbortSignal,
+  ) =>
+    req<{ items: AiInsightCardItem[] }>(
+      `/api/insights/cards${buildQuery({
+        owner_user_id: params?.ownerUserId,
+        period_type: params?.periodType,
+        period_key: params?.periodKey,
+        include_dismissed: params?.includeDismissed ? '1' : undefined,
+      })}`,
+      signal ? { signal } : undefined,
+    ),
 
   updateInsightCardStatus: (cardId: string, status: InsightCardStatus) =>
-    req<{ card: AiInsightCardItem }>(`/api/insights/cards/${encodeURIComponent(cardId)}/status`, {
-      method: 'POST',
-      body: JSON.stringify({ status }),
-    }),
+    req<{ card: AiInsightCardItem }>(`/api/insights/cards/${encodeURIComponent(cardId)}/status`, jsonInit('POST', { status })),
 
   adminSanitizeSecrets: () =>
-    req<DatabaseSanitizeSummary>('/api/admin/sanitize-secrets', {
-      method: 'POST',
-    }),
+    req<DatabaseSanitizeSummary>('/api/admin/sanitize-secrets', jsonInit('POST')),
 
   // Admin-only endpoints
-  getAdminDashboard: () => req<AdminDashboardResponse>('/api/admin/dashboard'),
+  getAdminDashboard: (signal?: AbortSignal) =>
+    req<AdminDashboardResponse>('/api/admin/dashboard', signal ? { signal } : undefined),
 
   adminSync: (rebuild = false) =>
-    req<Record<string, any>>('/api/admin/sync', { method: 'POST', body: JSON.stringify({ rebuild }) }),
+    req<Record<string, any>>('/api/admin/sync', jsonInit('POST', { rebuild })),
 
   adminSetUserStatus: (userId: string, status: UserStatus) =>
-    req<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(userId)}/status`, {
-      method: 'POST',
-      body: JSON.stringify({ status }),
-    }),
+    req<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(userId)}/status`, jsonInit('POST', { status })),
 
   adminSetUserRole: (userId: string, role: UserRole) =>
-    req<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(userId)}/role`, {
-      method: 'POST',
-      body: JSON.stringify({ role }),
-    }),
+    req<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(userId)}/role`, jsonInit('POST', { role })),
 
-  adminCreatePromptTag: (payload: { name: string; groupType: PromptTagGroup }) =>
-    req<{ item: PromptTagItem }>('/api/admin/prompt-tags', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  adminCreatePromptTag: async (payload: { name: string; groupType: PromptTagGroup }) => {
+    const res = await req<{ item: PromptTagItem }>('/api/admin/prompt-tags', jsonInit('POST', payload));
+    invalidatePromptTagsCache();
+    return res;
+  },
 
-  adminUpdatePromptTag: (id: string, payload: { name?: string; groupType?: PromptTagGroup; enabled?: boolean }) =>
-    req<{ item: PromptTagItem }>(`/api/admin/prompt-tags/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
+  adminUpdatePromptTag: async (id: string, payload: { name?: string; groupType?: PromptTagGroup; enabled?: boolean }) => {
+    const res = await req<{ item: PromptTagItem }>(
+      `/api/admin/prompt-tags/${encodeURIComponent(id)}`,
+      jsonInit('PUT', payload),
+    );
+    invalidatePromptTagsCache();
+    return res;
+  },
 
   adminReviewPromptHall: (
     promptId: string,
     payload: { action: 'approve' | 'reject' | 'remove'; stars?: number; reviewNote?: string },
   ) =>
-    req<{ item: PromptCaseItem }>(`/api/admin/prompts/${encodeURIComponent(promptId)}/review`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    req<{ item: PromptCaseItem }>(`/api/admin/prompts/${encodeURIComponent(promptId)}/review`, jsonInit('POST', payload)),
 
   adminResetPassword: (userId: string) =>
-    req<{ ok: boolean; newPassword: string }>(`/api/admin/users/${encodeURIComponent(userId)}/reset-password`, {
-      method: 'POST',
-    }),
+    req<{ ok: boolean; newPassword: string }>(`/api/admin/users/${encodeURIComponent(userId)}/reset-password`, jsonInit('POST')),
 
-  adminGetUserDataSummary: (userId: string) =>
-    req<AdminUserDataSummary>(`/api/admin/users/${encodeURIComponent(userId)}/data-summary`),
+  adminGetUserDataSummary: (userId: string, signal?: AbortSignal) =>
+    req<AdminUserDataSummary>(`/api/admin/users/${encodeURIComponent(userId)}/data-summary`, signal ? { signal } : undefined),
 
   adminPurgeUserData: (
     userId: string,
@@ -424,8 +480,5 @@ export const api = {
       includePrompts?: boolean;
     },
   ) =>
-    req<AdminPurgeDataResult>(`/api/admin/users/${encodeURIComponent(userId)}/purge-data`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    req<AdminPurgeDataResult>(`/api/admin/users/${encodeURIComponent(userId)}/purge-data`, jsonInit('POST', payload)),
 };

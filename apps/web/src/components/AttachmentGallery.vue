@@ -3,7 +3,7 @@
     <!-- Inline Image Grid -->
     <div v-if="images.length" class="att-img-grid">
       <figure v-for="img in images" :key="img.id" class="att-img-card" @click="openLightbox(img)">
-        <img :src="authUrl(img.url)" :alt="img.name" loading="lazy" />
+        <img :src="attachmentAuthUrl(img.url)" :alt="img.name" loading="lazy" />
         <figcaption :title="img.name">{{ img.name }}</figcaption>
       </figure>
     </div>
@@ -14,7 +14,7 @@
         v-for="f in files"
         :key="f.id"
         class="att-file-chip"
-        :href="authUrl(f.url)"
+        :href="attachmentAuthUrl(f.url)"
         :download="f.name"
       >
         <span>📎 {{ f.name }}</span>
@@ -22,23 +22,24 @@
       </a>
     </div>
 
-    <!-- Lightbox Native Dialog -->
+    <!-- Lightbox Native Dialog (content rendered on-demand when activeImg is set) -->
     <dialog ref="lbRef" class="native-dialog lightbox-dlg" closedby="any" @close="activeImg = null">
-      <div class="dlg-head">
-        <h1 style="font-size:14px;">🖼️ {{ activeImg?.name }}</h1>
-        <div style="display:flex;gap:6px;">
-          <a v-if="activeImg" class="btn btn-sm" :href="authUrl(activeImg.url)" :download="activeImg.name">⬇️ 下载原图</a>
-          <button type="button" class="btn btn-sm" @click="lbRef?.close()">✕ 关闭</button>
+      <template v-if="activeImg">
+        <div class="dlg-head">
+          <h1 style="font-size:14px;">🖼️ {{ activeImg.name }}</h1>
+          <div style="display:flex;gap:6px;">
+            <a class="btn btn-sm" :href="attachmentAuthUrl(activeImg.url)" :download="activeImg.name">⬇️ 下载原图</a>
+            <button type="button" class="btn btn-sm" @click="lbRef?.close()">✕ 关闭</button>
+          </div>
         </div>
-      </div>
-      <div class="dlg-body" style="display:flex;align-items:center;justify-content:center;background:#0f172a;padding:14px;">
-        <img
-          v-if="activeImg"
-          :src="authUrl(activeImg.url)"
-          :alt="activeImg.name"
-          style="max-width:100%;max-height:76vh;border-radius:8px;object-fit:contain;"
-        />
-      </div>
+        <div class="dlg-body" style="display:flex;align-items:center;justify-content:center;background:#0f172a;padding:14px;">
+          <img
+            :src="attachmentAuthUrl(activeImg.url)"
+            :alt="activeImg.name"
+            style="max-width:100%;max-height:76vh;border-radius:8px;object-fit:contain;"
+          />
+        </div>
+      </template>
     </dialog>
   </div>
 </template>
@@ -47,7 +48,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import type { PromptAttachment } from '@my-ai-life/shared';
 import { attachmentAuthUrl } from '../api/client';
-import { attachDialogLightDismissFallback } from '../utils/format';
+import { attachDialogLightDismissFallback, fmtSize } from '../utils/format';
 
 const props = defineProps<{
   attachments: PromptAttachment[];
@@ -59,16 +60,6 @@ const files = computed(() => props.attachments.filter((a) => !a.isImage));
 const lbRef = ref<HTMLDialogElement | null>(null);
 const activeImg = ref<PromptAttachment | null>(null);
 let cleanup = () => {};
-
-function authUrl(url: string): string {
-  return attachmentAuthUrl(url);
-}
-
-function fmtSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
 
 function openLightbox(img: PromptAttachment) {
   activeImg.value = img;

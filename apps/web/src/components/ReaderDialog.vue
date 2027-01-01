@@ -11,7 +11,7 @@
       </div>
     </div>
     <div class="dlg-body" :class="rawMode ? 'pre-text' : 'md-container'">
-      <MarkdownBlock :content="content" :raw-mode="rawMode" />
+      <MarkdownBlock v-if="open" :content="content" :raw-mode="rawMode" />
     </div>
   </dialog>
 </template>
@@ -36,27 +36,27 @@ const dlgRef = ref<HTMLDialogElement | null>(null);
 const rawMode = ref(false);
 let cleanupFallback = () => {};
 
+function syncOpen(isOpen: boolean) {
+  const el = dlgRef.value;
+  if (!el) return;
+  if (isOpen && !el.open) {
+    rawMode.value = false;
+    el.showModal();
+  } else if (!isOpen && el.open) {
+    el.close();
+  }
+}
+
 onMounted(() => {
   if (dlgRef.value) {
     cleanupFallback = attachDialogLightDismissFallback(dlgRef.value);
   }
+  if (props.open) syncOpen(true);
 });
 
 onBeforeUnmount(() => cleanupFallback());
 
-watch(
-  () => props.open,
-  (isOpen) => {
-    const el = dlgRef.value;
-    if (!el) return;
-    if (isOpen && !el.open) {
-      rawMode.value = false;
-      el.showModal();
-    } else if (!isOpen && el.open) {
-      el.close();
-    }
-  },
-);
+watch(() => props.open, syncOpen);
 
 function close() {
   dlgRef.value?.close();

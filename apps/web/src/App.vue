@@ -1,6 +1,5 @@
 <template>
   <!-- 1. Auth Gate (Login / Register awaiting Admin Approval) -->
-  <AuthGate v-if="!authChecked" style="display:none;" @authenticated="onAuthenticated" />
   <div v-if="!authChecked" class="empty-state" style="margin:60px auto;max-width:420px;">⏳ 正在校验登录状态...</div>
   <AuthGate v-else-if="!currentUser" @authenticated="onAuthenticated" />
 
@@ -72,8 +71,8 @@
       </nav>
 
       <div class="topbar-actions">
-        <button v-if="!trainingMode" class="btn" @click="shareModalOpen = true">🤝 分享</button>
-        <button v-if="!trainingMode" class="btn btn-sync" @click="uploadModalOpen = true">📤 上传数据</button>
+        <button v-if="!trainingMode" class="btn" @click="openShareModal">🤝 分享</button>
+        <button v-if="!trainingMode" class="btn btn-sync" @click="openUploadModal">📤 上传数据</button>
         <button class="btn" :class="{ 'btn-primary': trainingMode }" @click="toggleTrainingMode">
           🎓 {{ trainingMode ? '退出培训' : '培训模式' }}
         </button>
@@ -139,14 +138,15 @@
       </div>
     </section>
 
-    <!-- Main Views -->
+    <!-- Main Views (all owner-scoped props come from the same committed `overview` snapshot) -->
     <main v-if="overview">
       <WorkReviewView
         v-show="activeTab === 'review'"
-        :owner-id="selectedOwnerId"
+        :owner-id="overview.ownerUser.id"
         :is-self="overview.ownerUser.isSelf"
         :can-view-coaching="overview.ownerUser.isSelf || currentUser.role === 'admin'"
         :refresh-tick="refreshTick"
+        :active="activeTab === 'review'"
         @jump-repo="jumpToTimeline"
         @open-favorite-modal="openFavModal"
         @open-prompt-case-modal="openPromptCaseModal"
@@ -154,38 +154,45 @@
       />
 
       <DevTimelineView
+        v-if="timelineLoaded || activeTab === 'timeline'"
         v-show="activeTab === 'timeline'"
-        :owner-id="selectedOwnerId"
+        :owner-id="overview.ownerUser.id"
         :is-self="overview.ownerUser.isSelf"
         :weeks="overview.weeks"
         :repos="overview.repos"
         :default-week="overview.defaultWeek"
         :training-mode="trainingMode"
         :refresh-tick="refreshTick"
+        :fav-tick="favTick"
+        :active="activeTab === 'timeline'"
         :jump-request="jumpRequest"
         @open-reader="openReader"
         @open-favorite-modal="openFavModal"
         @open-prompt-case-modal="openPromptCaseModal"
         @remove-favorite="removeFavorite"
-        @open-wechat-modal="wechatModalOpen = true"
+        @open-wechat-modal="openWechatModal"
         @toast="showToast"
       />
 
       <EfficiencyView
         v-if="effLoaded || activeTab === 'efficiency'"
         v-show="activeTab === 'efficiency'"
-        :owner-id="selectedOwnerId"
+        :owner-id="overview.ownerUser.id"
         :refresh-tick="refreshTick"
+        :active="activeTab === 'efficiency'"
+        @toast="showToast"
       />
 
       <PromptClinicView
         v-if="promptsLoaded || activeTab === 'prompts'"
         v-show="activeTab === 'prompts'"
-        :owner-id="selectedOwnerId"
+        :owner-id="overview.ownerUser.id"
         :is-self="overview.ownerUser.isSelf"
         :training-mode="trainingMode"
         :repos="overview.repos"
         :refresh-tick="refreshTick"
+        :fav-tick="favTick"
+        :active="activeTab === 'prompts'"
         :active-count-prop="overview.stats.promptCases"
         :draft-count-prop="overview.stats.draftPromptCases"
         :canceled-count-prop="overview.stats.canceledPromptCases"
@@ -202,12 +209,16 @@
         v-if="arenaLoaded || activeTab === 'arena'"
         v-show="activeTab === 'arena'"
         :refresh-tick="refreshTick"
+        :active="activeTab === 'arena'"
+        @toast="showToast"
       />
 
       <TeamHallView
         v-if="hallLoaded || activeTab === 'hall'"
         v-show="activeTab === 'hall'"
         :refresh-tick="refreshTick"
+        :fav-tick="favTick"
+        :active="activeTab === 'hall'"
         @open-reader="openReader"
         @open-favorite-modal="openFavModal"
         @remove-favorite="removeFavorite"
@@ -220,6 +231,8 @@
         :repos="overview.repos"
         :training-mode="trainingMode"
         :refresh-tick="refreshTick"
+        :fav-tick="favTick"
+        :active="activeTab === 'favorites'"
         @open-reader="openReader"
         @open-favorite-modal="openFavModal"
         @open-prompt-case-modal="openPromptCaseModal"
@@ -236,8 +249,9 @@
       />
     </main>
 
-    <!-- Native Dialogs -->
+    <!-- Native Dialogs (Code-split & mounted on-demand) -->
     <ReaderDialog
+      v-if="readerLoaded || reader.open"
       :open="reader.open"
       :title="reader.title"
       :content="reader.content"
@@ -246,6 +260,7 @@
     />
 
     <FavoriteModal
+      v-if="favModalLoaded || favModal.open"
       :open="favModal.open"
       :draft="favModal.draft"
       :repos="overview?.repos || []"
@@ -255,6 +270,7 @@
     />
 
     <PromptCaseModal
+      v-if="pcModalLoaded || pcModal.open"
       :open="pcModal.open"
       :draft="pcModal.draft"
       :repos="overview?.repos || []"
@@ -264,6 +280,7 @@
     />
 
     <WechatModal
+      v-if="wechatModalLoaded || wechatModalOpen"
       :open="wechatModalOpen"
       :repos="overview?.repos || []"
       @close="wechatModalOpen = false"
@@ -272,6 +289,7 @@
     />
 
     <ShareModal
+      v-if="shareModalLoaded || shareModalOpen"
       :open="shareModalOpen"
       @close="shareModalOpen = false"
       @updated="loadOverview"
@@ -279,36 +297,58 @@
     />
 
     <UploadGuideModal
+      v-if="uploadModalLoaded || uploadModalOpen"
       :open="uploadModalOpen"
-      :user="currentUser"
       @close="uploadModalOpen = false"
-      @user-updated="currentUser = $event"
       @toast="showToast"
     />
-
-    <div ref="toastRef" popover="manual" class="toast" :class="{ visible: Boolean(toastMsg) }">{{ toastMsg }}</div>
   </div>
+
+  <!-- Top-level Toast: persists across auth transitions (e.g. 401 session-expired notice) -->
+  <div ref="toastRef" popover="manual" class="toast" :class="{ visible: Boolean(toastMsg) }">{{ toastMsg }}</div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { type Component, computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import type { AuthUser, OverviewResponse } from '@my-ai-life/shared';
-import { api, getStoredToken, setStoredToken } from './api/client';
-import AdminDashboardView from './components/AdminDashboardView.vue';
+import {
+  api,
+  getStoredToken,
+  invalidatePromptTagsCache,
+  setStoredToken,
+  setUnauthorizedHandler,
+} from './api/client';
 import AuthGate from './components/AuthGate.vue';
-import DevTimelineView from './components/DevTimelineView.vue';
-import EfficiencyView from './components/EfficiencyView.vue';
-import FavoriteModal, { type FavoriteDraft } from './components/FavoriteModal.vue';
-import FavoritesView from './components/FavoritesView.vue';
-import PromptCaseModal, { type PromptCaseDraft } from './components/PromptCaseModal.vue';
-import PromptClinicView from './components/PromptClinicView.vue';
-import ReaderDialog from './components/ReaderDialog.vue';
-import ShareModal from './components/ShareModal.vue';
-import TeamHallView from './components/TeamHallView.vue';
-import UploadGuideModal from './components/UploadGuideModal.vue';
-import WechatModal from './components/WechatModal.vue';
+import type { FavoriteDraft } from './components/FavoriteModal.vue';
+import type { PromptCaseDraft } from './components/PromptCaseModal.vue';
 import WorkReviewView from './components/WorkReviewView.vue';
-import AiArenaView from './views/AiArenaView.vue';
+import { errMsg, isAbortError } from './utils/format';
+
+function lazyComponent<T extends Component>(loader: () => Promise<T>) {
+  return defineAsyncComponent({
+    loader,
+    onError(_err, retry, fail, attempts) {
+      if (attempts <= 2) retry();
+      else fail();
+    },
+  });
+}
+
+// Non-default views & modals loaded on-demand via Vite code splitting
+const AdminDashboardView = lazyComponent(() => import('./components/AdminDashboardView.vue'));
+const DevTimelineView = lazyComponent(() => import('./components/DevTimelineView.vue'));
+const EfficiencyView = lazyComponent(() => import('./components/EfficiencyView.vue'));
+const PromptClinicView = lazyComponent(() => import('./components/PromptClinicView.vue'));
+const AiArenaView = lazyComponent(() => import('./views/AiArenaView.vue'));
+const TeamHallView = lazyComponent(() => import('./components/TeamHallView.vue'));
+const FavoritesView = lazyComponent(() => import('./components/FavoritesView.vue'));
+
+const ReaderDialog = lazyComponent(() => import('./components/ReaderDialog.vue'));
+const FavoriteModal = lazyComponent(() => import('./components/FavoriteModal.vue'));
+const PromptCaseModal = lazyComponent(() => import('./components/PromptCaseModal.vue'));
+const WechatModal = lazyComponent(() => import('./components/WechatModal.vue'));
+const ShareModal = lazyComponent(() => import('./components/ShareModal.vue'));
+const UploadGuideModal = lazyComponent(() => import('./components/UploadGuideModal.vue'));
 
 const authChecked = ref(false);
 const currentUser = ref<AuthUser | null>(null);
@@ -316,14 +356,25 @@ const selectedOwnerId = ref('');
 
 const activeTab = ref<'review' | 'timeline' | 'efficiency' | 'prompts' | 'arena' | 'hall' | 'favorites' | 'admin'>('review');
 const isTeamTab = computed(() => activeTab.value === 'arena' || activeTab.value === 'hall');
+
+const timelineLoaded = ref(false);
 const effLoaded = ref(false);
 const promptsLoaded = ref(false);
 const arenaLoaded = ref(false);
 const hallLoaded = ref(false);
 const favoritesLoaded = ref(false);
+
+const readerLoaded = ref(false);
+const favModalLoaded = ref(false);
+const pcModalLoaded = ref(false);
+const wechatModalLoaded = ref(false);
+const shareModalLoaded = ref(false);
+const uploadModalLoaded = ref(false);
+
 const heroCollapsed = ref(false);
 const trainingMode = ref(false);
 const refreshTick = ref(0);
+const favTick = ref(0);
 const overview = ref<OverviewResponse | null>(null);
 const adminPendingCount = computed(
   () => (overview.value?.stats.pendingUsersCount ?? 0) + (overview.value?.stats.pendingHallCount ?? 0),
@@ -331,6 +382,8 @@ const adminPendingCount = computed(
 const toastMsg = ref('');
 const toastRef = ref<HTMLElement | null>(null);
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
+let overviewSeq = 0;
+let overviewAbort: AbortController | null = null;
 
 const reader = reactive({ open: false, title: '', content: '' });
 const favModal = reactive<{ open: boolean; draft: FavoriteDraft | null }>({ open: false, draft: null });
@@ -340,8 +393,10 @@ const shareModalOpen = ref(false);
 const uploadModalOpen = ref(false);
 const jumpRequest = ref<{ week?: string; repo?: string; anchorId?: string; seq: number } | null>(null);
 let jumpSeq = 0;
+const removingFavIds = new Set<string>();
 
 watch(activeTab, (t) => {
+  if (t === 'timeline') timelineLoaded.value = true;
   if (t === 'efficiency') effLoaded.value = true;
   if (t === 'prompts') promptsLoaded.value = true;
   if (t === 'arena') arenaLoaded.value = true;
@@ -376,6 +431,50 @@ function showToast(msg: string) {
   }, 3600);
 }
 
+function resetSessionState() {
+  overviewAbort?.abort();
+  overviewSeq += 1;
+  removingFavIds.clear();
+  invalidatePromptTagsCache();
+
+  currentUser.value = null;
+  overview.value = null;
+  selectedOwnerId.value = '';
+  activeTab.value = 'review';
+
+  reader.open = false;
+  reader.title = '';
+  reader.content = '';
+  favModal.open = false;
+  favModal.draft = null;
+  pcModal.open = false;
+  pcModal.draft = null;
+  wechatModalOpen.value = false;
+  shareModalOpen.value = false;
+  uploadModalOpen.value = false;
+
+  timelineLoaded.value = false;
+  effLoaded.value = false;
+  promptsLoaded.value = false;
+  arenaLoaded.value = false;
+  hallLoaded.value = false;
+  favoritesLoaded.value = false;
+
+  readerLoaded.value = false;
+  favModalLoaded.value = false;
+  pcModalLoaded.value = false;
+  wechatModalLoaded.value = false;
+  shareModalLoaded.value = false;
+  uploadModalLoaded.value = false;
+
+  jumpRequest.value = null;
+  trainingMode.value = false;
+  heroCollapsed.value = false;
+  if (typeof document !== 'undefined') {
+    document.body.classList.remove('training-mode');
+  }
+}
+
 async function initAuth() {
   const tok = getStoredToken();
   if (!tok) {
@@ -389,13 +488,14 @@ async function initAuth() {
     await loadOverview();
   } catch {
     setStoredToken('');
-    currentUser.value = null;
+    resetSessionState();
   } finally {
     authChecked.value = true;
   }
 }
 
 async function onAuthenticated(user: AuthUser) {
+  resetSessionState();
   currentUser.value = user;
   selectedOwnerId.value = user.id;
   activeTab.value = 'review';
@@ -404,28 +504,45 @@ async function onAuthenticated(user: AuthUser) {
 }
 
 async function logout() {
+  const logoutToken = getStoredToken();
   try {
     await api.logout();
   } catch {
     // ignore
   }
-  setStoredToken('');
-  currentUser.value = null;
-  overview.value = null;
+  if (!logoutToken || getStoredToken() === logoutToken) {
+    setStoredToken('');
+    resetSessionState();
+  }
 }
 
-async function loadOverview() {
-  if (!currentUser.value) return;
+async function loadOverview(onApplied?: () => void): Promise<boolean> {
+  if (!currentUser.value) return false;
+  overviewAbort?.abort();
+  overviewAbort = new AbortController();
+  const seq = ++overviewSeq;
+  const targetOwnerId = selectedOwnerId.value || currentUser.value.id;
   try {
-    overview.value = await api.getOverview(selectedOwnerId.value || currentUser.value.id);
+    const res = await api.getOverview(targetOwnerId, overviewAbort.signal);
+    if (seq !== overviewSeq || !currentUser.value) return false;
+    overview.value = res;
+    selectedOwnerId.value = res.ownerUser.id;
+    onApplied?.();
+    return true;
   } catch (err) {
-    showToast(`加载数据失败：${err instanceof Error ? err.message : String(err)}`);
+    if (isAbortError(err) || seq !== overviewSeq) return false;
+    showToast(`加载数据失败：${errMsg(err)}`);
+    return false;
   }
 }
 
 async function onOwnerChanged() {
-  await loadOverview();
-  refreshTick.value += 1;
+  const ok = await loadOverview(() => {
+    refreshTick.value += 1;
+  });
+  if (!ok && overview.value) {
+    selectedOwnerId.value = overview.value.ownerUser.id;
+  }
 }
 
 async function switchToSelf() {
@@ -435,8 +552,9 @@ async function switchToSelf() {
 }
 
 async function onAdminSynced() {
-  await loadOverview();
-  refreshTick.value += 1;
+  await loadOverview(() => {
+    refreshTick.value += 1;
+  });
 }
 
 function toggleTrainingMode() {
@@ -452,52 +570,97 @@ function toggleTrainingMode() {
 }
 
 function openReader(payload: { title: string; content: string }) {
+  readerLoaded.value = true;
   reader.title = payload.title;
   reader.content = payload.content;
   reader.open = true;
 }
 
 function openFavModal(draft: FavoriteDraft) {
+  favModalLoaded.value = true;
   favModal.draft = draft;
   favModal.open = true;
 }
 
 function openPromptCaseModal(draft: PromptCaseDraft) {
+  pcModalLoaded.value = true;
   pcModal.draft = draft;
   pcModal.open = true;
 }
 
-async function onPromptCaseSaved() {
-  await loadOverview();
-  refreshTick.value += 1;
+function openWechatModal() {
+  wechatModalLoaded.value = true;
+  wechatModalOpen.value = true;
 }
 
-async function onFavoriteMutated() {
-  await loadOverview();
-  refreshTick.value += 1;
+function openShareModal() {
+  shareModalLoaded.value = true;
+  shareModalOpen.value = true;
+}
+
+function openUploadModal() {
+  uploadModalLoaded.value = true;
+  uploadModalOpen.value = true;
+}
+
+async function onPromptCaseSaved() {
+  await loadOverview(() => {
+    refreshTick.value += 1;
+  });
+}
+
+function onFavoriteMutated() {
+  // Reconcile authoritative favoriteCount via overview without broadcasting refreshTick to unrelated tabs
+  favTick.value += 1;
+  void loadOverview();
 }
 
 async function removeFavorite(favId: string) {
+  if (!favId || removingFavIds.has(favId)) return;
+  removingFavIds.add(favId);
   try {
     await api.deleteFavorite(favId);
-    await loadOverview();
-    refreshTick.value += 1;
+    favTick.value += 1;
+    void loadOverview();
     showToast('已取消收藏');
   } catch (err) {
-    showToast(`取消收藏失败：${err instanceof Error ? err.message : String(err)}`);
+    showToast(`取消收藏失败：${errMsg(err)}`);
+  } finally {
+    removingFavIds.delete(favId);
   }
 }
 
 async function onWechatCreated(payload: { id: string; isoWeek: string }) {
-  await loadOverview();
-  jumpToTimeline({ week: payload.isoWeek, anchorId: payload.id });
-  refreshTick.value += 1;
+  const ok = await loadOverview(() => {
+    jumpToTimeline({ week: payload.isoWeek, anchorId: payload.id });
+    refreshTick.value += 1;
+  });
+  if (!ok) {
+    jumpToTimeline({ week: payload.isoWeek, anchorId: payload.id });
+    refreshTick.value += 1;
+  }
 }
 
 function jumpToTimeline(payload: { week?: string; repo?: string; anchorId?: string }) {
+  timelineLoaded.value = true;
   activeTab.value = 'timeline';
   jumpRequest.value = { ...payload, seq: ++jumpSeq };
 }
 
-onMounted(initAuth);
+onMounted(() => {
+  setUnauthorizedHandler(() => {
+    const wasLoggedIn = Boolean(currentUser.value);
+    resetSessionState();
+    if (wasLoggedIn) {
+      showToast('登录已过期，请重新登录');
+    }
+  });
+  initAuth();
+});
+
+onBeforeUnmount(() => {
+  setUnauthorizedHandler(null);
+  overviewAbort?.abort();
+  if (toastTimer) clearTimeout(toastTimer);
+});
 </script>
