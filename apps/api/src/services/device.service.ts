@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { UserIngestDevice } from '@my-ai-life/shared';
-import { getDb, nowCnStr } from '../db/sqlite.ts';
+import { getDb, HttpError, nowCnStr, runInSavepoint } from '../db/sqlite.ts';
 import { generateToken } from '../utils/crypto.ts';
 
 function mapDevice(row: Record<string, unknown>, baseUrl: string): UserIngestDevice {
@@ -60,14 +60,14 @@ export function createUserDevice(
   const db = getDb();
   const machineCode = input.machineCode.trim().toLowerCase();
   if (!/^[a-z0-9_.-]{2,32}$/.test(machineCode)) {
-    throw new Error('机器识别码须为 2-32 位小写字母、数字、短横线、下划线或点号（如 office-mac）');
+    throw new HttpError(400, '机器识别码须为 2-32 位小写字母、数字、短横线、下划线或点号（如 office-mac）');
   }
 
   const dup = db
     .prepare('SELECT id FROM user_ingest_devices WHERE user_id = ? AND machine_code = ?')
     .get(userId, machineCode) as { id?: string } | undefined;
   if (dup?.id) {
-    throw new Error(`机器识别码「${machineCode}」已存在，请换一个名称`);
+    throw new HttpError(400, `机器识别码「${machineCode}」已存在，请换一个名称`);
   }
 
   const id = `dev_${crypto.randomBytes(6).toString('hex')}`;
@@ -89,14 +89,19 @@ export function rotateDeviceToken(userId: string, deviceId: string, baseUrl: str
   const existing = db
     .prepare('SELECT * FROM user_ingest_devices WHERE id = ? AND user_id = ?')
     .get(deviceId, userId) as Record<string, unknown> | undefined;
-  if (!existing) throw new Error('未找到该设备上传码');
+  if (!existing) throw new HttpError(404, '未找到该设备上传码');
 
   const newToken = generateToken('mal_', 20);
-  db.prepare("UPDATE user_ingest_devices SET ingest_token = ?, status = 'active' WHERE id = ? AND user_id = ?").run(
-    newToken,
-    deviceId,
-    userId,
-  );
+  runInSavepoint(db, 'rotate_device_token', () => {
+    db.prepare("UPDATE user_ingest_devices SET ingest_token = ?, status = 'active' WHERE id = ? AND user_id = ?").run(
+      newToken,
+      deviceId,
+      userId,
+    );
+    if (String(existing.machine_code || '') === 'default-machine') {
+      db.prepare('UPDATE users SET ingest_token = ? WHERE id = ?').run(newToken, userId);
+    }
+  });
   const row = db.prepare('SELECT * FROM user_ingest_devices WHERE id = ?').get(deviceId) as Record<string, unknown>;
   return mapDevice(row, baseUrl);
 }
@@ -106,7 +111,7 @@ export function unbindDeviceFingerprint(userId: string, deviceId: string, baseUr
   const existing = db
     .prepare('SELECT * FROM user_ingest_devices WHERE id = ? AND user_id = ?')
     .get(deviceId, userId) as Record<string, unknown> | undefined;
-  if (!existing) throw new Error('未找到该设备上传码');
+  if (!existing) throw new HttpError(404, '未找到该设备上传码');
 
   db.prepare(
     `UPDATE user_ingest_devices
@@ -120,6 +125,25 @@ export function unbindDeviceFingerprint(userId: string, deviceId: string, baseUr
 
 export function deleteUserDevice(userId: string, deviceId: string): boolean {
   const db = getDb();
-  const res = db.prepare('DELETE FROM user_ingest_devices WHERE id = ? AND user_id = ?').run(deviceId, userId);
-  return Number(res.changes) > 0;
+  return runInSavepoint(db, 'delete_user_device', () => {
+    const existing = db
+      .prepare('SELECT id, machine_code, ingest_token FROM user_ingest_devices WHERE id = ? AND user_id = ?')
+      .get(deviceId, userId) as { id: string; machine_code: string; ingest_token: string } | undefined;
+    if (!existing) return false;
+
+    const res = db.prepare('DELETE FROM user_ingest_devices WHERE id = ? AND user_id = ?').run(deviceId, userId);
+    if (Number(res.changes) <= 0) return false;
+
+    const userRow = db
+      .prepare('SELECT ingest_token FROM users WHERE id = ?')
+      .get(userId) as { ingest_token?: string } | undefined;
+    if (
+      String(existing.machine_code || '') === 'default-machine' ||
+      (userRow?.ingest_token && userRow.ingest_token === existing.ingest_token)
+    ) {
+      const rotatedToken = generateToken('mal_', 20);
+      db.prepare('UPDATE users SET ingest_token = ? WHERE id = ?').run(rotatedToken, userId);
+    }
+    return true;
+  });
 }

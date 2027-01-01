@@ -11,7 +11,7 @@ import type {
   OneShotWinItem,
   UserRole,
 } from '@my-ai-life/shared';
-import { getDb, nowCnStr, parseJsonSafe } from '../db/sqlite.ts';
+import { getDb, HttpError, nowCnStr, parseJsonSafe, runInSavepoint } from '../db/sqlite.ts';
 import { redactSensitiveText } from '../utils/privacy.ts';
 import {
   computeUserPeriodSourceHash,
@@ -235,7 +235,7 @@ export function getInsightsEvidencePack(params: {
     .prepare('SELECT id, username, display_name FROM users WHERE id = ?')
     .get(targetId) as { id: string; username: string; display_name: string } | undefined;
   if (!userRow) {
-    throw new Error(`找不到用户: ${targetId}`);
+    throw new HttpError(404, `找不到用户: ${targetId}`);
   }
 
   const { sourceHash } = computeUserPeriodSourceHash(targetId, startTs, endTs);
@@ -304,12 +304,13 @@ export function getInsightsEvidencePack(params: {
       bloatedSessions += 1;
       const first = sTurns[0];
       if (String(first.mode || 'direct') === 'direct' || String(first.mode || '') === 'single') {
+        const safeFirstTitle = redactSensitiveText(String(first.title || '').slice(0, 60)).text;
         routingAnomalies.push({
           kind: 'bloated_single_session',
           repo: String(first.repo || 'general'),
           refId: String(first.id),
           time: String(first.time || ''),
-          detail: `单会话连续进行 ${sTurns.length} 轮未切分新会话或拆分子 Agent，易造成上下文膨胀与注意力退化（首轮：${String(first.title || '').slice(0, 60)}）`,
+          detail: `单会话连续进行 ${sTurns.length} 轮未切分新会话或拆分子 Agent，易造成上下文膨胀与注意力退化（首轮：${safeFirstTitle}）`,
         });
       }
     }
@@ -385,7 +386,7 @@ export function getInsightsEvidencePack(params: {
           durationSec: dur,
           toolCalls: tools,
           workType: String(t.work_type || '功能实现'),
-          title: String(t.title || ''),
+          title: redactSensitiveText(String(t.title || '')).text,
           prompt: redactSensitiveText(String(t.prompt || '').slice(0, 3200)).text,
           outcomePreview: redactSensitiveText(String(t.output || '').slice(0, 1200)).text,
         });
@@ -395,12 +396,13 @@ export function getInsightsEvidencePack(params: {
 
   for (const o of orcas) {
     if (o.verdict === 'codex_direct' || Number(o.duration_min || 0) <= 18) {
+      const safeOrcaTitle = redactSensitiveText(String(o.title || '')).text;
       routingAnomalies.push({
         kind: 'orca_too_short',
         repo: o.repo,
         refId: o.id,
         time: o.time,
-        detail: `跨 Harness 派单「${o.title}」仅耗时 ${o.duration_min} 分钟，建议主 Agent 直接修改以节省派单上下文同步开销`,
+        detail: `跨 Harness 派单「${safeOrcaTitle}」仅耗时 ${o.duration_min} 分钟，建议主 Agent 直接修改以节省派单上下文同步开销`,
       });
     }
   }
@@ -505,7 +507,7 @@ export function submitInsightsReport(params: {
   const raw = params.payload || {};
   const periodType = normalizePeriodType(String(raw.periodType ?? raw.period_type ?? 'week'));
   const periodKey = String(raw.periodKey ?? raw.period_key ?? '').trim();
-  if (!periodKey) throw new Error('请提供 periodKey');
+  if (!periodKey) throw new HttpError(400, '请提供 periodKey');
   const [startDate, endDate] = resolvePeriodDateRange(periodType, periodKey);
 
   const targetUserId = String(raw.userId ?? raw.user_id ?? params.requesterId).trim() || params.requesterId;
@@ -551,10 +553,54 @@ export function submitInsightsReport(params: {
     }
   }
 
+  // Pre-validate & sanitize non-empty title cards BEFORE touching DB so blank-title payloads never wipe adopted/dismissed cards
+  const preparedCards = cardsInput
+    .map((c, idx) => {
+      const rawCat = String(c.category || 'prompt_rewrite') as InsightCategory;
+      const category: InsightCategory = VALID_CATEGORIES.includes(rawCat) ? rawCat : 'prompt_rewrite';
+      const rawSev = String(c.severity || 'medium') as InsightSeverity;
+      const severity: InsightSeverity = VALID_SEVERITIES.includes(rawSev) ? rawSev : 'medium';
+      const title = redactSensitiveText(String(c.title || '').trim()).text;
+      if (!title) return null;
+      const summary = redactSensitiveText(String(c.summary || '').trim()).text;
+      const repo = String(c.repo || 'general').trim() || 'general';
+      const anchorTurnId = String(c.anchorTurnId ?? c.anchor_turn_id ?? '').trim();
+      const originalPrompt = redactSensitiveText(String(c.originalPrompt ?? c.original_prompt ?? '')).text;
+      const suggestedPrompt = redactSensitiveText(String(c.suggestedPrompt ?? c.suggested_prompt ?? '')).text;
+      const ruleSnippet = redactSensitiveText(String(c.ruleSnippet ?? c.rule_snippet ?? '')).text;
+      const actions = Array.isArray(c.actions)
+        ? c.actions.map((a) => redactSensitiveText(String(a || '').trim()).text).filter(Boolean)
+        : [];
+      const preservedStatus = prevStatusBySig.get(`${anchorTurnId}::${title}`) || 'open';
+      const id = `ins_${crypto
+        .createHash('sha1')
+        .update(`${targetUserId}:${periodType}:${periodKey}:${idx}:${anchorTurnId}:${title}`)
+        .digest('hex')
+        .slice(0, 16)}`;
+      return {
+        id,
+        category,
+        severity,
+        title,
+        summary,
+        repo,
+        anchorTurnId,
+        originalPrompt,
+        suggestedPrompt,
+        ruleSnippet,
+        actions,
+        preservedStatus,
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+
   let upsertedCards = 0;
-  db.exec('BEGIN TRANSACTION;');
-  try {
-    if (cardsInput.length > 0) {
+  let createdDrafts = 0;
+  let arenaUpdated = false;
+
+  // Execute cards, draft prompt cases, and admin Arena updates atomically in one unified transaction
+  runInSavepoint(db, 'submit_insights_report', () => {
+    if (preparedCards.length > 0) {
       db.prepare('DELETE FROM ai_insight_cards WHERE owner_user_id = ? AND period_type = ? AND period_key = ?').run(
         targetUserId,
         periodType,
@@ -569,124 +615,92 @@ export function submitInsightsReport(params: {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
 
-      cardsInput.forEach((c, idx) => {
-        const rawCat = String(c.category || 'prompt_rewrite') as InsightCategory;
-        const category: InsightCategory = VALID_CATEGORIES.includes(rawCat) ? rawCat : 'prompt_rewrite';
-        const rawSev = String(c.severity || 'medium') as InsightSeverity;
-        const severity: InsightSeverity = VALID_SEVERITIES.includes(rawSev) ? rawSev : 'medium';
-
-        const title = redactSensitiveText(String(c.title || '').trim()).text;
-        if (!title) return;
-        const summary = redactSensitiveText(String(c.summary || '').trim()).text;
-        const repo = String(c.repo || 'general').trim() || 'general';
-        const anchorTurnId = String(c.anchorTurnId ?? c.anchor_turn_id ?? '').trim();
-        const originalPrompt = redactSensitiveText(String(c.originalPrompt ?? c.original_prompt ?? '')).text;
-        const suggestedPrompt = redactSensitiveText(String(c.suggestedPrompt ?? c.suggested_prompt ?? '')).text;
-        const ruleSnippet = redactSensitiveText(String(c.ruleSnippet ?? c.rule_snippet ?? '')).text;
-        const actions = Array.isArray(c.actions)
-          ? c.actions.map((a) => redactSensitiveText(String(a || '').trim()).text).filter(Boolean)
-          : [];
-
-        const preservedStatus = prevStatusBySig.get(`${anchorTurnId}::${title}`) || 'open';
-        const id = `ins_${crypto
-          .createHash('sha1')
-          .update(`${targetUserId}:${periodType}:${periodKey}:${idx}:${anchorTurnId}:${title}`)
-          .digest('hex')
-          .slice(0, 16)}`;
-
+      for (const card of preparedCards) {
         insCard.run(
-          id,
+          card.id,
           targetUserId,
           periodType,
           periodKey,
           ruleVersion,
           sourceHash,
-          category,
-          severity,
-          title,
-          summary,
-          repo,
-          anchorTurnId,
-          originalPrompt,
-          suggestedPrompt,
-          ruleSnippet,
-          JSON.stringify(actions),
-          preservedStatus,
+          card.category,
+          card.severity,
+          card.title,
+          card.summary,
+          card.repo,
+          card.anchorTurnId,
+          card.originalPrompt,
+          card.suggestedPrompt,
+          card.ruleSnippet,
+          JSON.stringify(card.actions),
+          card.preservedStatus,
           ts,
           ts,
         );
         upsertedCards += 1;
+      }
+    }
+
+    // Insert auto-curated Draft Prompt Cases (never overwriting already-active locked cases)
+    for (const d of draftsInput) {
+      const title = String(d.title || '').trim();
+      const originalPrompt = String(d.originalPrompt ?? d.original_prompt ?? '').trim();
+      if (!title || !originalPrompt) continue;
+      const anchorId = String(d.anchorId ?? d.anchor_id ?? '').trim();
+      if (anchorId) {
+        const existingActive = db
+          .prepare("SELECT id FROM prompt_cases WHERE owner_user_id = ? AND anchor_id = ? AND status = 'active'")
+          .get(targetUserId, anchorId);
+        if (existingActive) continue;
+      }
+      createOrUpdatePromptCase(targetUserId, {
+        tag: d.tag ? String(d.tag) : undefined,
+        tags: Array.isArray(d.tags) ? d.tags.map(String) : undefined,
+        repo: d.repo ? String(d.repo) : 'general',
+        isoWeek: d.isoWeek ? String(d.isoWeek) : periodType === 'week' ? periodKey : '',
+        anchorId,
+        time: d.time ? String(d.time) : ts.slice(0, 16),
+        title,
+        summary: d.summary ? String(d.summary) : title,
+        highlights: Array.isArray(d.highlights) ? d.highlights.map(String) : [],
+        originalPrompt,
+        corrections: Array.isArray(d.corrections)
+          ? (d.corrections as { time: string; text: string }[])
+          : [],
+        outcome: d.outcome ? String(d.outcome) : '',
+        improvedPrompt: d.improvedPrompt ? String(d.improvedPrompt) : '',
+        curatedBatch: 'ai-coach-draft',
+        status: 'draft',
       });
+      createdDrafts += 1;
     }
-    db.exec('COMMIT;');
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
-  }
 
-  // Insert auto-curated Draft Prompt Cases (never overwriting already-active locked cases)
-  let createdDrafts = 0;
-  for (const d of draftsInput) {
-    const title = String(d.title || '').trim();
-    const originalPrompt = String(d.originalPrompt ?? d.original_prompt ?? '').trim();
-    if (!title || !originalPrompt) continue;
-    const anchorId = String(d.anchorId ?? d.anchor_id ?? '').trim();
-    if (anchorId) {
-      const existingActive = db
-        .prepare("SELECT id FROM prompt_cases WHERE owner_user_id = ? AND anchor_id = ? AND status = 'active'")
-        .get(targetUserId, anchorId);
-      if (existingActive) continue;
-    }
-    createOrUpdatePromptCase(targetUserId, {
-      tag: d.tag ? String(d.tag) : undefined,
-      tags: Array.isArray(d.tags) ? d.tags.map(String) : undefined,
-      repo: d.repo ? String(d.repo) : 'general',
-      isoWeek: d.isoWeek ? String(d.isoWeek) : periodType === 'week' ? periodKey : '',
-      anchorId,
-      time: d.time ? String(d.time) : ts.slice(0, 16),
-      title,
-      summary: d.summary ? String(d.summary) : title,
-      highlights: Array.isArray(d.highlights) ? d.highlights.map(String) : [],
-      originalPrompt,
-      corrections: Array.isArray(d.corrections)
-        ? (d.corrections as { time: string; text: string }[])
-        : [],
-      outcome: d.outcome ? String(d.outcome) : '',
-      improvedPrompt: d.improvedPrompt ? String(d.improvedPrompt) : '',
-      curatedBatch: 'ai-coach-draft',
-      status: 'draft',
-    });
-    createdDrafts += 1;
-  }
-
-  // Optional Arena report update:
-  // - Admin can submit full public leaderboard + private coaching + period summary;
-  // - Self member can still store their own coaching summary only if admin hasn't locked an official Arena score, or admin runs team Arena.
-  let arenaUpdated = false;
-  if ((arenaReport || periodSummary) && params.requesterRole === 'admin') {
-    const reportsPayload = arenaReport
-      ? [
-          {
-            ...arenaReport,
+    // Optional Arena report & period summary update: strictly restricted to admin callers
+    if ((arenaReport || periodSummary) && params.requesterRole === 'admin') {
+      const reportsPayload = arenaReport
+        ? [
+            {
+              ...arenaReport,
+              periodType,
+              periodKey,
+              userId: targetUserId,
+              ruleVersion,
+              sourceHash,
+            },
+          ]
+        : [];
+      const sumPayload = periodSummary
+        ? {
+            ...periodSummary,
             periodType,
             periodKey,
-            userId: targetUserId,
             ruleVersion,
-            sourceHash,
-          },
-        ]
-      : [];
-    const sumPayload = periodSummary
-      ? {
-          ...periodSummary,
-          periodType,
-          periodKey,
-          ruleVersion,
-        }
-      : null;
-    upsertArenaReports({ reports: reportsPayload, periodSummary: sumPayload });
-    arenaUpdated = true;
-  }
+          }
+        : null;
+      upsertArenaReports({ reports: reportsPayload, periodSummary: sumPayload });
+      arenaUpdated = true;
+    }
+  });
 
   return {
     ok: true,
@@ -753,14 +767,14 @@ export function updateInsightCardStatus(
   status: InsightCardStatus,
 ): AiInsightCardItem {
   if (!VALID_CARD_STATUSES.includes(status)) {
-    throw new Error('无效的卡片状态');
+    throw new HttpError(400, '无效的卡片状态');
   }
   const db = getDb();
   const row = db
     .prepare('SELECT * FROM ai_insight_cards WHERE id = ? AND owner_user_id = ?')
     .get(cardId, requesterId) as Record<string, unknown> | undefined;
   if (!row) {
-    throw new Error('无权修改或找不到该诊疗卡片');
+    throw new HttpError(403, '无权修改或找不到该诊疗卡片');
   }
   const ts = nowCnStr();
   db.prepare('UPDATE ai_insight_cards SET status = ?, updated_at = ? WHERE id = ?').run(status, ts, cardId);

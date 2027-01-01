@@ -1,9 +1,17 @@
-import type { OverviewResponse, ProjectMeta, SyncRunRecord, WeekMeta } from '@my-ai-life/shared';
+import type { OverviewResponse, ProjectMeta, SyncRunRecord, UserRole, WeekMeta } from '@my-ai-life/shared';
 import { getDb } from '../db/sqlite.ts';
 import { listViewableOwners } from './share.service.ts';
 
-export function getOverview(viewerUserId: string, ownerUserId: string): OverviewResponse {
+export function getOverview(viewerUserId: string, ownerUserId: string, viewerRole?: UserRole): OverviewResponse {
   const db = getDb();
+  const isSelf = viewerUserId === ownerUserId;
+  const resolvedRole: UserRole =
+    viewerRole ??
+    (((db.prepare('SELECT role FROM users WHERE id = ?').get(viewerUserId) as { role?: string } | undefined)?.role ===
+    'admin'
+      ? 'admin'
+      : 'member') as UserRole);
+  const isAdmin = resolvedRole === 'admin';
 
   const ownerRow = db.prepare('SELECT id, username, display_name FROM users WHERE id = ?').get(ownerUserId) as
     | { id: string; username: string; display_name: string }
@@ -133,24 +141,24 @@ export function getOverview(viewerUserId: string, ownerUserId: string): Overview
           .get(ownerUserId) as { c: number }
       ).c,
     ) || 0;
-  const draftPromptTotal =
-    viewerUserId === ownerUserId
-      ? Number(
-          (
-            db
-              .prepare("SELECT COUNT(*) as c FROM prompt_cases WHERE owner_user_id = ? AND status = 'draft'")
-              .get(ownerUserId) as { c: number }
-          ).c,
-        ) || 0
-      : 0;
-  const canceledPromptTotal =
-    Number(
-      (
-        db
-          .prepare("SELECT COUNT(*) as c FROM prompt_cases WHERE owner_user_id = ? AND status = 'canceled'")
-          .get(ownerUserId) as { c: number }
-      ).c,
-    ) || 0;
+  const draftPromptTotal = isSelf
+    ? Number(
+        (
+          db
+            .prepare("SELECT COUNT(*) as c FROM prompt_cases WHERE owner_user_id = ? AND status = 'draft'")
+            .get(ownerUserId) as { c: number }
+        ).c,
+      ) || 0
+    : 0;
+  const canceledPromptTotal = isSelf
+    ? Number(
+        (
+          db
+            .prepare("SELECT COUNT(*) as c FROM prompt_cases WHERE owner_user_id = ? AND status = 'canceled'")
+            .get(ownerUserId) as { c: number }
+        ).c,
+      ) || 0
+    : 0;
   const teamHallTotal =
     Number(
       (
@@ -159,16 +167,18 @@ export function getOverview(viewerUserId: string, ownerUserId: string): Overview
           .get() as { c: number }
       ).c,
     ) || 0;
-  const pendingHallTotal =
-    Number(
-      (
-        db
-          .prepare("SELECT COUNT(*) as c FROM prompt_cases WHERE COALESCE(status, 'active') = 'active' AND hall_status = 'pending'")
-          .get() as { c: number }
-      ).c,
-    ) || 0;
-  const pendingUsersTotal =
-    Number((db.prepare("SELECT COUNT(*) as c FROM users WHERE status = 'pending'").get() as { c: number }).c) || 0;
+  const pendingHallTotal = isAdmin
+    ? Number(
+        (
+          db
+            .prepare("SELECT COUNT(*) as c FROM prompt_cases WHERE COALESCE(status, 'active') = 'active' AND hall_status = 'pending'")
+            .get() as { c: number }
+        ).c,
+      ) || 0
+    : 0;
+  const pendingUsersTotal = isAdmin
+    ? Number((db.prepare("SELECT COUNT(*) as c FROM users WHERE status = 'pending'").get() as { c: number }).c) || 0
+    : 0;
   const wechatTotal =
     Number((db.prepare('SELECT COUNT(*) as c FROM wechat_milestones WHERE owner_user_id = ?').get(ownerUserId) as { c: number }).c) || 0;
   const orcaTotal =
@@ -188,23 +198,25 @@ export function getOverview(viewerUserId: string, ownerUserId: string): Overview
     .prepare("SELECT created_at FROM upload_logs WHERE user_id = ? AND status = 'completed' ORDER BY id DESC LIMIT 1")
     .get(ownerUserId) as { created_at?: string } | undefined;
 
-  const recentSyncRuns = (
-    db
-      .prepare('SELECT * FROM sync_runs WHERE owner_user_id = ? ORDER BY id DESC LIMIT 6')
-      .all(ownerUserId) as Record<string, unknown>[]
-  ).map<SyncRunRecord>((r) => ({
-    id: Number(r.id),
-    mode: String(r.mode || 'incremental'),
-    status: (r.status as SyncRunRecord['status']) || 'completed',
-    startedAt: String(r.started_at || ''),
-    finishedAt: r.finished_at ? String(r.finished_at) : null,
-    durationSec: r.duration_sec != null ? Number(r.duration_sec) : null,
-    addedTurns: Number(r.added_turns || 0),
-    updatedTurns: Number(r.updated_turns || 0),
-    addedOrca: Number(r.added_orca || 0),
-    sealedWeeksSkipped: Number(r.sealed_weeks_skipped || 0),
-    message: String(r.message || ''),
-  }));
+  const recentSyncRuns: SyncRunRecord[] = isSelf
+    ? (
+        db
+          .prepare('SELECT * FROM sync_runs WHERE owner_user_id = ? ORDER BY id DESC LIMIT 6')
+          .all(ownerUserId) as Record<string, unknown>[]
+      ).map<SyncRunRecord>((r) => ({
+        id: Number(r.id),
+        mode: String(r.mode || 'incremental'),
+        status: (r.status as SyncRunRecord['status']) || 'completed',
+        startedAt: String(r.started_at || ''),
+        finishedAt: r.finished_at ? String(r.finished_at) : null,
+        durationSec: r.duration_sec != null ? Number(r.duration_sec) : null,
+        addedTurns: Number(r.added_turns || 0),
+        updatedTurns: Number(r.updated_turns || 0),
+        addedOrca: Number(r.added_orca || 0),
+        sealedWeeksSkipped: Number(r.sealed_weeks_skipped || 0),
+        message: String(r.message || ''),
+      }))
+    : [];
 
   const rangeRow = db
     .prepare('SELECT MIN(substr(time,1,10)) as dmin, MAX(substr(time,1,10)) as dmax FROM timeline_turns WHERE owner_user_id = ?')

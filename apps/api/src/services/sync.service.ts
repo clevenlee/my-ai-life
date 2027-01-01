@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { SyncRunRecord } from '@my-ai-life/shared';
-import { DEFAULT_ADMIN_ID, ROOT_DIR, getDb, nowCnStr } from '../db/sqlite.ts';
+import { getAppConfig } from '../config/env.ts';
+import { ROOT_DIR, getDb, nowCnStr } from '../db/sqlite.ts';
 import { redactSensitiveText } from '../utils/privacy.ts';
 import { pushIncrementalIngest, type IngestPushPayload } from './ingest.service.ts';
 
@@ -14,6 +16,8 @@ interface SyncLiveState {
   lastResult: Record<string, unknown> | null;
 }
 
+const DEFAULT_SYNC_TIMEOUT_MS = 5 * 60 * 1000;
+
 const state: SyncLiveState = {
   running: false,
   mode: 'incremental',
@@ -23,7 +27,7 @@ const state: SyncLiveState = {
 
 function ensureSeedDataForAdmin(): void {
   const db = getDb();
-  const ownerId = DEFAULT_ADMIN_ID;
+  const ownerId = getAppConfig().defaultAdminId;
   const ts = nowCnStr();
 
   const seedPromptsPath = path.join(ROOT_DIR, 'data', 'seeds', 'curated-prompts.json');
@@ -58,8 +62,8 @@ function ensureSeedDataForAdmin(): void {
           idx + 1,
         );
       });
-    } catch {
-      // ignore malformed seed file
+    } catch (err) {
+      console.warn('[sync] skipped malformed curated-prompts seed file:', err);
     }
   }
 
@@ -88,8 +92,8 @@ function ensureSeedDataForAdmin(): void {
           ts,
         );
       }
-    } catch {
-      // ignore malformed seed file
+    } catch (err) {
+      console.warn('[sync] skipped malformed wechat-milestones seed file:', err);
     }
   }
 }
@@ -121,11 +125,19 @@ export function getSyncStatus(): { live: SyncLiveState; history: SyncRunRecord[]
   return { live: { ...state }, history };
 }
 
+function cleanupTempFile(filePath: string): void {
+  try {
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+  } catch (err) {
+    console.warn(`[sync] failed to remove temp dump file (${filePath}):`, err);
+  }
+}
+
 /**
  * Unified Node.js local telemetry sync using `packages/sync-agent/sync-agent.mjs`
  * (zero Python dependency, 100% shared multi-harness parser & privacy redaction engine).
  */
-export function triggerSync(options?: { rebuild?: boolean }): Promise<Record<string, unknown>> {
+export function triggerSync(options?: { rebuild?: boolean; timeoutMs?: number }): Promise<Record<string, unknown>> {
   if (state.running) {
     return Promise.resolve({
       status: 'running',
@@ -133,7 +145,13 @@ export function triggerSync(options?: { rebuild?: boolean }): Promise<Record<str
     });
   }
 
+  const adminId = getAppConfig().defaultAdminId;
   const rebuild = Boolean(options?.rebuild);
+  const envTimeout = Number(process.env.MY_AI_LIFE_SYNC_TIMEOUT_MS || DEFAULT_SYNC_TIMEOUT_MS);
+  const timeoutMs = Math.max(
+    1000,
+    Number.isFinite(options?.timeoutMs) ? Number(options?.timeoutMs) : Number.isFinite(envTimeout) ? envTimeout : DEFAULT_SYNC_TIMEOUT_MS,
+  );
   const t0 = Date.now();
   const startedCn = nowCnStr();
   state.running = true;
@@ -147,10 +165,30 @@ export function triggerSync(options?: { rebuild?: boolean }): Promise<Record<str
     .prepare(
       "INSERT INTO sync_runs(owner_user_id, mode, status, started_at, message) VALUES (?, ?, 'running', ?, '正在通过统一 Node 采集内核直采本机数据...')",
     )
-    .run(DEFAULT_ADMIN_ID, state.mode, startedCn);
+    .run(adminId, state.mode, startedCn);
   const runId = Number(runRow.lastInsertRowid);
 
-  const tmpDumpFile = path.join(os.tmpdir(), `mal-local-sync-${process.pid}-${Date.now()}.json`);
+  const tmpDumpFile = path.join(
+    os.tmpdir(),
+    `mal-local-sync-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.json`,
+  );
+  // Pre-create dump file with strict owner-only 0o600 permissions
+  try {
+    const fd = fs.openSync(tmpDumpFile, 'wx', 0o600);
+    fs.closeSync(fd);
+  } catch (err) {
+    state.running = false;
+    const errMsg = `无法创建私有临时同步文件：${err instanceof Error ? err.message : String(err)}`;
+    db.prepare("UPDATE sync_runs SET status = 'failed', finished_at = ?, message = ? WHERE id = ?").run(
+      nowCnStr(),
+      errMsg,
+      runId,
+    );
+    const failObj = { status: 'failed', message: errMsg };
+    state.lastResult = failObj;
+    return Promise.resolve(failObj);
+  }
+
   const agentScript = path.join(ROOT_DIR, 'packages', 'sync-agent', 'sync-agent.mjs');
   const args = [
     agentScript,
@@ -165,14 +203,86 @@ export function triggerSync(options?: { rebuild?: boolean }): Promise<Record<str
   else args.push('--force'); // scan local files cleanly; pushIncrementalIngest enforces DB watermarks & sealed weeks!
 
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, args, { cwd: ROOT_DIR, env: process.env });
+    let settled = false;
+    let killTimer: NodeJS.Timeout | null = null;
+    // Ignore stdout to prevent pipe buffer backpressure deadlock; capture only stderr for diagnostics
+    const child = spawn(process.execPath, args, {
+      cwd: ROOT_DIR,
+      env: process.env,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
     let stderr = '';
-    child.stderr.on('data', (d) => {
-      stderr += d.toString();
+    child.stderr?.on('data', (d) => {
+      if (stderr.length < 32768) {
+        stderr += d.toString();
+      }
+    });
+
+    const clearKillTimer = () => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+    };
+
+    const finish = (resObj: Record<string, unknown>, deferTempCleanup = false) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      state.running = false;
+      state.lastResult = resObj;
+      if (!deferTempCleanup) {
+        cleanupTempFile(tmpDumpFile);
+      }
+      resolve(resObj);
+    };
+
+    const failRun = (errMsg: string, deferTempCleanup = false) => {
+      const finishedCn = nowCnStr();
+      const durSec = Math.round(((Date.now() - t0) / 1000) * 100) / 100;
+      try {
+        db.prepare("UPDATE sync_runs SET status = 'failed', finished_at = ?, duration_sec = ?, message = ? WHERE id = ?").run(
+          finishedCn,
+          durSec,
+          errMsg,
+          runId,
+        );
+      } catch (dbErr) {
+        console.warn('[sync] failed to update failed sync_runs record:', dbErr);
+      }
+      finish({ status: 'failed', message: errMsg }, deferTempCleanup);
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      if (settled) return;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // process may already have exited
+      }
+      // Keep SIGKILL fallback timer alive until child actually exits (do NOT clear it inside finish())
+      killTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }, 3000);
+      killTimer.unref();
+      failRun(`采集子进程超时（超过 ${Math.round(timeoutMs / 1000)} 秒）已自动终止`, true);
+    }, timeoutMs);
+    timeoutTimer.unref();
+
+    child.on('exit', () => {
+      clearKillTimer();
     });
 
     child.on('close', (code) => {
-      state.running = false;
+      clearKillTimer();
+      if (settled) {
+        cleanupTempFile(tmpDumpFile);
+        return;
+      }
       const finishedCn = nowCnStr();
       const durSec = Math.round(((Date.now() - t0) / 1000) * 100) / 100;
 
@@ -180,14 +290,18 @@ export function triggerSync(options?: { rebuild?: boolean }): Promise<Record<str
         if (code !== 0 || !fs.existsSync(tmpDumpFile)) {
           throw new Error(stderr.trim() || `采集进程退出码 ${code}`);
         }
-        const payload = JSON.parse(fs.readFileSync(tmpDumpFile, 'utf8')) as IngestPushPayload;
+        const rawText = fs.readFileSync(tmpDumpFile, 'utf8').trim();
+        if (!rawText) {
+          throw new Error(stderr.trim() || '采集输出为空');
+        }
+        const payload = JSON.parse(rawText) as IngestPushPayload;
         payload.mode = rebuild ? 'rebuild' : 'incremental';
         // Avoid machine fingerprint mismatch if admin also uses another physical laptop on default-machine
         delete payload.machineFingerprint;
 
         const adminRow = db
           .prepare('SELECT ingest_token FROM users WHERE id = ?')
-          .get(DEFAULT_ADMIN_ID) as { ingest_token?: string } | undefined;
+          .get(adminId) as { ingest_token?: string } | undefined;
         if (!adminRow?.ingest_token) {
           throw new Error('未找到默认管理员账号的 Ingest Token');
         }
@@ -216,7 +330,7 @@ export function triggerSync(options?: { rebuild?: boolean }): Promise<Record<str
           ).run(k, v, finishedCn);
         }
 
-        const resObj = {
+        finish({
           status: 'completed',
           mode: state.mode,
           finishedAt: finishedCn,
@@ -226,40 +340,20 @@ export function triggerSync(options?: { rebuild?: boolean }): Promise<Record<str
           addedOrca,
           sealedWeeksSkipped: sealedSkipped,
           message: msg,
-        };
-        state.lastResult = resObj;
-        resolve(resObj);
+        });
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
-        db.prepare("UPDATE sync_runs SET status = 'failed', finished_at = ?, duration_sec = ?, message = ? WHERE id = ?").run(
-          finishedCn,
-          durSec,
-          errMsg,
-          runId,
-        );
-        const failObj = { status: 'failed', message: errMsg };
-        state.lastResult = failObj;
-        resolve(failObj);
-      } finally {
-        try {
-          if (fs.existsSync(tmpDumpFile)) fs.unlinkSync(tmpDumpFile);
-        } catch {
-          // ignore
-        }
+        failRun(errMsg);
       }
     });
 
     child.on('error', (err) => {
-      state.running = false;
-      const errMsg = `无法启动 Node 采集内核：${err.message}`;
-      db.prepare("UPDATE sync_runs SET status = 'failed', finished_at = ?, message = ? WHERE id = ?").run(
-        nowCnStr(),
-        errMsg,
-        runId,
-      );
-      const res = { status: 'failed', message: errMsg };
-      state.lastResult = res;
-      resolve(res);
+      clearKillTimer();
+      if (settled) {
+        cleanupTempFile(tmpDumpFile);
+        return;
+      }
+      failRun(`无法启动 Node 采集内核：${err.message}`);
     });
   });
 }

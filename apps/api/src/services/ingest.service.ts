@@ -1,4 +1,5 @@
-import { getDb, nowCnStr } from '../db/sqlite.ts';
+import crypto from 'node:crypto';
+import { getDb, HttpError, nowCnStr } from '../db/sqlite.ts';
 import type { UserRole } from '@my-ai-life/shared';
 import { redactSensitiveText } from '../utils/privacy.ts';
 import { mergeDeviceEfficiencySnapshots } from './efficiency.service.ts';
@@ -110,6 +111,42 @@ interface ResolvedDeviceAuth {
   boundOsUser: string | null;
 }
 
+/**
+ * Read-only token validation with zero DB writes (used before reading large 64MB request bodies).
+ */
+export function validateIngestTokenReadOnly(token: string): void {
+  const clean = (token || '').trim();
+  if (!clean) throw new HttpError(401, '缺少授权 Token');
+  const db = getDb();
+
+  const devRow = db
+    .prepare(
+      `SELECT 1 as ok
+       FROM user_ingest_devices d
+       JOIN users u ON u.id = d.user_id
+       WHERE d.ingest_token = ? AND d.status = 'active' AND u.status = 'active'`,
+    )
+    .get(clean) as { ok?: number } | undefined;
+  if (devRow?.ok) return;
+
+  const userRow = db
+    .prepare("SELECT 1 as ok FROM users WHERE ingest_token = ? AND status = 'active'")
+    .get(clean) as { ok?: number } | undefined;
+  if (userRow?.ok) return;
+
+  throw new HttpError(401, '授权 Token 无效、已重置或账号未激活');
+}
+
+function buildCrossSourceKey(agent: string, repo: string, time: string, prompt: string): string | null {
+  const normPrompt = String(prompt || '').trim();
+  if (normPrompt.length < 8) return null;
+  const promptHash = crypto.createHash('sha256').update(normPrompt).digest('hex');
+  const normAgent = String(agent || 'codex').trim().toLowerCase();
+  const normRepo = (String(repo || 'unknown').trim() || 'unknown').toLowerCase();
+  const minuteBucket = String(time || '').slice(0, 16);
+  return `${normAgent}\0${normRepo}\0${minuteBucket}\0${promptHash}`;
+}
+
 export function resolveUserByIngestToken(token: string): {
   id: string;
   username: string;
@@ -127,7 +164,7 @@ export function resolveUserByIngestToken(token: string): {
 
 function resolveDeviceByToken(token: string): ResolvedDeviceAuth {
   const clean = (token || '').trim();
-  if (!clean) throw new Error('缺少授权 Token');
+  if (!clean) throw new HttpError(401, '缺少授权 Token');
   const db = getDb();
 
   // 1. Primary lookup in multi-machine `user_ingest_devices`
@@ -162,7 +199,7 @@ function resolveDeviceByToken(token: string): ResolvedDeviceAuth {
     .get(clean) as { id: string; username: string; display_name: string; role: string } | undefined;
 
   if (!userRow) {
-    throw new Error('授权 Token 无效、已重置或账号未激活');
+    throw new HttpError(401, '授权 Token 无效、已重置或账号未激活');
   }
 
   const defDevId = `dev_${userRow.id.replace(/^usr_/, '')}_def`;
@@ -172,17 +209,27 @@ function resolveDeviceByToken(token: string): ResolvedDeviceAuth {
     ) VALUES (?, ?, 'default-machine', '默认主设备', ?, 'active', ?)`,
   ).run(defDevId, userRow.id, clean, nowCnStr());
 
+  // Always re-SELECT the default device row so an existing bound_fingerprint is NEVER bypassed
+  const existingDef = db
+    .prepare(
+      `SELECT id, machine_code, bound_fingerprint, bound_hostname, bound_platform, bound_os_user
+       FROM user_ingest_devices
+       WHERE id = ? OR (user_id = ? AND machine_code = 'default-machine')
+       LIMIT 1`,
+    )
+    .get(defDevId, userRow.id) as Record<string, unknown> | undefined;
+
   return {
     userId: userRow.id,
     username: userRow.username,
     displayName: userRow.display_name || userRow.username,
     role: (userRow.role === 'admin' ? 'admin' : 'member') as UserRole,
-    deviceId: defDevId,
-    machineCode: 'default-machine',
-    boundFingerprint: null,
-    boundHostname: null,
-    boundPlatform: null,
-    boundOsUser: null,
+    deviceId: existingDef ? String(existingDef.id) : defDevId,
+    machineCode: existingDef ? String(existingDef.machine_code || 'default-machine') : 'default-machine',
+    boundFingerprint: existingDef?.bound_fingerprint ? String(existingDef.bound_fingerprint) : null,
+    boundHostname: existingDef?.bound_hostname ? String(existingDef.bound_hostname) : null,
+    boundPlatform: existingDef?.bound_platform ? String(existingDef.bound_platform) : null,
+    boundOsUser: existingDef?.bound_os_user ? String(existingDef.bound_os_user) : null,
   };
 }
 
@@ -211,17 +258,32 @@ function verifyOrBindMachine(auth: ResolvedDeviceAuth, meta: MachineIdentity): v
   if (!fp) return;
 
   if (!auth.boundFingerprint) {
-    // First-time binding of this device token to this physical machine
-    db.prepare(
-      `UPDATE user_ingest_devices
-       SET bound_fingerprint = ?, bound_hostname = ?, bound_platform = ?, bound_os_user = ?
-       WHERE id = ?`,
-    ).run(fp, meta.sourceHost || '', meta.platform || '', meta.osUser || '', auth.deviceId);
-    auth.boundFingerprint = fp;
-    auth.boundHostname = meta.sourceHost || '';
-    auth.boundPlatform = meta.platform || '';
-    auth.boundOsUser = meta.osUser || '';
-    return;
+    // Conditional first-time binding to prevent concurrent TOCTOU overwrite
+    const bindRes = db
+      .prepare(
+        `UPDATE user_ingest_devices
+         SET bound_fingerprint = ?, bound_hostname = ?, bound_platform = ?, bound_os_user = ?
+         WHERE id = ? AND (bound_fingerprint IS NULL OR bound_fingerprint = '')`,
+      )
+      .run(fp, meta.sourceHost || '', meta.platform || '', meta.osUser || '', auth.deviceId);
+    if (Number(bindRes.changes) > 0) {
+      auth.boundFingerprint = fp;
+      auth.boundHostname = meta.sourceHost || '';
+      auth.boundPlatform = meta.platform || '';
+      auth.boundOsUser = meta.osUser || '';
+      return;
+    }
+    // Re-read in case another request concurrently bound this device
+    const latest = db
+      .prepare('SELECT bound_fingerprint, bound_hostname, bound_platform, bound_os_user FROM user_ingest_devices WHERE id = ?')
+      .get(auth.deviceId) as Record<string, unknown> | undefined;
+    auth.boundFingerprint = latest?.bound_fingerprint ? String(latest.bound_fingerprint) : null;
+    auth.boundHostname = latest?.bound_hostname ? String(latest.bound_hostname) : null;
+    auth.boundPlatform = latest?.bound_platform ? String(latest.bound_platform) : null;
+    auth.boundOsUser = latest?.bound_os_user ? String(latest.bound_os_user) : null;
+    if (!auth.boundFingerprint || auth.boundFingerprint === fp) {
+      return;
+    }
   }
 
   if (auth.boundFingerprint !== fp) {
@@ -334,13 +396,28 @@ export function pushIncrementalIngest(
       (r) => r.id,
     ),
   );
+  const incomingTurns = payload.turns || [];
+  const incomingCrossBuckets = new Set<string>();
+  for (const t of incomingTurns) {
+    if (!t.id || !t.time) continue;
+    const normAgent = String(t.agent || 'codex').trim().toLowerCase();
+    const normRepo = (String(t.repo || 'unknown').trim() || 'unknown').toLowerCase();
+    incomingCrossBuckets.add(`${normAgent}\0${normRepo}\0${String(t.time).slice(0, 16)}`);
+  }
+
   const existingTurnSig = new Map<string, string>();
   const existingCrossSourceSig = new Map<string, string>();
   for (const r of db
-    .prepare('SELECT id, session_id, agent, time, prompt FROM timeline_turns WHERE owner_user_id = ?')
-    .all(auth.userId) as { id: string; session_id: string; agent: string; time: string; prompt: string }[]) {
+    .prepare('SELECT id, session_id, repo, agent, time, prompt FROM timeline_turns WHERE owner_user_id = ?')
+    .all(auth.userId) as { id: string; session_id: string; repo: string; agent: string; time: string; prompt: string }[]) {
     existingTurnSig.set(`${r.session_id}\0${r.time}\0${r.prompt}`, r.id);
-    existingCrossSourceSig.set(`${String(r.agent || '').toLowerCase()}\0${String(r.time || '').slice(0, 16)}\0${String(r.prompt || '').trim().slice(0, 300)}`, r.id);
+    if (incomingCrossBuckets.size > 0) {
+      const bucket = `${String(r.agent || 'codex').trim().toLowerCase()}\0${(String(r.repo || 'unknown').trim() || 'unknown').toLowerCase()}\0${String(r.time || '').slice(0, 16)}`;
+      if (incomingCrossBuckets.has(bucket)) {
+        const ck = buildCrossSourceKey(r.agent, r.repo, r.time, r.prompt);
+        if (ck) existingCrossSourceSig.set(ck, r.id);
+      }
+    }
   }
   const existingOrcaIds = new Set(
     (db.prepare('SELECT id FROM orca_dispatches WHERE owner_user_id = ?').all(auth.userId) as { id: string }[]).map(
@@ -385,8 +462,9 @@ export function pushIncrementalIngest(
          local_path = COALESCE(NULLIF(excluded.local_path, ''), projects.local_path)`,
     );
     for (const p of payload.projects || []) {
-      if (!p.id) continue;
-      upsertProj.run(auth.userId, p.id, p.label || p.id, p.local_path || '');
+      const pid = String(p.id || '').trim();
+      if (!pid) continue;
+      upsertProj.run(auth.userId, pid, (p.label || pid).trim() || pid, p.local_path || '');
     }
 
     const upsertTurn = db.prepare(
@@ -417,12 +495,16 @@ export function pushIncrementalIngest(
     );
 
     const seenRepos = new Set<string>();
+    const resolvedTurnIdMap = new Map<string, string>();
     for (const t of payload.turns || []) {
       if (!t.id || !t.time) continue;
       if (sealedWeeks.has(t.iso_week) && !rebuild) {
         skippedWeeks.add(t.iso_week);
         continue;
       }
+      // Normalize repo consistently BEFORE seenRepos & cross-source dedup
+      const repo = String(t.repo || 'unknown').trim() || 'unknown';
+      const agent = String(t.agent || 'codex').trim() || 'codex';
       // Server-side defense-in-depth secret & PII redaction
       const redPrompt = redactSensitiveText(t.prompt || '');
       const redOutput = redactSensitiveText(t.output || '');
@@ -436,17 +518,19 @@ export function pushIncrementalIngest(
 
       const scopedSessionId = `${auth.machineCode}:${t.session_id || ''}`;
       const sigKey = `${scopedSessionId}\0${t.time}\0${safePrompt}`;
-      const crossKey = `${String(t.agent || 'codex').toLowerCase()}\0${String(t.time || '').slice(0, 16)}\0${safePrompt.trim().slice(0, 300)}`;
-      const tid = existingTurnSig.get(sigKey) || existingCrossSourceSig.get(crossKey) || scopedId(t.id);
+      const crossKey = buildCrossSourceKey(agent, repo, t.time, safePrompt);
+      const tid = existingTurnSig.get(sigKey) || (crossKey ? existingCrossSourceSig.get(crossKey) : undefined) || scopedId(t.id);
       const isNew = !existingTurnIds.has(tid);
-      seenRepos.add(t.repo);
+      resolvedTurnIdMap.set(t.id, tid);
+      resolvedTurnIdMap.set(scopedId(t.id), tid);
+      seenRepos.add(repo);
       upsertTurn.run(
         tid,
         auth.userId,
         uploadLogId,
         scopedSessionId,
-        t.repo || 'unknown',
-        t.agent || 'codex',
+        repo,
+        agent,
         t.mode || 'direct',
         t.iso_week,
         t.time,
@@ -471,7 +555,7 @@ export function pushIncrementalIngest(
         addedTurns += 1;
         existingTurnIds.add(tid);
         existingTurnSig.set(sigKey, tid);
-        existingCrossSourceSig.set(crossKey, tid);
+        if (crossKey) existingCrossSourceSig.set(crossKey, tid);
       } else {
         updatedTurns += 1;
       }
@@ -503,19 +587,24 @@ export function pushIncrementalIngest(
         skippedWeeks.add(c.iso_week);
         continue;
       }
+      const orcaRepo = String(c.repo || 'unknown').trim() || 'unknown';
       const safeOrcaTitle = redactSensitiveText(c.title || '').text;
       const safeOrcaPrompt = redactSensitiveText(c.prompt || '').text;
       const safeOrcaOutput = redactSensitiveText(c.output || '').text;
       const orcaSigKey = c.run_id ? `${c.run_id}\0${c.time}\0${safeOrcaTitle}` : '';
       const cid = (orcaSigKey && existingOrcaSig.get(orcaSigKey)) || scopedId(c.id);
-      const pid = c.parent_turn_id ? scopedId(c.parent_turn_id) : null;
+      const pid = c.parent_turn_id
+        ? resolvedTurnIdMap.get(c.parent_turn_id) ||
+          resolvedTurnIdMap.get(scopedId(c.parent_turn_id)) ||
+          scopedId(c.parent_turn_id)
+        : null;
       const isNew = !existingOrcaIds.has(cid);
       upsertOrca.run(
         cid,
         auth.userId,
         uploadLogId,
         pid,
-        c.repo || 'unknown',
+        orcaRepo,
         c.run_id || '',
         c.iso_week,
         c.time,
@@ -643,13 +732,22 @@ export function pushIncrementalIngest(
       message: msg,
     };
   } catch (err) {
-    db.exec('ROLLBACK;');
+    try {
+      db.exec('ROLLBACK;');
+    } catch (rbErr) {
+      console.warn('[ingest] transaction rollback failed:', rbErr);
+    }
+    const durSec = Math.round(((Date.now() - t0) / 1000) * 100) / 100;
     const errMsg = err instanceof Error ? err.message : String(err);
-    db.prepare(
-      `INSERT INTO upload_logs(
-        user_id, device_id, machine_code, source_host, mode, status, duration_sec, message, created_at
-      ) VALUES (?, ?, ?, ?, ?, 'failed', 0, ?, ?)`,
-    ).run(auth.userId, auth.deviceId, auth.machineCode, sourceHost, rebuild ? 'rebuild' : 'incremental', errMsg, ts);
+    try {
+      db.prepare(
+        `INSERT INTO upload_logs(
+          user_id, device_id, machine_code, source_host, mode, status, duration_sec, message, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'failed', ?, ?, ?)`,
+      ).run(auth.userId, auth.deviceId, auth.machineCode, sourceHost, rebuild ? 'rebuild' : 'incremental', durSec, errMsg, ts);
+    } catch (logErr) {
+      console.warn('[ingest] failed to record failed upload_logs entry:', logErr);
+    }
     throw err;
   }
 }

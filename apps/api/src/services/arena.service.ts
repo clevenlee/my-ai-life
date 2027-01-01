@@ -17,7 +17,8 @@ import type {
   ArenaUserSourceDigest,
   UserRole,
 } from '@my-ai-life/shared';
-import { getDb, nowCnStr, parseJsonSafe } from '../db/sqlite.ts';
+import { getDb, HttpError, nowCnStr, parseJsonSafe, runInSavepoint } from '../db/sqlite.ts';
+import { redactSensitiveText } from '../utils/privacy.ts';
 
 const VALID_PERIOD_TYPES: ArenaPeriodType[] = ['day', 'week', 'month'];
 const VALID_TIERS: ArenaTier[] = ['S', 'A', 'B', 'C'];
@@ -27,7 +28,7 @@ export function normalizePeriodType(raw?: string | null): ArenaPeriodType {
   if (VALID_PERIOD_TYPES.includes(val as ArenaPeriodType)) {
     return val as ArenaPeriodType;
   }
-  throw new Error('无效的 period_type（仅支持 day / week / month）');
+  throw new HttpError(400, '无效的 period_type（仅支持 day / week / month）');
 }
 
 function monthEnd(ym: string): string {
@@ -38,14 +39,21 @@ function monthEnd(ym: string): string {
 
 function isoWeekRange(isoWeek: string): [string, string] {
   const m = isoWeek.match(/^(\d{4})-W(\d{2})$/);
-  if (!m) throw new Error(`无效的周标识: ${isoWeek}（应为 YYYY-Www）`);
+  if (!m) throw new HttpError(400, `无效的周标识: ${isoWeek}（应为 YYYY-Www）`);
   const year = Number(m[1]);
   const week = Number(m[2]);
+  if (week < 1 || week > 53) {
+    throw new HttpError(400, `无效的周标识: ${isoWeek}（周数须在 01~53 之间）`);
+  }
   // Jan 4 is always in ISO week 1
   const jan4 = new Date(Date.UTC(year, 0, 4));
   const jan4Dow = (jan4.getUTCDay() + 6) % 7; // Mon=0 .. Sun=6
   const week1Mon = new Date(jan4.getTime() - jan4Dow * 86400_000);
   const mon = new Date(week1Mon.getTime() + (week - 1) * 7 * 86400_000);
+  const thu = new Date(mon.getTime() + 3 * 86400_000);
+  if (thu.getUTCFullYear() !== year) {
+    throw new HttpError(400, `无效的周标识: ${isoWeek}（${year} 年不存在第 ${String(week).padStart(2, '0')} 周）`);
+  }
   const sun = new Date(mon.getTime() + 6 * 86400_000);
   return [mon.toISOString().slice(0, 10), sun.toISOString().slice(0, 10)];
 }
@@ -53,16 +61,25 @@ function isoWeekRange(isoWeek: string): [string, string] {
 export function resolvePeriodDateRange(periodType: ArenaPeriodType, periodKey: string): [string, string] {
   const key = String(periodKey || '').trim();
   if (periodType === 'day') {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(key)) {
-      throw new Error(`无效的日标识: ${key}（应为 YYYY-MM-DD）`);
+    const dm = key.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!dm) {
+      throw new HttpError(400, `无效的日标识: ${key}（应为 YYYY-MM-DD）`);
+    }
+    const y = Number(dm[1]);
+    const mo = Number(dm[2]);
+    const d = Number(dm[3]);
+    const dt = new Date(Date.UTC(y, mo - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() + 1 !== mo || dt.getUTCDate() !== d) {
+      throw new HttpError(400, `无效的日期: ${key}`);
     }
     return [key, key];
   }
   if (periodType === 'week') {
     return isoWeekRange(key);
   }
-  if (!/^\d{4}-\d{2}$/.test(key)) {
-    throw new Error(`无效的月标识: ${key}（应为 YYYY-MM）`);
+  const mm = key.match(/^(\d{4})-(\d{2})$/);
+  if (!mm || Number(mm[2]) < 1 || Number(mm[2]) > 12) {
+    throw new HttpError(400, `无效的月标识: ${key}（应为 YYYY-MM）`);
   }
   return [`${key}-01`, monthEnd(key)];
 }
@@ -103,19 +120,38 @@ function clipText(text: string, maxLen: number): string {
   return `${oneLine.slice(0, maxLen)}…`;
 }
 
-function parseDimensions(raw: unknown): ArenaDimensionScore[] {
+function parseDimensions(
+  raw: unknown,
+  options?: { strict?: boolean; redact?: boolean },
+): ArenaDimensionScore[] {
   const arr = typeof raw === 'string' ? parseJsonSafe<unknown[]>(raw, []) : Array.isArray(raw) ? raw : [];
-  return arr
-    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-    .map((item) => ({
-      key: String(item.key || ''),
-      label: String(item.label || item.key || ''),
-      score: round1(Number(item.score || 0)),
-      weight: Number(item.weight || 0),
-      ...(item.isBonus || item.is_bonus ? { isBonus: true } : {}),
-      ...(item.note ? { note: String(item.note) } : {}),
-    }))
-    .filter((d) => Boolean(d.key));
+  const out: ArenaDimensionScore[] = [];
+  for (const item of arr) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const key = String(rec.key || '').trim();
+    if (!key) continue;
+
+    const rawScore = rec.score === undefined || rec.score === null || rec.score === '' ? 0 : Number(rec.score);
+    const rawWeight = rec.weight === undefined || rec.weight === null || rec.weight === '' ? 0 : Number(rec.weight);
+    if (options?.strict && (!Number.isFinite(rawScore) || !Number.isFinite(rawWeight))) {
+      throw new HttpError(400, `维度「${key}」的分数和权重必须为有效数字`);
+    }
+    const safeScore = Number.isFinite(rawScore) ? round1(rawScore) : 0;
+    const safeWeight = Number.isFinite(rawWeight) ? rawWeight : 0;
+    const rawNote = rec.note ? String(rec.note) : '';
+    const note = rawNote ? (options?.redact ? redactSensitiveText(rawNote).text : rawNote) : '';
+
+    out.push({
+      key,
+      label: String(rec.label || key),
+      score: safeScore,
+      weight: safeWeight,
+      ...(rec.isBonus || rec.is_bonus ? { isBonus: true } : {}),
+      ...(note ? { note } : {}),
+    });
+  }
+  return out;
 }
 
 /**
@@ -493,7 +529,7 @@ export function upsertArenaReports(input: {
   const summary = input.periodSummary && typeof input.periodSummary === 'object' ? input.periodSummary : null;
 
   if (!reports.length && !summary) {
-    throw new Error('请至少提交一条评估报告或周期总结');
+    throw new HttpError(400, '请至少提交一条评估报告或周期总结');
   }
 
   const upsertReport = db.prepare(
@@ -528,8 +564,7 @@ export function upsertArenaReports(input: {
   let upsertedReports = 0;
   let summaryUpdated = false;
 
-  db.exec('BEGIN TRANSACTION;');
-  try {
+  runInSavepoint(db, 'upsert_arena_reports', () => {
     for (const raw of reports) {
       const periodType = normalizePeriodType(String(raw.periodType ?? raw.period_type ?? ''));
       const periodKey = String(raw.periodKey ?? raw.period_key ?? '').trim();
@@ -538,21 +573,31 @@ export function upsertArenaReports(input: {
       const sourceHash = String(raw.sourceHash ?? raw.source_hash ?? '').trim();
 
       if (!periodKey || !userId || !sourceHash) {
-        throw new Error('每条报告必须包含 periodKey、userId 与 sourceHash');
+        throw new HttpError(400, '每条报告必须包含 periodKey、userId 与 sourceHash');
       }
       resolvePeriodDateRange(periodType, periodKey);
 
-      const dimensions = parseDimensions(raw.dimensions ?? raw.dimensions_json);
-      const bonusScore = round1(Number(raw.bonusScore ?? raw.bonus_score ?? 0));
-      const rawTotal = Number(raw.totalScore ?? raw.total_score ?? 0);
-      const totalScore = round1(Math.min(10, Math.max(0, Number.isFinite(rawTotal) ? rawTotal : 0)));
+      const dimensions = parseDimensions(raw.dimensions ?? raw.dimensions_json, { strict: true, redact: true });
+      const rawBonusVal = raw.bonusScore ?? raw.bonus_score;
+      const rawBonusNum = rawBonusVal === undefined || rawBonusVal === null || rawBonusVal === '' ? 0 : Number(rawBonusVal);
+      if (!Number.isFinite(rawBonusNum)) {
+        throw new HttpError(400, 'bonusScore 必须为有效数字');
+      }
+      const bonusScore = round1(rawBonusNum);
+
+      const rawTotalVal = raw.totalScore ?? raw.total_score;
+      const rawTotalNum = rawTotalVal === undefined || rawTotalVal === null || rawTotalVal === '' ? 0 : Number(rawTotalVal);
+      if (!Number.isFinite(rawTotalNum)) {
+        throw new HttpError(400, 'totalScore 必须为有效数字');
+      }
+      const totalScore = round1(Math.min(10, Math.max(0, rawTotalNum)));
       const rawTier = String(raw.tier || '').trim().toUpperCase();
       const tier: ArenaTier = VALID_TIERS.includes(rawTier as ArenaTier)
         ? (rawTier as ArenaTier)
         : deriveTier(totalScore);
       const isStar = raw.isStarOfMonth ?? raw.is_star_of_month ? 1 : 0;
-      const publicHighlight = String(raw.publicHighlight ?? raw.public_highlight ?? '').trim();
-      const privateCoaching = String(raw.privateCoaching ?? raw.private_coaching ?? '').trim();
+      const publicHighlight = redactSensitiveText(String(raw.publicHighlight ?? raw.public_highlight ?? '').trim()).text;
+      const privateCoaching = redactSensitiveText(String(raw.privateCoaching ?? raw.private_coaching ?? '').trim()).text;
       const analyzedAt = String(raw.analyzedAt ?? raw.analyzed_at ?? ts).trim() || ts;
       const id =
         String(raw.id || '').trim() ||
@@ -585,19 +630,14 @@ export function upsertArenaReports(input: {
       const sType = normalizePeriodType(String(summary.periodType ?? summary.period_type ?? ''));
       const sKey = String(summary.periodKey ?? summary.period_key ?? '').trim();
       const sRule = String(summary.ruleVersion ?? summary.rule_version ?? 'v1.0').trim() || 'v1.0';
-      const sMd = String(summary.summaryMarkdown ?? summary.summary_markdown ?? '').trim();
+      const sMd = redactSensitiveText(String(summary.summaryMarkdown ?? summary.summary_markdown ?? '').trim()).text;
       const sAt = String(summary.analyzedAt ?? summary.analyzed_at ?? ts).trim() || ts;
-      if (!sKey) throw new Error('periodSummary 必须包含 periodKey');
+      if (!sKey) throw new HttpError(400, 'periodSummary 必须包含 periodKey');
       resolvePeriodDateRange(sType, sKey);
       upsertSummary.run(sType, sKey, sRule, sMd, sAt);
       summaryUpdated = true;
     }
-
-    db.exec('COMMIT;');
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
-  }
+  });
 
   return { ok: true, upsertedReports, summaryUpdated };
 }
@@ -755,7 +795,7 @@ export function getMyArenaCoaching(params: {
 }): ArenaMyCoachingResponse {
   const targetUserId = (params.ownerUserId || '').trim() || params.requesterId;
   if (targetUserId !== params.requesterId && params.requesterRole !== 'admin') {
-    throw new Error('无权查看他人的 AI 教练私密点评');
+    throw new HttpError(403, '无权查看他人的 AI 教练私密点评');
   }
 
   const db = getDb();

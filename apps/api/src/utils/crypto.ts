@@ -16,10 +16,35 @@ export function verifyPassword(password: string, stored: string): boolean {
   const parts = stored.split(':');
   if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
   const [, salt, hexHash] = parts;
+  if (!salt || !/^[0-9a-f]+$/i.test(hexHash) || hexHash.length !== 128) return false;
   const derived = crypto.scryptSync(password, salt, 64);
   const expected = Buffer.from(hexHash, 'hex');
   if (derived.length !== expected.length) return false;
   return crypto.timingSafeEqual(derived, expected);
+}
+
+/**
+ * Non-blocking async password verification using Node's libuv threadpool scrypt + timingSafeEqual.
+ */
+export function verifyPasswordAsync(password: string, stored: string): Promise<boolean> {
+  const parts = stored.split(':');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return Promise.resolve(false);
+  const [, salt, hexHash] = parts;
+  if (!salt || !/^[0-9a-f]+$/i.test(hexHash) || hexHash.length !== 128) return Promise.resolve(false);
+  const expected = Buffer.from(hexHash, 'hex');
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, (err, derived) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      if (derived.length !== expected.length) {
+        resolve(false);
+        return;
+      }
+      resolve(crypto.timingSafeEqual(derived, expected));
+    });
+  });
 }
 
 /**

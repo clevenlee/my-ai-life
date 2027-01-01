@@ -10,7 +10,8 @@ import type {
   UserRole,
   UserStatus,
 } from '@my-ai-life/shared';
-import { DEFAULT_ADMIN_ID, getDb, nowCnStr } from '../db/sqlite.ts';
+import { getAppConfig } from '../config/env.ts';
+import { getDb, HttpError, nowCnStr, runInSavepoint } from '../db/sqlite.ts';
 import { generateReadablePassword, hashPassword } from '../utils/crypto.ts';
 import { listHallApplicationsForAdmin } from './prompts.service.ts';
 
@@ -142,36 +143,85 @@ export function getAdminDashboard(): AdminDashboardResponse {
 }
 
 export function setUserStatus(userId: string, status: UserStatus): void {
-  if (userId === DEFAULT_ADMIN_ID && status !== 'active') {
-    throw new Error('不能禁用默认管理员账号');
-  }
+  const defaultAdminId = getAppConfig().defaultAdminId;
   const db = getDb();
   const ts = nowCnStr();
-  if (status === 'active') {
-    db.prepare('UPDATE users SET status = ?, approved_at = COALESCE(approved_at, ?) WHERE id = ?').run(
-      status,
-      ts,
-      userId,
-    );
-  } else {
-    db.prepare('UPDATE users SET status = ? WHERE id = ?').run(status, userId);
-    db.prepare('DELETE FROM user_sessions WHERE user_id = ?').run(userId);
-  }
+
+  runInSavepoint(db, 'set_user_status', () => {
+    const target = db
+      .prepare('SELECT id, role, status FROM users WHERE id = ?')
+      .get(userId) as { id: string; role: string; status: string } | undefined;
+    if (!target) {
+      throw new HttpError(404, '找不到该用户');
+    }
+    if (userId === defaultAdminId && status !== 'active') {
+      throw new HttpError(400, '不能禁用默认管理员账号');
+    }
+    if (target.role === 'admin' && target.status === 'active' && status !== 'active') {
+      const otherAdmins = Number(
+        (
+          db
+            .prepare("SELECT COUNT(*) as c FROM users WHERE role = 'admin' AND status = 'active' AND id != ?")
+            .get(userId) as { c?: number }
+        )?.c || 0,
+      );
+      if (otherAdmins < 1) {
+        throw new HttpError(400, '系统至少需保留一名启用的管理员账号，无法禁用最后一位管理员');
+      }
+    }
+
+    if (status === 'active') {
+      db.prepare('UPDATE users SET status = ?, approved_at = COALESCE(approved_at, ?) WHERE id = ?').run(
+        status,
+        ts,
+        userId,
+      );
+    } else {
+      db.prepare('UPDATE users SET status = ? WHERE id = ?').run(status, userId);
+      db.prepare('DELETE FROM user_sessions WHERE user_id = ?').run(userId);
+    }
+  });
 }
 
 export function setUserRole(userId: string, role: UserRole): void {
-  if (userId === DEFAULT_ADMIN_ID && role !== 'admin') {
-    throw new Error('不能取消默认管理员权限');
-  }
+  const defaultAdminId = getAppConfig().defaultAdminId;
   const db = getDb();
-  db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, userId);
+
+  runInSavepoint(db, 'set_user_role', () => {
+    const target = db
+      .prepare('SELECT id, role, status FROM users WHERE id = ?')
+      .get(userId) as { id: string; role: string; status: string } | undefined;
+    if (!target) {
+      throw new HttpError(404, '找不到该用户');
+    }
+    if (userId === defaultAdminId && role !== 'admin') {
+      throw new HttpError(400, '不能取消默认管理员权限');
+    }
+    if (target.role === 'admin' && target.status === 'active' && role !== 'admin') {
+      const otherAdmins = Number(
+        (
+          db
+            .prepare("SELECT COUNT(*) as c FROM users WHERE role = 'admin' AND status = 'active' AND id != ?")
+            .get(userId) as { c?: number }
+        )?.c || 0,
+      );
+      if (otherAdmins < 1) {
+        throw new HttpError(400, '系统至少需保留一名启用的管理员账号，无法降级最后一位管理员');
+      }
+    }
+    db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, userId);
+  });
 }
 
 export function resetUserPassword(userId: string): string {
   const db = getDb();
+  const target = db.prepare('SELECT id FROM users WHERE id = ?').get(userId) as { id: string } | undefined;
+  if (!target) throw new HttpError(404, '找不到该用户');
   const newPassword = generateReadablePassword();
-  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(newPassword), userId);
-  db.prepare('DELETE FROM user_sessions WHERE user_id = ?').run(userId);
+  runInSavepoint(db, 'reset_user_pw', () => {
+    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(newPassword), userId);
+    db.prepare('DELETE FROM user_sessions WHERE user_id = ?').run(userId);
+  });
   return newPassword;
 }
 
@@ -183,7 +233,7 @@ export function getAdminUserDataSummary(userId: string): AdminUserDataSummary {
   const u = db
     .prepare('SELECT id, username, display_name, role, status FROM users WHERE id = ?')
     .get(userId) as Record<string, unknown> | undefined;
-  if (!u) throw new Error('找不到该用户');
+  if (!u) throw new HttpError(404, '找不到该用户');
 
   const countOf = (sql: string, ...args: (string | number)[]) =>
     Number((db.prepare(sql).get(...args) as { c?: number } | undefined)?.c || 0);
@@ -304,7 +354,7 @@ export function purgeUserData(
   const u = db.prepare('SELECT id, username, display_name FROM users WHERE id = ?').get(userId) as
     | { id: string; username: string; display_name: string }
     | undefined;
-  if (!u) throw new Error('找不到该用户');
+  if (!u) throw new HttpError(404, '找不到该用户');
 
   let deletedTurns = 0;
   let deletedOrca = 0;
@@ -336,7 +386,7 @@ export function purgeUserData(
       const start = (input.startDate || '').trim();
       const end = (input.endDate || '').trim();
       if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end) || start > end) {
-        throw new Error('请提供有效的起止日期（YYYY-MM-DD，且开始日期不晚于结束日期）');
+        throw new HttpError(400, '请提供有效的起止日期（YYYY-MM-DD，且开始日期不晚于结束日期）');
       }
       const startTs = `${start} 00:00:00`;
       const endTs = `${end} 23:59:59`;
@@ -381,88 +431,39 @@ export function purgeUserData(
     } else if (input.mode === 'upload') {
       const logId = Number(input.uploadLogId || 0);
       if (!Number.isInteger(logId) || logId <= 0) {
-        throw new Error('请指定有效的上传批次 ID');
+        throw new HttpError(400, '请指定有效的上传批次 ID');
       }
       const logRow = db
         .prepare('SELECT id, device_id, machine_code, added_turns, message FROM upload_logs WHERE id = ? AND user_id = ?')
         .get(logId, userId) as
         | { id: number; device_id?: string; machine_code?: string; added_turns?: number; message?: string }
         | undefined;
-      if (!logRow) throw new Error('找不到该用户的指定上传记录');
-
-      const taggedTurnCount = Number(
-        (
-          db
-            .prepare('SELECT COUNT(*) as c FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id = ?')
-            .get(userId, logId) as { c?: number }
-        ).c || 0,
-      );
-      const taggedOrcaCount = Number(
-        (
-          db
-            .prepare('SELECT COUNT(*) as c FROM orca_dispatches WHERE owner_user_id = ? AND upload_log_id = ?')
-            .get(userId, logId) as { c?: number }
-        ).c || 0,
-      );
-
-      // Legacy fallback: uploads created before `upload_log_id` tracking have `upload_log_id IS NULL`.
-      // Match them by `<userId>:<machineCode>:%` when no tagged rows exist for this upload batch.
-      const useLegacyFallback = taggedTurnCount === 0 && taggedOrcaCount === 0 && Number(logRow.added_turns || 0) > 0;
-      const legacyPrefix = `${userId}:${logRow.machine_code || 'default-machine'}:%`;
+      if (!logRow) throw new HttpError(404, '找不到该用户的指定上传记录');
 
       const affectedWeeks = (
-        useLegacyFallback
-          ? db
-              .prepare(
-                `SELECT DISTINCT iso_week FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id IS NULL AND id LIKE ?
-                 UNION
-                 SELECT DISTINCT iso_week FROM orca_dispatches WHERE owner_user_id = ? AND upload_log_id IS NULL AND id LIKE ?`,
-              )
-              .all(userId, legacyPrefix, userId, legacyPrefix)
-          : db
-              .prepare(
-                `SELECT DISTINCT iso_week FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id = ?
-                 UNION
-                 SELECT DISTINCT iso_week FROM orca_dispatches WHERE owner_user_id = ? AND upload_log_id = ?`,
-              )
-              .all(userId, logId, userId, logId)
-      ).map((r) => String((r as { iso_week: string }).iso_week));
+        db
+          .prepare(
+            `SELECT DISTINCT iso_week FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id = ?
+             UNION
+             SELECT DISTINCT iso_week FROM orca_dispatches WHERE owner_user_id = ? AND upload_log_id = ?`,
+          )
+          .all(userId, logId, userId, logId) as { iso_week: string }[]
+      ).map((r) => String(r.iso_week));
 
       const affectedSessions = (
-        useLegacyFallback
-          ? db
-              .prepare(
-                'SELECT DISTINCT session_id FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id IS NULL AND id LIKE ?',
-              )
-              .all(userId, legacyPrefix)
-          : db
-              .prepare('SELECT DISTINCT session_id FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id = ?')
-              .all(userId, logId)
-      ).map((r) => String((r as { session_id: string }).session_id));
+        db
+          .prepare('SELECT DISTINCT session_id FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id = ?')
+          .all(userId, logId) as { session_id: string }[]
+      ).map((r) => String(r.session_id));
 
-      if (useLegacyFallback) {
-        deletedTurns = Number(
-          db
-            .prepare('DELETE FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id IS NULL AND id LIKE ?')
-            .run(userId, legacyPrefix).changes,
-        );
-        deletedOrca = Number(
-          db
-            .prepare('DELETE FROM orca_dispatches WHERE owner_user_id = ? AND upload_log_id IS NULL AND id LIKE ?')
-            .run(userId, legacyPrefix).changes,
-        );
-        db.prepare('DELETE FROM efficiency_snapshots WHERE owner_user_id = ?').run(userId);
-        db.prepare('DELETE FROM device_efficiency_snapshots WHERE owner_user_id = ?').run(userId);
-      } else {
-        deletedTurns = Number(
-          db.prepare('DELETE FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id = ?').run(userId, logId)
-            .changes,
-        );
-        deletedOrca = Number(
-          db.prepare('DELETE FROM orca_dispatches WHERE owner_user_id = ? AND upload_log_id = ?').run(userId, logId)
-            .changes,
-        );
-      }
+      deletedTurns = Number(
+        db.prepare('DELETE FROM timeline_turns WHERE owner_user_id = ? AND upload_log_id = ?').run(userId, logId)
+          .changes,
+      );
+      deletedOrca = Number(
+        db.prepare('DELETE FROM orca_dispatches WHERE owner_user_id = ? AND upload_log_id = ?').run(userId, logId)
+          .changes,
+      );
 
       for (const sid of affectedSessions) {
         // session_id in timeline_turns may have `<machineCode>:` prefix; clear matching watermarks
@@ -482,9 +483,11 @@ export function purgeUserData(
       const prevMsg = String(logRow.message || '');
       const nextMsg = prevMsg.includes('[已清空]') ? prevMsg : `${prevMsg} [已清空]`;
       db.prepare("UPDATE upload_logs SET status = 'purged', message = ? WHERE id = ?").run(nextMsg, logId);
-      pruneOrphanedUserMetadata(userId);
+      if (deletedTurns > 0 || deletedOrca > 0) {
+        pruneOrphanedUserMetadata(userId);
+      }
     } else {
-      throw new Error('不支持的清理模式');
+      throw new HttpError(400, '不支持的清理模式');
     }
 
     db.exec('COMMIT;');

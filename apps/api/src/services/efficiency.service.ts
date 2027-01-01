@@ -28,8 +28,14 @@ function mergeCodexMode(items: Record<string, any>[]): Record<string, any> {
   const child_tokens_m = r3(items.reduce((a, x) => a + num(x.child_tokens_m), 0));
   const total_tokens_m = r3(parent_tokens_m + child_tokens_m);
   const output_tokens_m = r3(items.reduce((a, x) => a + num(x.output_tokens_m), 0));
-  const weightedCache = items.reduce((a, x) => a + num(x.cache_hit_pct) * Math.max(0.001, num(x.total_tokens_m)), 0);
-  const cacheWeight = items.reduce((a, x) => a + Math.max(0.001, num(x.total_tokens_m)), 0);
+  const weightedCache = items.reduce((a, x) => {
+    const w = num(x.total_tokens_m);
+    return w > 0 ? a + num(x.cache_hit_pct) * w : a;
+  }, 0);
+  const cacheWeight = items.reduce((a, x) => {
+    const w = num(x.total_tokens_m);
+    return w > 0 ? a + w : a;
+  }, 0);
 
   return {
     session_count,
@@ -51,7 +57,7 @@ function mergeCodexMode(items: Record<string, any>[]): Record<string, any> {
     child_tokens_m,
     total_tokens_m,
     output_tokens_m,
-    cache_hit_pct: r1(weightedCache / Math.max(0.001, cacheWeight)),
+    cache_hit_pct: cacheWeight > 0 ? r1(weightedCache / cacheWeight) : 0,
     parent_share_pct: total_tokens_m > 0 ? r1((parent_tokens_m / total_tokens_m) * 100) : 0,
     child_share_pct: total_tokens_m > 0 ? r1((child_tokens_m / total_tokens_m) * 100) : 0,
   };
@@ -180,7 +186,8 @@ export function mergeDeviceEfficiencySnapshots(ownerUserId: string): void {
         for (const d of o.dispatches || []) if (d?.id) dispMap.set(String(d.id), d);
       }
       const dispatches = [...dispMap.values()].sort((a, b) => String(a.time || '').localeCompare(String(b.time || '')));
-      const repos = [...new Set(dispatches.map((d) => String(d.repo || 'orca')))].sort();
+      const normOrcaRepo = (x: Record<string, any>) => String(x?.repo || '').trim() || 'orca';
+      const repos = [...new Set(dispatches.map((d) => normOrcaRepo(d)))].sort();
       const merged = {
         runs: [...runMap.values()],
         total_dispatches: dispatches.length,
@@ -190,7 +197,7 @@ export function mergeDeviceEfficiencySnapshots(ownerUserId: string): void {
         optimize_count: dispatches.filter((x) => x.verdict === 'optimize').length,
         codex_direct_count: dispatches.filter((x) => x.verdict === 'codex_direct').length,
         by_repo: repos.map((repo) => {
-          const grp = dispatches.filter((x) => x.repo === repo);
+          const grp = dispatches.filter((x) => normOrcaRepo(x) === repo);
           return {
             repo,
             dispatches: grp.length,
@@ -258,11 +265,13 @@ function buildLiveMultiHarnessSummary(ownerUserId: string): Record<string, unkno
     )
     .all(ownerUserId) as Record<string, unknown>[];
 
+  let totalSecAll = 0;
   const byAgent = rows.map((r) => {
     const turns = num(r.turns);
     const majorTurns = num(r.major_turns);
     const totalSec = num(r.total_sec);
     const totalTools = num(r.total_tools);
+    totalSecAll += totalSec;
     return {
       agent: String(r.agent || 'unknown'),
       sessions: num(r.sessions),
@@ -290,7 +299,7 @@ function buildLiveMultiHarnessSummary(ownerUserId: string): Record<string, unkno
     total_agents: byAgent.length,
     merged_devices: deviceCount,
     total_turns: byAgent.reduce((a, x) => a + x.turns, 0),
-    total_hours: r1(byAgent.reduce((a, x) => a + x.active_hours, 0)),
+    total_hours: r1(totalSecAll / 3600),
     by_agent: byAgent,
   };
 }
@@ -301,8 +310,14 @@ export function getEfficiencyData(ownerUserId: string): Record<string, unknown> 
     .prepare('SELECT section_key, payload_json, updated_at FROM efficiency_snapshots WHERE owner_user_id = ?')
     .all(ownerUserId) as { section_key: string; payload_json: string; updated_at: string }[];
 
+  let latestUpdatedAt = '';
+  for (const r of rows) {
+    if (r.updated_at && r.updated_at > latestUpdatedAt) {
+      latestUpdatedAt = r.updated_at;
+    }
+  }
   const result: Record<string, unknown> = {
-    updatedAt: rows[0]?.updated_at || '',
+    updatedAt: latestUpdatedAt,
   };
   for (const r of rows) {
     result[r.section_key] = parseJsonSafe<Record<string, unknown>>(r.payload_json, {});

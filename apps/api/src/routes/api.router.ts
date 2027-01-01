@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { URL } from 'node:url';
 import type { InsightCardStatus, PromptAttachment, PromptCaseStatus, PromptTagGroup, UserRole, UserStatus } from '@my-ai-life/shared';
-import { getDb, ROOT_DIR } from '../db/sqlite.ts';
+import { getDb, HttpError, ROOT_DIR } from '../db/sqlite.ts';
 import { sanitizeDatabaseSecrets } from '../utils/privacy.ts';
 import {
   getAdminDashboard,
@@ -25,7 +25,7 @@ import {
   authenticateRequest,
   changeOwnPassword,
   getBaseUrl,
-  loginUser,
+  loginUserAsync,
   logoutSession,
   recordUsage,
   registerUser,
@@ -45,6 +45,7 @@ import {
   MachineMismatchError,
   pushIncrementalIngest,
   resolveUserByIngestToken,
+  validateIngestTokenReadOnly,
   type IngestPushPayload,
 } from '../services/ingest.service.ts';
 import {
@@ -76,6 +77,25 @@ import { listSharePeers, updateMyShares } from '../services/share.service.ts';
 import { getSyncStatus, triggerSync } from '../services/sync.service.ts';
 import { createWechatMilestone, getTimelineByWeek } from '../services/timeline.service.ts';
 
+export { HttpError };
+
+const DEFAULT_MAX_BODY_BYTES = 1 * 1024 * 1024; // 1MB for regular JSON endpoints
+const ATTACHMENT_MAX_BODY_BYTES = 16 * 1024 * 1024; // 16MB for base64 attachment upload
+const INGEST_MAX_BODY_BYTES = 64 * 1024 * 1024; // 64MB for batch incremental ingest
+
+function asStr(v: unknown): string {
+  return typeof v === 'string' ? v : '';
+}
+
+function asOptStr(v: unknown): string | undefined {
+  return typeof v === 'string' ? v : undefined;
+}
+
+function asStrArray(v: unknown): string[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  return v.filter((x): x is string => typeof x === 'string');
+}
+
 function sendJson(res: ServerResponse, status: number, data: unknown): void {
   const body = JSON.stringify(data);
   res.writeHead(status, {
@@ -85,21 +105,80 @@ function sendJson(res: ServerResponse, status: number, data: unknown): void {
   res.end(body);
 }
 
-async function readJsonBody<T = Record<string, unknown>>(req: IncomingMessage): Promise<T> {
+/**
+ * Safely stream a local file to an HTTP response without unhandled read errors or fd leaks.
+ */
+export function streamFileSafely(
+  res: ServerResponse,
+  filePath: string,
+  headers: Record<string, string>,
+  statusCode = 200,
+): void {
+  const rs = fs.createReadStream(filePath);
+  let headersSent = false;
+  const cleanup = () => {
+    if (!rs.destroyed) rs.destroy();
+  };
+  res.on('close', cleanup);
+  res.on('error', cleanup);
+  rs.on('open', () => {
+    if (res.writableEnded || res.destroyed) {
+      cleanup();
+      return;
+    }
+    headersSent = true;
+    res.writeHead(statusCode, headers);
+    rs.pipe(res);
+  });
+  rs.on('error', (err) => {
+    console.error('[streamFileSafely] file stream error:', err);
+    cleanup();
+    if (!headersSent && !res.headersSent) {
+      const code = (err as NodeJS.ErrnoException).code === 'ENOENT' ? 404 : 500;
+      sendJson(res, code, { error: code === 404 ? '文件不存在' : '文件读取失败' });
+    } else if (!res.writableEnded) {
+      res.destroy();
+    }
+  });
+}
+
+async function readJsonBody<T = Record<string, unknown>>(
+  req: IncomingMessage,
+  maxBytes = DEFAULT_MAX_BODY_BYTES,
+): Promise<T> {
+  const contentLengthHeader = req.headers['content-length'];
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      req.resume();
+      throw new HttpError(413, `请求体超过 ${Math.max(1, Math.round(maxBytes / 1024 / 1024))}MB 上限`);
+    }
+  }
   const chunks: Buffer[] = [];
   let total = 0;
-  const maxBytes = 64 * 1024 * 1024; // 64MB for batch incremental ingest
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > maxBytes) {
-      throw new Error('请求体超过 64MB 上限');
+      throw new HttpError(413, `请求体超过 ${Math.max(1, Math.round(maxBytes / 1024 / 1024))}MB 上限`);
     }
     chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (!raw) return {} as T;
-  return JSON.parse(raw) as T;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new HttpError(400, '请求体必须为 JSON 对象');
+    }
+    return parsed as T;
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    if (err instanceof SyntaxError) {
+      throw new HttpError(400, '请求体 JSON 格式无效');
+    }
+    throw err;
+  }
 }
 
 export async function handleApiRequest(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
@@ -117,15 +196,17 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     }
 
     if (method === 'POST' && pathname === '/api/auth/register') {
-      const body = await readJsonBody<{ username?: string; displayName?: string; password?: string }>(req);
-      if (!body.username || !body.password) {
+      const body = await readJsonBody<{ username?: unknown; displayName?: unknown; password?: unknown }>(req);
+      const username = asStr(body.username);
+      const password = asStr(body.password);
+      if (!username.trim() || !password) {
         sendJson(res, 400, { error: '请填写用户名和密码' });
         return true;
       }
       const created = registerUser({
-        username: body.username,
-        displayName: body.displayName,
-        password: body.password,
+        username,
+        displayName: asOptStr(body.displayName),
+        password,
       });
       sendJson(res, 201, {
         ...created,
@@ -135,17 +216,15 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     }
 
     if (method === 'POST' && pathname === '/api/auth/login') {
-      const body = await readJsonBody<{ username?: string; password?: string }>(req);
-      if (!body.username || !body.password) {
+      const body = await readJsonBody<{ username?: unknown; password?: unknown }>(req);
+      const username = asStr(body.username);
+      const password = asStr(body.password);
+      if (!username.trim() || !password) {
         sendJson(res, 400, { error: '请输入用户名和密码' });
         return true;
       }
-      try {
-        const result = loginUser({ username: body.username, password: body.password }, req);
-        sendJson(res, 200, result);
-      } catch (e) {
-        sendJson(res, 401, { error: e instanceof Error ? e.message : '登录失败' });
-      }
+      const result = await loginUserAsync({ username, password }, req);
+      sendJson(res, 200, result);
       return true;
     }
 
@@ -156,12 +235,12 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         sendJson(res, 404, { error: '未找到同步客户端脚本' });
         return true;
       }
-      res.writeHead(200, {
+      streamFileSafely(res, agentPath, {
         'Content-Type': 'application/javascript; charset=utf-8',
         'Content-Disposition': 'attachment; filename="my-ai-life-sync-agent.mjs"',
+        'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'no-store',
       });
-      fs.createReadStream(agentPath).pipe(res);
       return true;
     }
 
@@ -200,7 +279,9 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         url.searchParams.get('token') ||
         (req.headers['x-ingest-token'] ? String(req.headers['x-ingest-token']) : '');
       const machineParam = url.searchParams.get('machine') || undefined;
-      const body = await readJsonBody<IngestPushPayload>(req);
+      // Validate token with ZERO DB side effects BEFORE accepting a large 64MB request body
+      validateIngestTokenReadOnly(token);
+      const body = await readJsonBody<IngestPushPayload>(req, INGEST_MAX_BODY_BYTES);
       try {
         const result = pushIncrementalIngest(token, body, machineParam);
         sendJson(res, 200, result);
@@ -208,8 +289,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
         if (e instanceof MachineMismatchError) {
           sendJson(res, 409, { error: e.message, code: e.code, details: e.details });
         } else {
-          const msg = e instanceof Error ? e.message : String(e);
-          sendJson(res, msg.includes('Token') ? 401 : 400, { error: msg });
+          throw e;
         }
       }
       return true;
@@ -308,15 +388,20 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
 
     // Prompt Attachments Upload & Authenticated Media Serving
     if (method === 'POST' && pathname === '/api/attachments') {
-      const body = await readJsonBody<{ fileName?: string; mimeType?: string; dataBase64?: string }>(req);
-      if (!body.fileName || !body.dataBase64) {
+      const body = await readJsonBody<{ fileName?: unknown; mimeType?: unknown; dataBase64?: unknown }>(
+        req,
+        ATTACHMENT_MAX_BODY_BYTES,
+      );
+      const fileName = asStr(body.fileName);
+      const dataBase64 = asStr(body.dataBase64);
+      if (!fileName.trim() || !dataBase64.trim()) {
         sendJson(res, 400, { error: '请提供文件名与文件内容' });
         return true;
       }
       const saved = saveUploadedAttachment(user.id, {
-        fileName: body.fileName,
-        mimeType: body.mimeType,
-        dataBase64: body.dataBase64,
+        fileName,
+        mimeType: asOptStr(body.mimeType),
+        dataBase64,
       });
       sendJson(res, 201, { attachment: saved });
       return true;
@@ -324,19 +409,20 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
 
     if (method === 'GET' && pathname.startsWith('/api/attachments/')) {
       const id = decodeURIComponent(pathname.slice('/api/attachments/'.length));
-      const file = getAttachmentFile(id);
+      const file = getAttachmentFile(id, user.id, user.role);
       if (!file) {
         sendJson(res, 404, { error: '附件不存在' });
         return true;
       }
       const disp = file.isImage ? 'inline' : 'attachment';
-      res.writeHead(200, {
+      streamFileSafely(res, file.filePath, {
         'Content-Type': file.mimeType,
         'Content-Length': String(file.sizeBytes),
         'Content-Disposition': `${disp}; filename*=UTF-8''${encodeURIComponent(file.fileName)}`,
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
         'Cache-Control': 'private, max-age=86400',
       });
-      fs.createReadStream(file.filePath).pipe(res);
       return true;
     }
 
@@ -364,12 +450,13 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     }
 
     if (method === 'POST' && pathname === '/api/devices') {
-      const body = await readJsonBody<{ machineCode?: string; label?: string }>(req);
-      if (!body.machineCode?.trim()) {
+      const body = await readJsonBody<{ machineCode?: unknown; label?: unknown }>(req);
+      const machineCode = asStr(body.machineCode);
+      if (!machineCode.trim()) {
         sendJson(res, 400, { error: '请填写机器识别码（如 office-mac）' });
         return true;
       }
-      const created = createUserDevice(user.id, { machineCode: body.machineCode, label: body.label }, getBaseUrl(req));
+      const created = createUserDevice(user.id, { machineCode, label: asOptStr(body.label) }, getBaseUrl(req));
       sendJson(res, 201, { device: created });
       return true;
     }
@@ -396,12 +483,14 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     }
 
     if (method === 'POST' && pathname === '/api/auth/password') {
-      const body = await readJsonBody<{ oldPassword?: string; newPassword?: string }>(req);
-      if (!body.oldPassword || !body.newPassword) {
+      const body = await readJsonBody<{ oldPassword?: unknown; newPassword?: unknown }>(req);
+      const oldPassword = asStr(body.oldPassword);
+      const newPassword = asStr(body.newPassword);
+      if (!oldPassword || !newPassword) {
         sendJson(res, 400, { error: '请填写原密码和新密码' });
         return true;
       }
-      changeOwnPassword(user.id, body.oldPassword, body.newPassword);
+      changeOwnPassword(user.id, oldPassword, newPassword, sessionToken);
       sendJson(res, 200, { ok: true, message: '密码已更新' });
       return true;
     }
@@ -429,7 +518,7 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     if (method === 'GET' && pathname === '/api/overview') {
       const ownerId = resolveOwner();
       recordUsage(user.id, 'overview', pathname);
-      sendJson(res, 200, getOverview(user.id, ownerId));
+      sendJson(res, 200, getOverview(user.id, ownerId, user.role));
       return true;
     }
 
@@ -471,27 +560,22 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     }
 
     if (method === 'POST' && pathname === '/api/wechat') {
-      const body = await readJsonBody<{
-        repo?: string;
-        time?: string;
-        title?: string;
-        navSummary?: string;
-        prompt?: string;
-        output?: string;
-        attachments?: string[];
-      }>(req);
-      if (!body.title?.trim() || !body.prompt?.trim() || !body.time?.trim()) {
+      const body = await readJsonBody<Record<string, unknown>>(req);
+      const title = asStr(body.title);
+      const prompt = asStr(body.prompt);
+      const time = asStr(body.time);
+      if (!title.trim() || !prompt.trim() || !time.trim()) {
         sendJson(res, 400, { error: '请填写时间、标题与内容' });
         return true;
       }
       const created = createWechatMilestone(user.id, {
-        repo: body.repo || 'general',
-        time: body.time,
-        title: body.title,
-        navSummary: body.navSummary,
-        prompt: body.prompt,
-        output: body.output,
-        attachments: body.attachments,
+        repo: asOptStr(body.repo) || 'general',
+        time,
+        title,
+        navSummary: asOptStr(body.navSummary),
+        prompt,
+        output: asOptStr(body.output),
+        attachments: asStrArray(body.attachments),
       });
       recordUsage(user.id, 'wechat', pathname);
       sendJson(res, 201, created);
@@ -530,45 +614,32 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     }
 
     if (method === 'POST' && pathname === '/api/prompts') {
-      const body = await readJsonBody<{
-        id?: string;
-        tag?: string;
-        tags?: string[];
-        repo?: string;
-        isoWeek?: string;
-        anchorId?: string;
-        time?: string;
-        title?: string;
-        summary?: string;
-        highlights?: string[];
-        originalPrompt?: string;
-        corrections?: { time: string; text: string }[];
-        outcome?: string;
-        improvedPrompt?: string;
-        attachments?: PromptAttachment[];
-        curatedBatch?: string;
-      }>(req);
-      if (!body.title?.trim() || !body.originalPrompt?.trim()) {
+      const body = await readJsonBody<Record<string, unknown>>(req);
+      const title = asStr(body.title);
+      const originalPrompt = asStr(body.originalPrompt);
+      if (!title.trim() || !originalPrompt.trim()) {
         sendJson(res, 400, { error: '标题和原始提示词不能为空' });
         return true;
       }
       const saved = createOrUpdatePromptCase(user.id, {
-        id: body.id,
-        tag: body.tag,
-        tags: body.tags,
-        repo: body.repo,
-        isoWeek: body.isoWeek,
-        anchorId: body.anchorId,
-        time: body.time,
-        title: body.title,
-        summary: body.summary,
-        highlights: body.highlights,
-        originalPrompt: body.originalPrompt,
-        corrections: body.corrections,
-        outcome: body.outcome,
-        improvedPrompt: body.improvedPrompt,
-        attachments: body.attachments,
-        curatedBatch: body.curatedBatch,
+        id: asOptStr(body.id),
+        tag: asOptStr(body.tag),
+        tags: asStrArray(body.tags),
+        repo: asOptStr(body.repo),
+        isoWeek: asOptStr(body.isoWeek),
+        anchorId: asOptStr(body.anchorId),
+        time: asOptStr(body.time),
+        title,
+        summary: asOptStr(body.summary),
+        highlights: asStrArray(body.highlights),
+        originalPrompt,
+        corrections: Array.isArray(body.corrections)
+          ? (body.corrections as { time: string; text: string }[])
+          : undefined,
+        outcome: asOptStr(body.outcome),
+        improvedPrompt: asOptStr(body.improvedPrompt),
+        attachments: Array.isArray(body.attachments) ? (body.attachments as PromptAttachment[]) : undefined,
+        curatedBatch: asOptStr(body.curatedBatch),
       });
       recordUsage(user.id, 'prompts', pathname);
       sendJson(res, 200, saved);
@@ -601,42 +672,31 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
 
     if (method === 'PUT' && pathname.startsWith('/api/prompts/')) {
       const id = decodeURIComponent(pathname.slice('/api/prompts/'.length));
-      const body = await readJsonBody<{
-        tag?: string;
-        tags?: string[];
-        repo?: string;
-        isoWeek?: string;
-        anchorId?: string;
-        time?: string;
-        title?: string;
-        summary?: string;
-        highlights?: string[];
-        originalPrompt?: string;
-        corrections?: { time: string; text: string }[];
-        outcome?: string;
-        improvedPrompt?: string;
-        attachments?: PromptAttachment[];
-      }>(req);
-      if (!body.title?.trim() || !body.originalPrompt?.trim()) {
+      const body = await readJsonBody<Record<string, unknown>>(req);
+      const title = asStr(body.title);
+      const originalPrompt = asStr(body.originalPrompt);
+      if (!title.trim() || !originalPrompt.trim()) {
         sendJson(res, 400, { error: '标题和原始提示词不能为空' });
         return true;
       }
       const saved = createOrUpdatePromptCase(user.id, {
         id,
-        tag: body.tag,
-        tags: body.tags,
-        repo: body.repo,
-        isoWeek: body.isoWeek,
-        anchorId: body.anchorId,
-        time: body.time,
-        title: body.title,
-        summary: body.summary,
-        highlights: body.highlights,
-        originalPrompt: body.originalPrompt,
-        corrections: body.corrections,
-        outcome: body.outcome,
-        improvedPrompt: body.improvedPrompt,
-        attachments: body.attachments,
+        tag: asOptStr(body.tag),
+        tags: asStrArray(body.tags),
+        repo: asOptStr(body.repo),
+        isoWeek: asOptStr(body.isoWeek),
+        anchorId: asOptStr(body.anchorId),
+        time: asOptStr(body.time),
+        title,
+        summary: asOptStr(body.summary),
+        highlights: asStrArray(body.highlights),
+        originalPrompt,
+        corrections: Array.isArray(body.corrections)
+          ? (body.corrections as { time: string; text: string }[])
+          : undefined,
+        outcome: asOptStr(body.outcome),
+        improvedPrompt: asOptStr(body.improvedPrompt),
+        attachments: Array.isArray(body.attachments) ? (body.attachments as PromptAttachment[]) : undefined,
       });
       sendJson(res, 200, saved);
       return true;
@@ -663,37 +723,31 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     }
 
     if (method === 'POST' && pathname === '/api/favorites') {
-      const body = await readJsonBody<{
-        id?: string;
-        sourceOwnerId?: string | null;
-        sourceType?: 'timeline' | 'prompt_case' | 'custom';
-        sourceId?: string | null;
-        repo?: string;
-        isoWeek?: string | null;
-        category?: string;
-        tags?: string[];
-        title?: string;
-        promptText?: string;
-        improvedText?: string;
-        note?: string;
-      }>(req);
-      if (!body.title?.trim() || !body.promptText?.trim()) {
+      const body = await readJsonBody<Record<string, unknown>>(req);
+      const title = asStr(body.title);
+      const promptText = asStr(body.promptText);
+      if (!title.trim() || !promptText.trim()) {
         sendJson(res, 400, { error: '标题和提示词正文不能为空' });
         return true;
       }
+      const rawSourceType = asOptStr(body.sourceType);
+      const sourceType =
+        rawSourceType === 'timeline' || rawSourceType === 'prompt_case' || rawSourceType === 'custom'
+          ? rawSourceType
+          : undefined;
       const saved = createOrUpdateFavorite(user.id, {
-        id: body.id,
-        sourceOwnerId: body.sourceOwnerId,
-        sourceType: body.sourceType,
-        sourceId: body.sourceId,
-        repo: body.repo,
-        isoWeek: body.isoWeek,
-        category: body.category,
-        tags: body.tags,
-        title: body.title,
-        promptText: body.promptText,
-        improvedText: body.improvedText,
-        note: body.note,
+        id: asOptStr(body.id),
+        sourceOwnerId: body.sourceOwnerId === null ? null : asOptStr(body.sourceOwnerId),
+        sourceType,
+        sourceId: body.sourceId === null ? null : asOptStr(body.sourceId),
+        repo: asOptStr(body.repo),
+        isoWeek: body.isoWeek === null ? null : asOptStr(body.isoWeek),
+        category: asOptStr(body.category),
+        tags: asStrArray(body.tags),
+        title,
+        promptText,
+        improvedText: asOptStr(body.improvedText),
+        note: asOptStr(body.note),
       });
       recordUsage(user.id, 'favorites', pathname);
       sendJson(res, 200, saved);
@@ -702,28 +756,22 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
 
     if (method === 'PUT' && pathname.startsWith('/api/favorites/')) {
       const id = decodeURIComponent(pathname.slice('/api/favorites/'.length));
-      const body = await readJsonBody<{
-        repo?: string;
-        category?: string;
-        tags?: string[];
-        title?: string;
-        promptText?: string;
-        improvedText?: string;
-        note?: string;
-      }>(req);
-      if (!body.title?.trim() || !body.promptText?.trim()) {
+      const body = await readJsonBody<Record<string, unknown>>(req);
+      const title = asStr(body.title);
+      const promptText = asStr(body.promptText);
+      if (!title.trim() || !promptText.trim()) {
         sendJson(res, 400, { error: '标题和提示词正文不能为空' });
         return true;
       }
       const saved = createOrUpdateFavorite(user.id, {
         id,
-        repo: body.repo,
-        category: body.category,
-        tags: body.tags,
-        title: body.title,
-        promptText: body.promptText,
-        improvedText: body.improvedText,
-        note: body.note,
+        repo: asOptStr(body.repo),
+        category: asOptStr(body.category),
+        tags: asStrArray(body.tags),
+        title,
+        promptText,
+        improvedText: asOptStr(body.improvedText),
+        note: asOptStr(body.note),
       });
       sendJson(res, 200, saved);
       return true;
@@ -915,12 +963,14 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       }
 
       if (method === 'POST' && pathname === '/api/admin/prompt-tags') {
-        const body = await readJsonBody<{ name?: string; groupType?: PromptTagGroup }>(req);
-        if (!body.name?.trim()) {
+        const body = await readJsonBody<{ name?: unknown; groupType?: unknown }>(req);
+        const name = asStr(body.name);
+        if (!name.trim()) {
           sendJson(res, 400, { error: '请填写标签名称' });
           return true;
         }
-        const created = createPromptTag({ name: body.name, groupType: body.groupType });
+        const groupType = body.groupType === 'harness' || body.groupType === 'scenario' ? body.groupType : undefined;
+        const created = createPromptTag({ name, groupType });
         sendJson(res, 201, { item: created });
         return true;
       }
@@ -928,11 +978,16 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       const tagPutMatch = pathname.match(/^\/api\/admin\/prompt-tags\/([^/]+)$/);
       if (method === 'PUT' && tagPutMatch) {
         const tagId = decodeURIComponent(tagPutMatch[1]);
-        const body = await readJsonBody<{ name?: string; groupType?: PromptTagGroup; enabled?: boolean }>(req);
+        const body = await readJsonBody<{ name?: unknown; groupType?: unknown; enabled?: unknown }>(req);
+        if (body.name !== undefined && typeof body.name !== 'string') {
+          sendJson(res, 400, { error: '标签名称必须为字符串' });
+          return true;
+        }
+        const groupType = body.groupType === 'harness' || body.groupType === 'scenario' ? body.groupType : undefined;
         const updated = updatePromptTag(tagId, {
-          name: body.name,
-          groupType: body.groupType,
-          enabled: body.enabled,
+          name: asOptStr(body.name),
+          groupType,
+          enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
         });
         sendJson(res, 200, { item: updated });
         return true;
@@ -942,18 +997,19 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       if (method === 'POST' && hallReviewMatch) {
         const targetId = decodeURIComponent(hallReviewMatch[1]);
         const body = await readJsonBody<{
-          action?: 'approve' | 'reject' | 'remove';
-          stars?: number;
-          reviewNote?: string;
+          action?: unknown;
+          stars?: unknown;
+          reviewNote?: unknown;
         }>(req);
-        if (!body.action || !['approve', 'reject', 'remove'].includes(body.action)) {
+        const action = asStr(body.action);
+        if (!action || !['approve', 'reject', 'remove'].includes(action)) {
           sendJson(res, 400, { error: '无效的审核动作' });
           return true;
         }
         const reviewed = reviewPromptCaseHall(user.displayName || user.username, targetId, {
-          action: body.action,
-          stars: body.stars,
-          reviewNote: body.reviewNote,
+          action: action as 'approve' | 'reject' | 'remove',
+          stars: body.stars as number | undefined,
+          reviewNote: asOptStr(body.reviewNote),
         });
         sendJson(res, 200, { item: reviewed });
         return true;
@@ -970,21 +1026,22 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       if (method === 'POST' && purgeDataMatch) {
         const targetId = decodeURIComponent(purgeDataMatch[1]);
         const body = await readJsonBody<{
-          mode?: 'all' | 'range' | 'upload';
-          startDate?: string;
-          endDate?: string;
-          uploadLogId?: number;
-          includePrompts?: boolean;
+          mode?: unknown;
+          startDate?: unknown;
+          endDate?: unknown;
+          uploadLogId?: unknown;
+          includePrompts?: unknown;
         }>(req);
-        if (!body.mode || !['all', 'range', 'upload'].includes(body.mode)) {
+        const mode = asStr(body.mode);
+        if (!mode || !['all', 'range', 'upload'].includes(mode)) {
           sendJson(res, 400, { error: '请指定有效的清理模式（all / range / upload）' });
           return true;
         }
         const result = purgeUserData(targetId, {
-          mode: body.mode,
-          startDate: body.startDate,
-          endDate: body.endDate,
-          uploadLogId: body.uploadLogId,
+          mode: mode as 'all' | 'range' | 'upload',
+          startDate: asOptStr(body.startDate),
+          endDate: asOptStr(body.endDate),
+          uploadLogId: typeof body.uploadLogId === 'number' ? body.uploadLogId : Number(body.uploadLogId || 0),
           includePrompts: Boolean(body.includePrompts),
         });
         sendJson(res, 200, result);
@@ -1003,10 +1060,28 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
     sendJson(res, 404, { error: `Unknown API route: ${method} ${pathname}` });
     return true;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    if (err instanceof HttpError) {
+      sendJson(res, err.statusCode, { error: err.message });
+      return true;
+    }
     const explicitCode = (err as { statusCode?: number })?.statusCode;
-    const status = explicitCode || (msg.includes('无权') || msg.includes('仅管理员') ? 403 : 400);
-    sendJson(res, status, { error: msg });
+    if (typeof explicitCode === 'number' && explicitCode >= 400 && explicitCode < 600) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendJson(res, explicitCode, { error: msg });
+      return true;
+    }
+    if (err instanceof URIError) {
+      sendJson(res, 400, { error: '请求路径编码无效' });
+      return true;
+    }
+    if (err instanceof SyntaxError) {
+      sendJson(res, 400, { error: '请求体 JSON 格式无效' });
+      return true;
+    }
+    console.error('[api.router] unhandled internal error:', err);
+    if (!res.headersSent) {
+      sendJson(res, 500, { error: '服务器内部错误' });
+    }
     return true;
   }
 }
